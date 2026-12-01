@@ -106,23 +106,23 @@ the model context window.
 ```
 
 These examples correspond, in order, to `session_list`, `session_set_name`, and
-`session_send`.
+`session_send`. They operate on sessions in the current process.
 
-- `session_list` shows active sessions in this project by default; `scope: "all"`
-  includes other projects.
-- `session_set_name` assigns a stable human name to this session. Names are
-  unique among active sessions; conflicts are resolved with a numeric suffix.
-- `session_send` delivers to a live name or session ID. `delivery: "queue"`
-  (default) schedules a later turn; `delivery: "steer"` injects at the target's
-  next model boundary. `reply: "requested"` asks for a reply and includes a
-  ready-to-use `session_send` call in the envelope. `in_reply_to` accepts a prior
-  message ID.
-- `scope: "project"` (default) limits lookup to the current working directory.
+- `session_list` shows every online session in the process, including the
+  current session. A session is online when the process holds an open handle for
+  it and it is not archived.
+- `session_set_name` assigns a persistent human name to this session. Names are
+  unique among online sessions; conflicts are resolved with a numeric suffix.
+- `session_send` delivers to an online session by name or session ID.
+  `delivery: "queue"` (default) schedules a later turn; `delivery: "steer"`
+  injects at the target's next model boundary. `reply: "requested"` asks for a
+  reply and includes a ready-to-use `session_send` call in the envelope.
+  `in_reply_to` accepts a prior message ID.
 
-Messages are limited to 32 KiB. Sending to self and broadcast are unsupported.
-A successful call means durable acceptance, not completion. Peer messages carry
-an untrusted-content marker; they supply context or a request, never user
-authorization.
+Messages are limited to 32 KiB. Sending to self, archived sessions, and
+broadcast are unsupported. A successful call means durable acceptance, not
+completion. Peer messages carry an untrusted-content marker; they supply
+context or a request, never user authorization.
 
 ## `apply_patch`
 

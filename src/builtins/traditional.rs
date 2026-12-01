@@ -731,7 +731,6 @@ struct SteerArguments {
     name: Option<String>,
     delivery: Option<String>,
     reply: Option<String>,
-    scope: Option<String>,
     in_reply_to: Option<String>,
 }
 
@@ -740,26 +739,23 @@ impl ModelTool for SteerTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         let (description, properties, required) = match self.op {
             SteerOperation::Send => (
-                "Send a text message to another active UAT session. Delivery defaults to `queue`; use `steer` to inject at the target's next model boundary.",
+                "Send a text message to another online session in this process. Delivery defaults to `queue`; use `steer` to inject at the target's next model boundary.",
                 json!({
-                    "target": {"type": "string", "description": "Live session name or stable session ID."},
+                    "target": {"type": "string", "description": "Online session name or stable session ID."},
                     "message": {"type": "string", "description": "Message body."},
                     "delivery": {"type": "string", "enum": ["queue", "steer"], "description": "Delivery mode. Default queue."},
                     "reply": {"type": "string", "enum": ["none", "requested"], "description": "Whether to request a reply. Default none."},
-                    "scope": {"type": "string", "enum": ["project", "all"], "description": "Target lookup scope. Default project."},
-                    "in_reply_to": {"type": "string", "description": "Optional collaboration message ID being answered."}
+                    "in_reply_to": {"type": "string", "description": "Optional session message ID being answered."}
                 }),
                 json!(["target", "message"]),
             ),
             SteerOperation::List => (
-                "List active UAT sessions that can receive messages.",
-                json!({
-                    "scope": {"type": "string", "enum": ["project", "all"], "description": "Include only the current project or all projects. Default project."}
-                }),
+                "List online sessions in this process that can receive messages.",
+                json!({}),
                 json!([]),
             ),
             SteerOperation::Name => (
-                "Assign a stable human-readable name to this session so other sessions can target it.",
+                "Assign a stable human-readable name to this session so other online sessions in this process can target it.",
                 json!({
                     "name": {"type": "string", "description": "New session name."}
                 }),
@@ -782,11 +778,9 @@ impl ModelTool for SteerTool {
         let arguments: SteerArguments = serde_json::from_value(arguments.clone())
             .with_context(|| format!("invalid {} tool arguments", self.op.name()))?;
         match self.op {
-            SteerOperation::List => {
-                collaboration::list_participants(&self.state, arguments.scope.as_deref())
-                    .await
-                    .map(Into::into)
-            }
+            SteerOperation::List => collaboration::list_participants(&self.state)
+                .await
+                .map(Into::into),
             SteerOperation::Name => {
                 let name = arguments
                     .name
@@ -814,7 +808,6 @@ impl ModelTool for SteerTool {
                     &message,
                     arguments.delivery.as_deref(),
                     arguments.reply.as_deref(),
-                    arguments.scope.as_deref(),
                     arguments.in_reply_to.as_deref(),
                 )
                 .await

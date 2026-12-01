@@ -27,7 +27,6 @@ const SESSION_DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_WRITE_BEGIN_ATTEMPTS: usize = 3;
 const RESUME_INDEX_VERSION: u32 = 5;
 const MAX_EVENT_PAGE: usize = 512;
-const COLLABORATION_PRESENCE_TTL: chrono::Duration = chrono::Duration::seconds(10);
 const RESUME_EVENT_KINDS: &[&str] = &[
     "session_created",
     "agent_spec_updated",
@@ -60,6 +59,7 @@ pub struct SessionSummary {
     pub model: String,
     pub thinking: ThinkingLevel,
     pub preview: String,
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +75,6 @@ pub(crate) struct PendingInput {
 pub(crate) enum CollaborationStatus {
     Idle,
     Working,
-    Offline,
 }
 
 impl CollaborationStatus {
@@ -83,7 +82,6 @@ impl CollaborationStatus {
         match self {
             Self::Idle => "idle",
             Self::Working => "working",
-            Self::Offline => "offline",
         }
     }
 }
@@ -98,8 +96,6 @@ pub(crate) struct CollaborationParticipant {
     pub(crate) summary: String,
     pub(crate) status: CollaborationStatus,
     pub(crate) queued: usize,
-    pub(crate) last_seen: Option<DateTime<Utc>>,
-    pub(crate) instance_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -160,6 +156,9 @@ pub enum EventKind {
     },
     SessionContext {
         context: SessionContext,
+    },
+    SessionArchived {
+        archived: bool,
     },
     User {
         text: String,
@@ -271,56 +270,9 @@ struct State {
     spec: AgentSpec,
     context: Option<SessionContext>,
     private_records: HashMap<String, Value>,
+    archived: bool,
     derived: ResumeState,
     replay: ReplayState,
-}
-
-type ActiveCollaborationRow = (
-    String,
-    Option<String>,
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    i64,
-    String,
-    String,
-);
-
-type OfflineCollaborationRow = (
-    String,
-    Option<String>,
-    String,
-    String,
-    String,
-    Option<String>,
-);
-
-enum CollaborationPresenceOutcome {
-    Registered(Option<String>),
-    AlreadyActive,
-}
-
-#[derive(Debug)]
-pub(crate) struct CollaborationOwnershipConflict;
-
-impl std::fmt::Display for CollaborationOwnershipConflict {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("this session is already active in another UAT process")
-    }
-}
-
-impl std::error::Error for CollaborationOwnershipConflict {}
-
-enum CollaborationNameOutcome {
-    Assigned(String),
-    AlreadyActive,
-}
-
-enum CollaborationParticipantRow {
-    Active(Option<ActiveCollaborationRow>),
-    Offline(Option<OfflineCollaborationRow>),
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -993,7 +945,7 @@ impl Session {
         let stored_session = connection
             .call(move |db| {
                 db.query_row(
-                    "SELECT cwd = ?2, head_sequence,
+                    "SELECT cwd = ?2, head_sequence, archived,
                        EXISTS(SELECT 1 FROM events
                          WHERE events.session_id = sessions.id AND kind = 'session_created')
                      FROM sessions WHERE id = ?1",
@@ -1003,6 +955,7 @@ impl Session {
                             row.get::<_, bool>(0)?,
                             row.get::<_, i64>(1)?,
                             row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
                         ))
                     },
                 )
@@ -1013,12 +966,13 @@ impl Session {
         if stored_session.as_ref().is_some_and(|stored| !stored.0) {
             return Err(anyhow!("session {id} belongs to a different project"));
         }
-        if stored_session.as_ref().is_some_and(|stored| !stored.2) {
+        if stored_session.as_ref().is_some_and(|stored| !stored.3) {
             return Err(anyhow!(
                 "session {id} has no creation event and cannot be resumed"
             ));
         }
         let created_session = stored_session.is_none();
+        let archived = stored_session.as_ref().is_some_and(|stored| stored.2);
         let mut existing = Vec::new();
         let mut derived = ResumeState::default();
         let mut replay = ReplayState::default();
@@ -1039,7 +993,7 @@ impl Session {
             restored_spec = agent_spec_from_events(&seeded);
             head_sequence = seeded.last().map(|event| event.sequence);
             existing = seeded;
-        } else if let Some((_, stored_head, _)) = stored_session {
+        } else if let Some((_, stored_head, _, _)) = stored_session {
             let authoritative_head = u64::try_from(stored_head)
                 .map_err(|_| anyhow!("session {id} has an invalid event head"))?;
             head_sequence = Some(authoritative_head);
@@ -1084,6 +1038,7 @@ impl Session {
                 spec,
                 context: frozen_context,
                 private_records,
+                archived,
                 derived,
                 replay,
             })),
@@ -1251,365 +1206,87 @@ impl Session {
             .context("cannot update pending Agent input")
     }
 
-    pub(crate) async fn refresh_collaboration_presence(
-        &self,
-        instance_id: &str,
-        status: CollaborationStatus,
-        queued: usize,
-    ) -> Result<Option<String>> {
+    pub(crate) async fn collaboration_name(&self) -> Result<Option<String>> {
         if !self.is_persisted().await {
             return Ok(None);
         }
         let session_id = self.id.clone();
-        let instance_id = instance_id.to_string();
-        let status = status.as_str().to_string();
-        let queued = i64::try_from(queued).unwrap_or(i64::MAX);
-        let now = Utc::now();
-        let now_text = now.to_rfc3339();
-        let cutoff = (now - COLLABORATION_PRESENCE_TTL).to_rfc3339();
-        let outcome = self
-            .connection
+        self.connection
             .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                delete_stale_collaboration_presence(&transaction, &cutoff)?;
-                let existing = transaction
-                    .query_row(
-                        "SELECT instance_id, name FROM collaboration_presence
-                         WHERE session_id = ?1",
-                        [&session_id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                    )
-                    .optional()?;
-                if let Some((owner, name)) = existing {
-                    if owner != instance_id {
-                        return Ok(CollaborationPresenceOutcome::AlreadyActive);
-                    }
-                    transaction.execute(
-                        "UPDATE collaboration_presence
-                         SET status = ?3, pending_count = ?4, last_seen = ?5
-                         WHERE session_id = ?1 AND instance_id = ?2",
-                        params![session_id, instance_id, status, queued, now_text],
-                    )?;
-                    transaction.commit()?;
-                    return Ok(CollaborationPresenceOutcome::Registered(name));
-                }
-
-                let stored_name = transaction
-                    .query_row(
-                        "SELECT name FROM collaboration_identities WHERE session_id = ?1",
-                        [&session_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                let assigned = stored_name
-                    .map(|name| allocate_collaboration_name(&transaction, &session_id, &name))
-                    .transpose()?;
-                if let Some((name, normalized)) = &assigned {
-                    upsert_collaboration_identity(
-                        &transaction,
-                        &session_id,
-                        name,
-                        normalized,
-                        &now_text,
-                    )?;
-                }
-                transaction.execute(
-                    "INSERT INTO collaboration_presence
-                     (session_id, instance_id, name, normalized_name, status,
-                      pending_count, last_seen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        session_id,
-                        instance_id,
-                        assigned.as_ref().map(|value| &value.0),
-                        assigned.as_ref().map(|value| &value.1),
-                        status,
-                        queued,
-                        now_text,
-                    ],
-                )?;
-                transaction.commit()?;
-                Ok::<_, tokio_rusqlite::rusqlite::Error>(CollaborationPresenceOutcome::Registered(
-                    assigned.map(|value| value.0),
-                ))
+                db.query_row(
+                    "SELECT name FROM collaboration_identities WHERE session_id = ?1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .optional()
             })
             .await
-            .context("cannot refresh collaboration presence")?;
-        match outcome {
-            CollaborationPresenceOutcome::Registered(name) => Ok(name),
-            CollaborationPresenceOutcome::AlreadyActive => {
-                Err(CollaborationOwnershipConflict.into())
-            }
-        }
+            .context("cannot read session name")
     }
 
-    pub(crate) async fn set_collaboration_name(
-        &self,
-        instance_id: &str,
-        requested: &str,
-        status: CollaborationStatus,
-        queued: usize,
-    ) -> Result<String> {
+    pub(crate) async fn set_collaboration_name(&self, requested: &str) -> Result<String> {
         if !self.is_persisted().await {
-            bail!("the session must be persisted before it can join collaboration")
+            bail!("the session must be persisted before it can be named")
         }
         let requested = validate_collaboration_name(requested)?;
+        let stored = requested.clone();
+        let normalized = normalize_collaboration_name(&requested);
         let session_id = self.id.clone();
-        let instance_id = instance_id.to_string();
-        let status = status.as_str().to_string();
-        let queued = i64::try_from(queued).unwrap_or(i64::MAX);
-        let now = Utc::now();
-        let now_text = now.to_rfc3339();
-        let cutoff = (now - COLLABORATION_PRESENCE_TTL).to_rfc3339();
-        let outcome = self
-            .connection
+        let now_text = Utc::now().to_rfc3339();
+        self.connection
             .call(move |db| {
                 let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                delete_stale_collaboration_presence(&transaction, &cutoff)?;
-                let owner = transaction
-                    .query_row(
-                        "SELECT instance_id FROM collaboration_presence WHERE session_id = ?1",
-                        [&session_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if owner.as_deref().is_some_and(|owner| owner != instance_id) {
-                    return Ok(CollaborationNameOutcome::AlreadyActive);
-                }
-                let (name, normalized) =
-                    allocate_collaboration_name(&transaction, &session_id, &requested)?;
                 upsert_collaboration_identity(
                     &transaction,
                     &session_id,
-                    &name,
+                    &stored,
                     &normalized,
                     &now_text,
                 )?;
-                transaction.execute(
-                    "INSERT INTO collaboration_presence
-                     (session_id, instance_id, name, normalized_name, status,
-                      pending_count, last_seen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(session_id) DO UPDATE SET
-                       instance_id = excluded.instance_id,
-                       name = excluded.name,
-                       normalized_name = excluded.normalized_name,
-                       status = excluded.status,
-                       pending_count = excluded.pending_count,
-                       last_seen = excluded.last_seen",
-                    params![
-                        session_id,
-                        instance_id,
-                        name,
-                        normalized,
-                        status,
-                        queued,
-                        now_text,
-                    ],
-                )?;
                 transaction.commit()?;
-                Ok::<_, tokio_rusqlite::rusqlite::Error>(CollaborationNameOutcome::Assigned(name))
-            })
-            .await
-            .context("cannot assign collaboration name")?;
-        match outcome {
-            CollaborationNameOutcome::Assigned(name) => Ok(name),
-            CollaborationNameOutcome::AlreadyActive => Err(CollaborationOwnershipConflict.into()),
-        }
-    }
-
-    pub(crate) async fn clear_collaboration_presence(&self, instance_id: &str) -> Result<()> {
-        let session_id = self.id.clone();
-        let instance_id = instance_id.to_string();
-        self.connection
-            .call(move |db| {
-                db.execute(
-                    "DELETE FROM collaboration_presence
-                     WHERE session_id = ?1 AND instance_id = ?2",
-                    params![session_id, instance_id],
-                )?;
                 Ok::<_, tokio_rusqlite::rusqlite::Error>(())
             })
             .await
-            .context("cannot clear collaboration presence")
+            .context("cannot assign session name")?;
+        Ok(requested)
     }
 
-    pub(crate) async fn collaboration_participants(
-        &self,
-        all_projects: bool,
-    ) -> Result<Vec<CollaborationParticipant>> {
-        let project = self.project.clone();
-        let cutoff = (Utc::now() - COLLABORATION_PRESENCE_TTL).to_rfc3339();
-        let rows = self
+    pub(crate) async fn first_user_text(&self) -> Result<String> {
+        if !self.is_persisted().await {
+            return Ok(String::new());
+        }
+        let session_id = self.id.clone();
+        let payload = self
             .connection
             .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                delete_stale_collaboration_presence(&transaction, &cutoff)?;
-                let mut statement = transaction.prepare(
-                    "SELECT presence.session_id, presence.name, sessions.cwd,
-                            sessions.provider, sessions.model,
-                            (SELECT payload_json FROM events
-                             WHERE events.session_id = sessions.id AND kind = 'user'
-                             ORDER BY sequence LIMIT 1),
-                            presence.status, presence.pending_count,
-                            presence.last_seen, presence.instance_id
-                     FROM collaboration_presence AS presence
-                     JOIN sessions ON sessions.id = presence.session_id
-                     WHERE (?1 OR sessions.cwd = ?2)
-                     ORDER BY presence.name IS NULL, lower(presence.name), presence.session_id",
-                )?;
-                let rows = statement
-                    .query_map(params![all_projects, project], collaboration_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(statement);
-                transaction.commit()?;
-                Ok::<_, tokio_rusqlite::rusqlite::Error>(rows)
+                db.query_row(
+                    "SELECT payload_json FROM events
+                     WHERE session_id = ?1 AND kind = 'user'
+                     ORDER BY sequence LIMIT 1",
+                    [session_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
             })
             .await
-            .context("cannot list collaboration participants")?;
-        Ok(rows
-            .into_iter()
-            .map(active_collaboration_participant)
-            .collect())
+            .context("cannot read session summary")?
+            .flatten();
+        Ok(collaboration_summary(payload))
     }
 
-    pub(crate) async fn collaboration_participant(
-        &self,
-        target: &str,
-        all_projects: bool,
-        include_offline_id: bool,
-    ) -> Result<Option<CollaborationParticipant>> {
-        let normalized = normalize_collaboration_name(target);
-        let target = target.to_string();
-        let project = self.project.clone();
-        let cutoff = (Utc::now() - COLLABORATION_PRESENCE_TTL).to_rfc3339();
-        let row = self
-            .connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                delete_stale_collaboration_presence(&transaction, &cutoff)?;
-                let active = transaction
-                    .query_row(
-                        "SELECT presence.session_id, presence.name, sessions.cwd,
-                                sessions.provider, sessions.model,
-                                (SELECT payload_json FROM events
-                                 WHERE events.session_id = sessions.id AND kind = 'user'
-                                 ORDER BY sequence LIMIT 1),
-                                presence.status, presence.pending_count,
-                                presence.last_seen, presence.instance_id
-                         FROM collaboration_presence AS presence
-                         JOIN sessions ON sessions.id = presence.session_id
-                         WHERE (
-                           presence.session_id = ?1
-                           OR (
-                             presence.normalized_name = ?2
-                             AND NOT EXISTS(
-                               SELECT 1 FROM sessions AS exact WHERE exact.id = ?1
-                             )
-                           )
-                         )
-                           AND (?3 OR sessions.cwd = ?4)
-                         ORDER BY presence.session_id = ?1 DESC
-                         LIMIT 1",
-                        params![target, normalized, all_projects, project],
-                        collaboration_row,
-                    )
-                    .optional()?;
-                if active.is_some() || !include_offline_id {
-                    transaction.commit()?;
-                    return Ok(CollaborationParticipantRow::Active(active));
-                }
-                let offline = transaction
-                    .query_row(
-                        "SELECT sessions.id, identity.name, sessions.cwd,
-                                sessions.provider, sessions.model,
-                                (SELECT payload_json FROM events
-                                 WHERE events.session_id = sessions.id AND kind = 'user'
-                                 ORDER BY sequence LIMIT 1)
-                         FROM sessions
-                         LEFT JOIN collaboration_identities AS identity
-                           ON identity.session_id = sessions.id
-                         WHERE sessions.id = ?1 AND sessions.depth = 1
-                           AND (?2 OR sessions.cwd = ?3)",
-                        params![target, all_projects, project],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, Option<String>>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, Option<String>>(5)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                transaction.commit()?;
-                Ok::<_, tokio_rusqlite::rusqlite::Error>(CollaborationParticipantRow::Offline(
-                    offline,
-                ))
-            })
-            .await
-            .context("cannot inspect collaboration participant")?;
-        Ok(match row {
-            CollaborationParticipantRow::Active(row) => row.map(active_collaboration_participant),
-            CollaborationParticipantRow::Offline(row) => row.map(offline_collaboration_participant),
-        })
+    pub(crate) async fn is_archived(&self) -> bool {
+        self.state.lock().await.archived
     }
 
-    pub(crate) async fn deliver_collaboration_input(
-        &self,
-        target_session_id: &str,
-        target_instance_id: &str,
-        kind: SubmitKind,
-        text: &str,
-        content: &[UserContent],
-    ) -> Result<Option<i64>> {
-        let target_session_id = target_session_id.to_string();
-        let target_instance_id = target_instance_id.to_string();
-        let text = text.to_string();
-        let content =
-            serde_json::to_string(content).context("cannot serialize collaboration input")?;
-        let now = Utc::now();
-        let now_text = now.to_rfc3339();
-        let cutoff = (now - COLLABORATION_PRESENCE_TTL).to_rfc3339();
-        self.connection
-            .call(move |db| {
-                let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                delete_stale_collaboration_presence(&transaction, &cutoff)?;
-                let active = transaction.query_row(
-                    "SELECT EXISTS(
-                       SELECT 1 FROM collaboration_presence
-                       WHERE session_id = ?1 AND instance_id = ?2
-                     )",
-                    params![target_session_id, target_instance_id],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                if !active {
-                    transaction.commit()?;
-                    return Ok(None);
-                }
-                insert_pending_input_row(
-                    &transaction,
-                    &target_session_id,
-                    kind,
-                    &text,
-                    &content,
-                    true,
-                    &now_text,
-                )?;
-                let pending_id = transaction.last_insert_rowid();
-                transaction.execute(
-                    "UPDATE collaboration_presence
-                     SET pending_count = pending_count + 1
-                     WHERE session_id = ?1 AND instance_id = ?2",
-                    params![target_session_id, target_instance_id],
-                )?;
-                transaction.commit()?;
-                Ok::<_, tokio_rusqlite::rusqlite::Error>(Some(pending_id))
-            })
-            .await
-            .context("cannot deliver collaboration input")
+    pub(crate) async fn set_archived(&self, archived: bool) -> Result<()> {
+        if self.is_archived().await == archived {
+            return Ok(());
+        }
+        if !self.is_persisted().await {
+            self.persist().await?;
+        }
+        self.append(EventKind::SessionArchived { archived }).await?;
+        Ok(())
     }
 
     pub async fn initialize_context(&self, context: SessionContext) -> Result<()> {
@@ -2230,6 +1907,14 @@ impl Session {
         let provider = next_spec.provider.clone();
         let model = next_spec.model.clone();
         let thinking = next_spec.thinking.to_string();
+        let archived = events
+            .iter()
+            .rev()
+            .find_map(|event| match event.kind {
+                EventKind::SessionArchived { archived } => Some(archived),
+                _ => None,
+            })
+            .unwrap_or(state.archived);
         let expected_head = state.head_sequence.map_or(-1, |sequence| sequence as i64);
         let head_sequence = events
             .last()
@@ -2259,9 +1944,18 @@ impl Session {
                     transaction.execute(
                         "UPDATE sessions
                          SET updated_at = ?2, head_sequence = ?3,
-                             provider = ?4, model = ?5, thinking = ?6
+                             provider = ?4, model = ?5, thinking = ?6,
+                             archived = ?7
                          WHERE id = ?1",
-                        params![id, at_text, head_sequence, provider, model, thinking],
+                        params![
+                            id,
+                            at_text,
+                            head_sequence,
+                            provider,
+                            model,
+                            thinking,
+                            archived
+                        ],
                     )?;
                     if let Some(pending_id) = consume_pending
                         && transaction.execute(
@@ -2423,7 +2117,7 @@ async fn list_project_sessions(database_path: PathBuf, cwd: &Path) -> Result<Vec
     connection
         .call(move |db| {
             let mut statement = db.prepare(
-                "SELECT id, updated_at, provider, model, thinking,
+                "SELECT id, updated_at, provider, model, thinking, archived,
                     (SELECT payload_json FROM events
                      WHERE events.session_id = sessions.id AND kind = 'user'
                      ORDER BY sequence DESC LIMIT 1)
@@ -2437,12 +2131,13 @@ async fn list_project_sessions(database_path: PathBuf, cwd: &Path) -> Result<Vec
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, bool>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })?;
             let mut sessions = Vec::new();
             for row in rows {
-                let (id, updated_at, provider, model, thinking, payload) = row?;
+                let (id, updated_at, provider, model, thinking, archived, payload) = row?;
                 let preview = payload
                     .and_then(|payload| serde_json::from_str::<EventKind>(&payload).ok())
                     .and_then(|kind| match kind {
@@ -2460,6 +2155,7 @@ async fn list_project_sessions(database_path: PathBuf, cwd: &Path) -> Result<Vec
                     model,
                     thinking: thinking.parse().unwrap_or_default(),
                     preview,
+                    archived,
                 });
             }
             Ok::<_, tokio_rusqlite::rusqlite::Error>(sessions)
@@ -2517,22 +2213,11 @@ pub(crate) fn validate_collaboration_name(name: &str) -> Result<String> {
     Ok(name)
 }
 
-fn normalize_collaboration_name(name: &str) -> String {
+pub(crate) fn normalize_collaboration_name(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
-}
-
-fn delete_stale_collaboration_presence(
-    transaction: &Transaction<'_>,
-    cutoff: &str,
-) -> tokio_rusqlite::rusqlite::Result<()> {
-    transaction.execute(
-        "DELETE FROM collaboration_presence WHERE last_seen < ?1",
-        [cutoff],
-    )?;
-    Ok(())
 }
 
 /// Remember a session's chosen collaboration name; the upsert keeps a
@@ -2557,53 +2242,6 @@ fn upsert_collaboration_identity(
     Ok(())
 }
 
-fn allocate_collaboration_name(
-    transaction: &Transaction<'_>,
-    session_id: &str,
-    requested: &str,
-) -> tokio_rusqlite::rusqlite::Result<(String, String)> {
-    for suffix in 1_u64.. {
-        let candidate = if suffix == 1 {
-            requested.to_string()
-        } else {
-            format!("{requested} {suffix}")
-        };
-        let normalized = normalize_collaboration_name(&candidate);
-        let exists = transaction.query_row(
-            "SELECT EXISTS(
-               SELECT 1 FROM collaboration_presence
-               WHERE normalized_name = ?1 AND session_id != ?2
-               UNION ALL
-               SELECT 1 FROM sessions
-               WHERE lower(id) = ?1
-             )",
-            params![normalized, session_id],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !exists {
-            return Ok((candidate, normalized));
-        }
-    }
-    unreachable!("the numeric collaboration name suffix is unbounded")
-}
-
-fn collaboration_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<ActiveCollaborationRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-    ))
-}
-
 fn collaboration_summary(payload: Option<String>) -> String {
     payload
         .and_then(|payload| serde_json::from_str::<EventKind>(&payload).ok())
@@ -2612,45 +2250,6 @@ fn collaboration_summary(payload: Option<String>) -> String {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-fn active_collaboration_participant(row: ActiveCollaborationRow) -> CollaborationParticipant {
-    let (session_id, name, cwd, provider, model, summary, status, queued, last_seen, instance_id) =
-        row;
-    CollaborationParticipant {
-        session_id,
-        name,
-        cwd: PathBuf::from(cwd),
-        provider,
-        model,
-        summary: collaboration_summary(summary),
-        status: if status == "working" {
-            CollaborationStatus::Working
-        } else {
-            CollaborationStatus::Idle
-        },
-        queued: usize::try_from(queued).unwrap_or_default(),
-        last_seen: DateTime::parse_from_rfc3339(&last_seen)
-            .ok()
-            .map(|value| value.with_timezone(&Utc)),
-        instance_id: Some(instance_id),
-    }
-}
-
-fn offline_collaboration_participant(row: OfflineCollaborationRow) -> CollaborationParticipant {
-    let (session_id, name, cwd, provider, model, summary) = row;
-    CollaborationParticipant {
-        session_id,
-        name,
-        cwd: PathBuf::from(cwd),
-        provider,
-        model,
-        summary: collaboration_summary(summary),
-        status: CollaborationStatus::Offline,
-        queued: 0,
-        last_seen: None,
-        instance_id: None,
-    }
 }
 
 async fn open_database(database_path: PathBuf) -> Result<Connection> {
@@ -2886,6 +2485,7 @@ fn initialize_database(db: &mut SqliteConnection) -> tokio_rusqlite::rusqlite::R
            depth INTEGER NOT NULL CHECK (depth BETWEEN 1 AND 2),
            head_sequence INTEGER NOT NULL,
            draft TEXT NOT NULL,
+           archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
            FOREIGN KEY(parent_session_id) REFERENCES sessions(id)
          );
          CREATE TABLE IF NOT EXISTS events (
@@ -2930,21 +2530,6 @@ fn initialize_database(db: &mut SqliteConnection) -> tokio_rusqlite::rusqlite::R
            updated_at TEXT NOT NULL,
            FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
          );
-         CREATE TABLE IF NOT EXISTS collaboration_presence (
-           session_id TEXT PRIMARY KEY,
-           instance_id TEXT NOT NULL UNIQUE,
-           name TEXT,
-           normalized_name TEXT,
-           status TEXT NOT NULL CHECK (status IN ('idle', 'working')),
-           pending_count INTEGER NOT NULL CHECK (pending_count >= 0),
-           last_seen TEXT NOT NULL,
-           FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS collaboration_presence_name
-           ON collaboration_presence(normalized_name)
-           WHERE normalized_name IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS collaboration_presence_last_seen
-           ON collaboration_presence(last_seen);
          CREATE TABLE IF NOT EXISTS pending_drafts (
            cwd TEXT PRIMARY KEY, draft TEXT NOT NULL
          );",
@@ -2964,6 +2549,21 @@ fn initialize_database(db: &mut SqliteConnection) -> tokio_rusqlite::rusqlite::R
             [],
         )?;
     }
+    let has_archived = {
+        let mut statement = transaction.prepare("PRAGMA table_info(sessions)")?;
+        statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|column| column == "archived")
+    };
+    if !has_archived {
+        transaction.execute(
+            "ALTER TABLE sessions
+             ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))",
+            [],
+        )?;
+    }
     transaction.commit()
 }
 
@@ -2971,6 +2571,7 @@ fn payload_kind(kind: &EventKind) -> &'static str {
     match kind {
         EventKind::SessionCreated { .. } => "session_created",
         EventKind::SessionContext { .. } => "session_context",
+        EventKind::SessionArchived { .. } => "session_archived",
         EventKind::AgentSpecUpdated { .. } => "agent_spec_updated",
         EventKind::User { .. } => "user",
         EventKind::AssistantText { .. } => "assistant_text",
@@ -3010,6 +2611,7 @@ fn apply_committed_events(
             | EventKind::AgentSpecUpdated { context, .. } => {
                 state.context = Some(context.clone());
             }
+            EventKind::SessionArchived { archived } => state.archived = *archived,
             _ => {}
         }
         state.head_sequence = Some(event.sequence);
@@ -3317,32 +2919,6 @@ mod tests {
         .unwrap()
     }
 
-    async fn persisted_collaboration_session(
-        path: &Path,
-        requested: &str,
-        cwd: &Path,
-        first_message: &str,
-    ) -> Session {
-        let session = Session::open_at(
-            path.to_path_buf(),
-            Some(requested),
-            cwd,
-            "test-provider",
-            "test-model",
-            context(requested),
-        )
-        .await
-        .unwrap();
-        session.persist().await.unwrap();
-        session
-            .append(EventKind::User {
-                text: first_message.to_string(),
-            })
-            .await
-            .unwrap();
-        session
-    }
-
     #[tokio::test]
     async fn persisted_session_releases_staged_events_after_append() {
         let temp = tempfile::tempdir().unwrap();
@@ -3385,186 +2961,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collaboration_names_are_unique_only_while_participants_are_active() {
+    async fn session_names_persist_for_reopened_sessions() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sessions.db");
-        let cwd = temp.path().join("project");
-        fs::create_dir_all(&cwd).await.unwrap();
-        let first = persisted_collaboration_session(&path, "first", &cwd, "Fix auth").await;
-        let second = persisted_collaboration_session(&path, "second", &cwd, "Review auth").await;
-
-        let (first_name, second_name) = tokio::join!(
-            first.set_collaboration_name("instance-first", "Bob", CollaborationStatus::Working, 0,),
-            second.set_collaboration_name("instance-second", "Bob", CollaborationStatus::Idle, 2,),
-        );
-        let mut names = vec![first_name.unwrap(), second_name.unwrap()];
-        names.sort();
-        assert_eq!(names, ["Bob", "Bob 2"]);
-
-        let participants = first.collaboration_participants(false).await.unwrap();
-        assert_eq!(participants.len(), 2);
-        assert!(participants.iter().any(|participant| {
-            participant.summary == "Fix auth" && participant.status == CollaborationStatus::Working
-        }));
-        assert_eq!(
-            first
-                .collaboration_participant("bob", false, false)
-                .await
-                .unwrap()
-                .unwrap()
-                .name
-                .as_deref(),
-            Some("Bob")
-        );
-
-        first
-            .clear_collaboration_presence("instance-first")
-            .await
-            .unwrap();
-        let reassigned = second
-            .set_collaboration_name("instance-second", "Bob", CollaborationStatus::Idle, 0)
-            .await
-            .unwrap();
-        assert_eq!(reassigned, "Bob");
-    }
-
-    #[tokio::test]
-    async fn collaboration_delivery_is_durable_and_requires_live_target_instance() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("sessions.db");
-        let cwd = temp.path().join("project");
-        fs::create_dir_all(&cwd).await.unwrap();
-        let source = persisted_collaboration_session(&path, "source", &cwd, "Coordinate").await;
-        let target = persisted_collaboration_session(&path, "target", &cwd, "Implement").await;
-        target
-            .set_collaboration_name("target-instance", "Wu Sir", CollaborationStatus::Idle, 0)
-            .await
-            .unwrap();
-
-        let participant = source
-            .collaboration_participant("wu sir", false, false)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(participant.session_id, target.id());
-        let pending_id = source
-            .deliver_collaboration_input(
-                target.id(),
-                participant.instance_id.as_deref().unwrap(),
-                SubmitKind::Steer,
-                "Collaboration from source: inspect this",
-                &[UserContent::text(
-                    "<collaboration_message>inspect this</collaboration_message>",
-                )],
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let pending = target.pending_inputs().await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, pending_id);
-        assert_eq!(pending[0].kind, SubmitKind::Steer);
-        assert_eq!(pending[0].text, "Collaboration from source: inspect this");
-        assert!(pending[0].visible);
-        assert!(
-            serde_json::to_string(&pending[0].content)
-                .unwrap()
-                .contains("collaboration_message")
-        );
-
-        target
-            .clear_collaboration_presence("target-instance")
-            .await
-            .unwrap();
-        let interceptor =
-            persisted_collaboration_session(&path, "interceptor", &cwd, "Intercept").await;
-        let interceptor_name = interceptor
-            .set_collaboration_name(
-                "interceptor-instance",
-                target.id(),
-                CollaborationStatus::Idle,
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(interceptor_name, format!("{} 2", target.id()));
-        assert!(
-            source
-                .collaboration_participant(target.id(), false, false)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            source
-                .deliver_collaboration_input(
-                    target.id(),
-                    "target-instance",
-                    SubmitKind::Prompt,
-                    "late",
-                    &[UserContent::text("late")],
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let offline = source
-            .collaboration_participant(target.id(), false, true)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(offline.status, CollaborationStatus::Offline);
-        assert_eq!(offline.name.as_deref(), Some("Wu Sir"));
-    }
-
-    #[tokio::test]
-    async fn collaboration_scope_and_presence_expiry_are_enforced() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("sessions.db");
-        let first_cwd = temp.path().join("first-project");
-        let second_cwd = temp.path().join("second-project");
-        fs::create_dir_all(&first_cwd).await.unwrap();
-        fs::create_dir_all(&second_cwd).await.unwrap();
-        let first = persisted_collaboration_session(&path, "first", &first_cwd, "First").await;
-        let second = persisted_collaboration_session(&path, "second", &second_cwd, "Second").await;
-        second
-            .set_collaboration_name("second-instance", "Scout", CollaborationStatus::Idle, 0)
-            .await
-            .unwrap();
-
-        assert!(
-            first
-                .collaboration_participant("Scout", false, false)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            first
-                .collaboration_participant("Scout", true, false)
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        second
-            .connection
-            .call(|db| {
-                db.execute(
-                    "UPDATE collaboration_presence SET last_seen = ?1",
-                    [DateTime::<Utc>::UNIX_EPOCH.to_rfc3339()],
-                )?;
-                Ok::<_, tokio_rusqlite::rusqlite::Error>(())
+        let opened = session(&path, Some("named-session")).await;
+        opened
+            .append(EventKind::User {
+                text: "Name this session".into(),
             })
             .await
             .unwrap();
+        assert_eq!(
+            opened.set_collaboration_name("Crane").await.unwrap(),
+            "Crane"
+        );
+        assert_eq!(
+            opened.collaboration_name().await.unwrap().as_deref(),
+            Some("Crane")
+        );
+        drop(opened);
+
+        let reopened = session(&path, Some("named-session")).await;
+        assert_eq!(
+            reopened.collaboration_name().await.unwrap().as_deref(),
+            Some("Crane")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_archive_state_persists_and_emits_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sessions.db");
+        let opened = session(&path, Some("archived-session")).await;
+        opened
+            .append(EventKind::User {
+                text: "Archive this session".into(),
+            })
+            .await
+            .unwrap();
+        opened.set_archived(true).await.unwrap();
+        assert!(opened.is_archived().await);
+        let snapshot = opened.snapshot().await.unwrap();
         assert!(
-            first
-                .collaboration_participants(true)
+            snapshot
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::SessionCreated { .. }))
+        );
+        assert!(
+            snapshot.iter().any(|event| {
+                matches!(event.kind, EventKind::SessionArchived { archived: true })
+            })
+        );
+        assert!(
+            opened
+                .list_for_project()
                 .await
                 .unwrap()
-                .is_empty()
+                .iter()
+                .find(|summary| summary.id == "archived-session")
+                .unwrap()
+                .archived
         );
+        drop(opened);
+
+        let reopened = session(&path, Some("archived-session")).await;
+        assert!(reopened.is_archived().await);
+        reopened.set_archived(false).await.unwrap();
+        assert!(!reopened.is_archived().await);
+        assert!(
+            reopened.snapshot().await.unwrap().iter().any(|event| {
+                matches!(event.kind, EventKind::SessionArchived { archived: false })
+            })
+        );
+        let stored_archived = reopened
+            .connection
+            .call(|db| {
+                db.query_row(
+                    "SELECT archived FROM sessions WHERE id = 'archived-session'",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(!stored_archived);
+        drop(reopened);
+
+        let reopened = session(&path, Some("archived-session")).await;
+        assert!(!reopened.is_archived().await);
+        drop(reopened);
+
+        let prepared = session(&path, Some("prepared-archive")).await;
+        prepared.set_archived(true).await.unwrap();
+        assert!(prepared.is_persisted().await);
+        assert!(prepared.is_archived().await);
     }
 
     fn eager_model_context(events: &[SessionEvent], provider: &str, model: &str) -> ModelContext {

@@ -84,9 +84,9 @@ UAT exposes a deliberately small model-facing surface:
 | `notes_add` | Add a durable session note |
 | `notes_replace` | Replace a durable session note |
 | `notes_delete` | Delete a durable session note |
-| `session_list` | List active sessions |
+| `session_list` | List online sessions in this process |
 | `session_set_name` | Name the current session |
-| `session_send` | Send another active session a message |
+| `session_send` | Send another online session a message |
 | `apply_patch` | Apply one transactional multi-file Codex-style patch |
 | `code_exec` | Run a JavaScript script that calls other tools and the script-only `mcp` object |
 | `tool_search` | Look up exact tool/MCP signatures, modules, or keywords on demand |
@@ -134,6 +134,13 @@ curl -s http://127.0.0.1:8737/v1/messages \
 curl -s http://127.0.0.1:8737/v1/sessions/<session-id> \
   -H 'Authorization: Bearer change-me'
 
+# Archive or restore a session. Running sessions must finish or be cancelled first.
+curl -s -X PUT http://127.0.0.1:8737/v1/sessions/<session-id>/archived \
+  -H 'Authorization: Bearer change-me'
+
+curl -s -X DELETE http://127.0.0.1:8737/v1/sessions/<session-id>/archived \
+  -H 'Authorization: Bearer change-me'
+
 # Inject steering input into an active turn.
 curl -s http://127.0.0.1:8737/v1/messages \
   -H 'Authorization: Bearer change-me' \
@@ -154,9 +161,10 @@ curl -N http://127.0.0.1:8737/v1/sessions/<session-id>/events/stream \
 ```
 
 Conversation endpoints: `GET /v1/health`, `GET /v1/sessions`,
-`GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/events`,
-`GET /v1/sessions/{id}/events/stream`, `POST /v1/messages`, and
-`POST /v1/sessions/{id}/cancel`. Configuration endpoints live under
+`GET /v1/sessions/{id}`, `PUT/DELETE /v1/sessions/{id}/archived`,
+`GET /v1/sessions/{id}/events`, `GET /v1/sessions/{id}/events/stream`,
+`POST /v1/messages`, and `POST /v1/sessions/{id}/cancel`. Configuration
+endpoints live under
 `/v1/config`. A non-loopback bind requires `UAT_HTTP_TOKEN`; every
 `/v1/config` route requires it even on loopback.
 
@@ -176,7 +184,7 @@ The adapter supports multiple sessions, text/image/resource-link prompts,
 cancellation, listing, resume/replay, close, and persistent idempotency keys.
 V1 also accepts stdio and Streamable HTTP MCP servers from the client. V2 does
 not advertise MCP session transports; configure MCP in `mcp.json`. HTTP and
-session collaboration tools remain available unchanged.
+same-process session tools remain available.
 
 ## Sessions and context
 
@@ -186,10 +194,15 @@ and checkpoints the context with summaries near the model's limit. The
 `notes_*` tools are the durable working record; `grep` and `semantic_search` cover
 the live workspace.
 
-`session_list`, `session_set_name`, and `session_send` coordinate already-running
-UAT processes. Use `session_send` with `delivery: "steer"` for the next model
-boundary or `delivery: "queue"` for a later turn. A successful send means the
-target accepted the message durably, not that it has finished the work.
+`session_list`, `session_set_name`, and `session_send` coordinate online
+sessions in the same process. Use `session_send` with `delivery: "steer"` for
+the next model boundary or `delivery: "queue"` for a later turn. A successful
+send means the target accepted the message durably, not that it has finished
+the work.
+
+Archived sessions keep their context, notes, events, and pending input but are
+offline for session tools and HTTP messages. The archive flag persists across
+restarts; use the HTTP archive endpoints to change it.
 
 ## MCP
 

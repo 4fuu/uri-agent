@@ -271,7 +271,6 @@ pub struct AgentRuntime {
     pending_updates: watch::Sender<Vec<PendingMessage>>,
     turn_completions: broadcast::Sender<TurnCompletion>,
     pending_restored: OnceCell<()>,
-    external_pending_enabled: AtomicBool,
 }
 
 #[async_trait]
@@ -324,7 +323,6 @@ impl AgentRuntime {
             pending_updates,
             turn_completions,
             pending_restored: OnceCell::new(),
-            external_pending_enabled: AtomicBool::new(false),
         }
     }
 
@@ -386,17 +384,6 @@ impl AgentRuntime {
         Ok(())
     }
 
-    async fn synchronize_pending_inputs(&self) -> Result<(usize, bool)> {
-        if !self.session.is_persisted().await {
-            return Ok((0, false));
-        }
-        let active = self.active_turn.lock().await;
-        let active_id = active.as_ref().map(|turn| turn.submission_id);
-        let mut pending = self.pending.lock().await;
-        self.merge_durable_pending_inputs(active_id, &mut pending)
-            .await
-    }
-
     async fn merge_durable_pending_inputs(
         &self,
         active_id: Option<u64>,
@@ -439,35 +426,6 @@ impl AgentRuntime {
             self.publish_pending(pending);
         }
         Ok((added, changed))
-    }
-
-    pub(crate) async fn reconcile_external_inputs(self: &Arc<Self>) -> Result<usize> {
-        self.external_pending_enabled.store(true, Ordering::Release);
-        self.prepare_context().await?;
-        let (added, changed) = self.synchronize_pending_inputs().await?;
-        if changed {
-            self.start_accepted_prompt().await?;
-        }
-        Ok(added)
-    }
-
-    pub(crate) async fn try_reconcile_external_inputs(self: &Arc<Self>) -> Result<usize> {
-        self.external_pending_enabled.store(true, Ordering::Release);
-        let Ok(active) = self.active_turn.try_lock() else {
-            return Ok(0);
-        };
-        self.prepare_context().await?;
-        let active_id = active.as_ref().map(|turn| turn.submission_id);
-        let mut pending = self.pending.lock().await;
-        let (added, changed) = self
-            .merge_durable_pending_inputs(active_id, &mut pending)
-            .await?;
-        drop(pending);
-        drop(active);
-        if changed {
-            self.start_accepted_prompt().await?;
-        }
-        Ok(added)
     }
 
     pub fn session(&self) -> &Session {
@@ -653,6 +611,9 @@ impl AgentRuntime {
     async fn prepared_submission(&self, prompt: AgentPrompt) -> Result<(String, Vec<UserContent>)> {
         if self.shutting_down.load(Ordering::Acquire) {
             bail!("Agent runtime is shutting down")
+        }
+        if self.session.is_archived().await {
+            bail!("session is archived")
         }
         let content = prompt_user_content(&prompt)?;
         let prompt = prompt.text.trim().to_string();
@@ -1100,13 +1061,8 @@ impl AgentRuntime {
         take_steer: bool,
         finish_previous: bool,
     ) -> Result<bool> {
-        let active = self.active_turn.lock().await;
-        let active_id = active.as_ref().map(|turn| turn.submission_id);
+        let _active = self.active_turn.lock().await;
         let mut pending = self.pending.lock().await;
-        if self.external_pending_enabled.load(Ordering::Acquire) {
-            self.merge_durable_pending_inputs(active_id, &mut pending)
-                .await?;
-        }
         if !take_steer {
             return Ok(false);
         }

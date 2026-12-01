@@ -118,6 +118,10 @@ fn app(state: AppState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/sessions", get(list_sessions))
         .route("/v1/sessions/{id}", get(session_detail))
+        .route(
+            "/v1/sessions/{id}/archived",
+            put(archive_session).delete(unarchive_session),
+        )
         .route("/v1/sessions/{id}/events", get(session_events))
         .route("/v1/sessions/{id}/events/stream", get(session_event_stream))
         .route("/v1/sessions/{id}/cancel", post(cancel))
@@ -151,6 +155,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
 struct SessionEntry {
     session: String,
     status: &'static str,
+    archived: bool,
 }
 
 async fn list_sessions(
@@ -172,7 +177,12 @@ async fn list_sessions(
             AgentStatus::Running => "running",
             AgentStatus::Closed => "closed",
         };
-        entries.push(SessionEntry { session, status });
+        let archived = handle.is_archived().await;
+        entries.push(SessionEntry {
+            session,
+            status,
+            archived,
+        });
     }
     Ok(Json(entries))
 }
@@ -181,6 +191,7 @@ async fn list_sessions(
 struct SessionDetail {
     session: String,
     status: &'static str,
+    archived: bool,
     answer: Option<String>,
 }
 
@@ -191,17 +202,61 @@ async fn session_detail(
 ) -> ApiResult<Json<SessionDetail>> {
     authorize(&state, &headers)?;
     let handle = resolve_session(&state, Some(&id)).await?;
+    Ok(Json(session_detail_value(&handle).await))
+}
+
+async fn session_detail_value(handle: &AgentHandle) -> SessionDetail {
     let status = match handle.status().await {
         AgentStatus::Idle => "idle",
         AgentStatus::Running => "running",
         AgentStatus::Closed => "closed",
     };
+    let archived = handle.is_archived().await;
     let answer = handle.result().await;
-    Ok(Json(SessionDetail {
+    SessionDetail {
         session: handle.session_id().to_string(),
         status,
+        archived,
         answer,
-    }))
+    }
+}
+
+async fn archive_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SessionDetail>> {
+    set_session_archived(state, headers, id, true).await
+}
+
+async fn unarchive_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SessionDetail>> {
+    set_session_archived(state, headers, id, false).await
+}
+
+async fn set_session_archived(
+    state: AppState,
+    headers: HeaderMap,
+    id: String,
+    archived: bool,
+) -> ApiResult<Json<SessionDetail>> {
+    authorize(&state, &headers)?;
+    let handle = resolve_session_with_resume(&state, Some(&id), false).await?;
+    handle.set_archived(archived).await.map_err(|error| {
+        if error.to_string().contains("running session") {
+            ApiError(
+                StatusCode::CONFLICT,
+                "cannot archive a running session; cancel or wait for the turn to finish"
+                    .to_string(),
+            )
+        } else {
+            api_error(error)
+        }
+    })?;
+    Ok(Json(session_detail_value(&handle).await))
 }
 
 #[derive(Deserialize)]
@@ -353,6 +408,12 @@ async fn messages(
         .validate()
         .map_err(|error| bad_request(format!("{error:#}")))?;
     let handle = resolve_session(&state, request.session.as_deref()).await?;
+    if handle.is_archived().await {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "session is archived; unarchive it before sending a message".to_string(),
+        ));
+    }
     let session = handle.session_id().to_string();
     match request.mode.as_deref().unwrap_or("prompt") {
         "steer" => {
@@ -902,6 +963,14 @@ async fn config_reload(
 }
 
 async fn resolve_session(state: &AppState, id: Option<&str>) -> ApiResult<AgentHandle> {
+    resolve_session_with_resume(state, id, true).await
+}
+
+async fn resolve_session_with_resume(
+    state: &AppState,
+    id: Option<&str>,
+    resume_pending: bool,
+) -> ApiResult<AgentHandle> {
     if let Some(id) = id {
         if let Some(handle) = state.sessions.lock().await.get(id).cloned() {
             return Ok(handle);
@@ -925,7 +994,11 @@ async fn resolve_session(state: &AppState, id: Option<&str>) -> ApiResult<AgentH
         &state.config.cwd,
         true,
     );
-    let handle = state.host.open_root(id, spec).await.map_err(api_error)?;
+    let handle = state
+        .host
+        .open_root_with_resume(id, spec, Default::default(), resume_pending)
+        .await
+        .map_err(api_error)?;
     state
         .sessions
         .lock()
@@ -1012,6 +1085,214 @@ mod tests {
             axum::serve(listener, app(state)).await.unwrap();
         });
         (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn session_archive_api_marks_offline_and_rejects_messages() {
+        let (_temporary, state) = test_state(Some("test-token")).await;
+        let session = format!("archive-http-{}", uuid::Uuid::now_v7().simple());
+        let initial = state.config.manager.current().await;
+        let spec = crate::execute::simple_spec(
+            &initial.provider,
+            &initial.model,
+            initial.thinking,
+            &state.config.cwd,
+            true,
+        );
+        let handle = state
+            .host
+            .open_root_with_resume(Some(&session), spec, Default::default(), false)
+            .await
+            .unwrap();
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session.to_string(), handle);
+        let (base, server) = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer test-token";
+
+        let response = client
+            .get(format!("{base}/v1/sessions/{session}"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert!(status.is_success(), "{status} {body}");
+        let detail: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(detail["archived"], false);
+
+        let archived: Value = client
+            .put(format!("{base}/v1/sessions/{session}/archived"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(archived["archived"], true);
+
+        let sessions: Value = client
+            .get(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["session"] == session)
+                .unwrap()["archived"],
+            true
+        );
+
+        let rejected = client
+            .post(format!("{base}/v1/messages"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({"session": session, "text": "hello", "wait": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+
+        let events: Value = client
+            .get(format!("{base}/v1/sessions/{session}/events"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| { event["kind"] == "session_archived" && event["archived"] == true })
+        );
+
+        let unarchived: Value = client
+            .delete(format!("{base}/v1/sessions/{session}/archived"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unarchived["archived"], false);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_tools_follow_the_process_online_registry() {
+        let (_temporary, state) = test_state(None).await;
+        let first_id = format!("first-{}", uuid::Uuid::now_v7().simple());
+        let second_id = format!("second-{}", uuid::Uuid::now_v7().simple());
+        let initial = state.config.manager.current().await;
+        let spec = crate::execute::simple_spec(
+            &initial.provider,
+            &initial.model,
+            initial.thinking,
+            &state.config.cwd,
+            true,
+        );
+        let first = state
+            .host
+            .open_root_with_resume(Some(&first_id), spec.clone(), Default::default(), false)
+            .await
+            .unwrap();
+        let second = state
+            .host
+            .open_root_with_resume(Some(&second_id), spec.clone(), Default::default(), false)
+            .await
+            .unwrap();
+        first.services().runtime.session().persist().await.unwrap();
+        second.services().runtime.session().persist().await.unwrap();
+
+        assert_eq!(
+            state
+                .host
+                .set_session_name(&first_id, "Crane")
+                .await
+                .unwrap(),
+            "Crane"
+        );
+        assert_eq!(
+            state
+                .host
+                .set_session_name(&second_id, "Crane")
+                .await
+                .unwrap(),
+            "Crane 2"
+        );
+        assert!(state.host.find_online_session("crane").await.is_some());
+        assert!(state.host.find_online_session(&second_id).await.is_some());
+
+        let source = crate::builtins::collaboration::CollaborationState::new(
+            first.services().runtime.session().clone(),
+            state.host.clone(),
+        );
+        let listing = crate::builtins::collaboration::list_participants(&source)
+            .await
+            .unwrap();
+        assert!(listing.contains("Online sessions: 2"));
+        assert!(listing.contains(&format!("session_id: {first_id}")));
+        assert!(listing.contains(&format!("session_id: {second_id}")));
+
+        second.set_archived(true).await.unwrap();
+        let listing = crate::builtins::collaboration::list_participants(&source)
+            .await
+            .unwrap();
+        assert!(listing.contains("Online sessions: 1"));
+        assert!(!listing.contains(&format!("session_id: {second_id}")));
+        assert!(state.host.find_online_session("Crane 2").await.is_none());
+        assert!(state.host.find_online_session(&second_id).await.is_none());
+        assert!(
+            crate::builtins::collaboration::send_tool_message(
+                &source, "Crane 2", "hello", None, None, None,
+            )
+            .await
+            .is_err()
+        );
+
+        second.set_archived(false).await.unwrap();
+        assert!(state.host.find_online_session("Crane 2").await.is_some());
+
+        second
+            .services()
+            .runtime
+            .session()
+            .set_collaboration_name("Crane")
+            .await
+            .unwrap();
+        second.close().await;
+        let reopened = state
+            .host
+            .open_root_with_resume(Some(&second_id), spec, Default::default(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .services()
+                .runtime
+                .session()
+                .collaboration_name()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Crane 2")
+        );
     }
 
     #[test]

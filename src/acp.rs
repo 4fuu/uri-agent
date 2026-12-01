@@ -164,10 +164,7 @@ impl AcpState {
             &cwd,
             false,
         );
-        let options = AgentOpenOptions {
-            collaboration_enabled: true,
-            extra_mcp,
-        };
+        let options = AgentOpenOptions { extra_mcp };
         let handle = self
             .host
             .open_root_with_options(requested, spec, options)

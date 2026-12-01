@@ -88,6 +88,8 @@ the active model does not advertise image input.
   and filtering belong to callers, not the runtime.
 - Sessions remain append-only. A turn boundary is durable before completion is
   published.
+- Session tools resolve open handles in the current process. The archived flag
+  is persistent and excludes a session from the online set.
 - A steer accepted while a turn is active is injected at a model boundary. If
   the session is idle, it becomes a queued prompt.
 - Project instructions are frozen into the startup context and never

@@ -80,9 +80,9 @@ UAT 只向模型暴露少量工具：
 | `notes_add` | 添加持久会话笔记 |
 | `notes_replace` | 替换持久会话笔记 |
 | `notes_delete` | 删除持久会话笔记 |
-| `session_list` | 列出活跃会话 |
+| `session_list` | 列出当前进程的在线会话 |
 | `session_set_name` | 命名当前会话 |
-| `session_send` | 向其他活跃会话发送消息 |
+| `session_send` | 向其他在线会话发送消息 |
 | `apply_patch` | 应用一个事务性的多文件 Codex 风格 patch |
 | `code_exec` | 运行 JavaScript 脚本，在脚本内调用其他工具和脚本专用的 `mcp` 对象 |
 | `tool_search` | 按名称、模块或关键词查询工具与 MCP 的完整签名 |
@@ -128,6 +128,13 @@ curl -s http://127.0.0.1:8737/v1/messages \
 curl -s http://127.0.0.1:8737/v1/sessions/<session-id> \
   -H 'Authorization: Bearer change-me'
 
+# 归档或恢复会话。运行中的会话必须先完成或取消。
+curl -s -X PUT http://127.0.0.1:8737/v1/sessions/<session-id>/archived \
+  -H 'Authorization: Bearer change-me'
+
+curl -s -X DELETE http://127.0.0.1:8737/v1/sessions/<session-id>/archived \
+  -H 'Authorization: Bearer change-me'
+
 # 向正在运行的 turn 注入 steer 输入。
 curl -s http://127.0.0.1:8737/v1/messages \
   -H 'Authorization: Bearer change-me' \
@@ -147,9 +154,10 @@ curl -N http://127.0.0.1:8737/v1/sessions/<session-id>/events/stream \
 ```
 
 对话端点：`GET /v1/health`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、
-`GET /v1/sessions/{id}/events`、`GET /v1/sessions/{id}/events/stream`、
-`POST /v1/messages`、`POST /v1/sessions/{id}/cancel`。配置端点位于
-`/v1/config`。绑定非 loopback 地址时必须设置 `UAT_HTTP_TOKEN`；所有
+`PUT/DELETE /v1/sessions/{id}/archived`、`GET /v1/sessions/{id}/events`、
+`GET /v1/sessions/{id}/events/stream`、`POST /v1/messages`、
+`POST /v1/sessions/{id}/cancel`。配置端点位于 `/v1/config`。绑定非 loopback
+地址时必须设置 `UAT_HTTP_TOKEN`；所有
 `/v1/config` 路由即使只绑定 loopback 也必须设置 token。
 
 一个 `uat serve` 进程可以同时持有多个独立会话。不传 `session` 会创建新会话；
@@ -166,8 +174,8 @@ uat --cwd /path/to/project acp
 
 适配器支持多会话、文本/图片/resource-link 提示词、取消、列表、恢复/回放、关闭，
 以及持久化的幂等键。V1 还接受客户端提供的 stdio 和 Streamable HTTP MCP
-服务器；V2 不广告会话级 MCP 传输，请在 `mcp.json` 中配置。HTTP 与会话协作
-工具保持不变。
+服务器；V2 不广告会话级 MCP 传输，请在 `mcp.json` 中配置。HTTP 与同进程
+会话工具仍然可用。
 
 ## 会话与上下文
 
@@ -175,10 +183,13 @@ uat --cwd /path/to/project acp
 后可以恢复待处理输入；接近模型上限时用摘要做上下文检查点。`notes_*` 工具是
 持久工作记录，`grep` 和 `semantic_search` 面向当前工作区。
 
-`session_list`、`session_set_name` 和 `session_send` 用于协调已经运行的 UAT
-进程。`session_send` 使用 `delivery: "steer"` 在目标的下一个模型边界注入，使用
-`delivery: "queue"` 安排到后续 turn。发送成功只代表目标持久接收了消息，不代表
-任务已经完成。
+`session_list`、`session_set_name` 和 `session_send` 用于协调同一进程内的
+在线会话。`session_send` 使用 `delivery: "steer"` 在目标的下一个模型边界注入，
+使用 `delivery: "queue"` 安排到后续 turn。发送成功只代表目标持久接收了消息，
+不代表任务已经完成。
+
+已归档会话保留上下文、笔记、事件和待处理输入，但不会出现在会话工具中，也
+拒绝 HTTP 消息。归档状态跨重启保留，通过 HTTP 归档接口修改。
 
 ## MCP
 

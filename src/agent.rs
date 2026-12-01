@@ -22,19 +22,9 @@ use tokio::sync::Mutex;
 
 pub const ROOT_AGENT_DEPTH: u8 = 1;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentOpenOptions {
-    pub collaboration_enabled: bool,
     pub extra_mcp: BTreeMap<String, serde_json::Value>,
-}
-
-impl Default for AgentOpenOptions {
-    fn default() -> Self {
-        Self {
-            collaboration_enabled: true,
-            extra_mcp: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -302,13 +292,13 @@ pub struct AgentServices {
     pub runtime: Arc<AgentRuntime>,
     pub context_window: usize,
     pub model_ready: bool,
-    collaboration: Option<CollaborationState>,
     plugins: Arc<PluginRegistry>,
 }
 
 struct AgentInstance {
     services: AgentServices,
     closed: AtomicBool,
+    state_lock: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -335,9 +325,8 @@ impl AgentHandle {
     }
 
     pub async fn submit_prompt(&self, prompt: AgentPrompt, kind: SubmitKind) -> Result<u64> {
-        if self.instance.closed.load(Ordering::Acquire) {
-            anyhow::bail!("Agent handle is closed");
-        }
+        let _state = self.instance.state_lock.lock().await;
+        self.ensure_open().await?;
         Ok(self
             .instance
             .services
@@ -348,9 +337,8 @@ impl AgentHandle {
     }
 
     pub async fn submit_prompt_exclusive(&self, prompt: AgentPrompt) -> Result<u64> {
-        if self.instance.closed.load(Ordering::Acquire) {
-            anyhow::bail!("Agent handle is closed");
-        }
+        let _state = self.instance.state_lock.lock().await;
+        self.ensure_open().await?;
         Ok(self
             .instance
             .services
@@ -358,6 +346,40 @@ impl AgentHandle {
             .submit_prompt_exclusive(prompt)
             .await?
             .id)
+    }
+
+    async fn ensure_open(&self) -> Result<()> {
+        if self.instance.closed.load(Ordering::Acquire) {
+            anyhow::bail!("Agent handle is closed");
+        }
+        if self.instance.services.runtime.session().is_archived().await {
+            anyhow::bail!("session is archived");
+        }
+        Ok(())
+    }
+
+    pub async fn is_archived(&self) -> bool {
+        self.instance.services.runtime.session().is_archived().await
+    }
+
+    pub async fn set_archived(&self, archived: bool) -> Result<()> {
+        let _state = self.instance.state_lock.lock().await;
+        if self.instance.closed.load(Ordering::Acquire) {
+            anyhow::bail!("Agent handle is closed");
+        }
+        if archived && self.status().await == AgentStatus::Running {
+            anyhow::bail!("cannot archive a running session");
+        }
+        self.instance
+            .services
+            .runtime
+            .session()
+            .set_archived(archived)
+            .await?;
+        if !archived {
+            self.instance.services.runtime.resume_pending().await?;
+        }
+        Ok(())
     }
 
     pub async fn status(&self) -> AgentStatus {
@@ -391,9 +413,6 @@ impl AgentHandle {
             return;
         }
         self.instance.services.runtime.shutdown().await;
-        if let Some(collaboration) = &self.instance.services.collaboration {
-            let _ = collaboration.shutdown().await;
-        }
         let _ = self.instance.services.plugins.shutdown().await;
         self.host
             .remove(self.session_id(), Arc::as_ptr(&self.instance) as usize)
@@ -408,6 +427,7 @@ struct AgentHostInner {
     cwd: PathBuf,
     active: Mutex<HashMap<String, Weak<AgentInstance>>>,
     open_lock: Mutex<()>,
+    name_lock: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -431,6 +451,7 @@ impl AgentHost {
                 cwd,
                 active: Mutex::new(HashMap::new()),
                 open_lock: Mutex::new(()),
+                name_lock: Mutex::new(()),
             }),
         })
     }
@@ -452,7 +473,7 @@ impl AgentHost {
             .await
     }
 
-    async fn open_root_with_resume(
+    pub(crate) async fn open_root_with_resume(
         &self,
         requested: Option<&str>,
         spec: AgentSpec,
@@ -484,9 +505,16 @@ impl AgentHost {
         if let Some(handle) = self.active(session.id()).await {
             return Ok(handle);
         }
-        let resume_pending = resume_pending && !session.pending_inputs().await?.is_empty();
+        let resume_pending = resume_pending
+            && !session.is_archived().await
+            && !session.pending_inputs().await?.is_empty();
         let services = self.build_services(session.clone(), &options).await?;
         if let Err(error) = services.runtime.prepare_context().await {
+            services.runtime.shutdown().await;
+            let _ = services.plugins.shutdown().await;
+            return Err(error);
+        }
+        if let Err(error) = self.ensure_unique_session_name(&session).await {
             services.runtime.shutdown().await;
             let _ = services.plugins.shutdown().await;
             return Err(error);
@@ -494,6 +522,7 @@ impl AgentHost {
         let instance = Arc::new(AgentInstance {
             services,
             closed: AtomicBool::new(false),
+            state_lock: Mutex::new(()),
         });
         self.inner.active.lock().await.insert(
             instance.services.runtime.session().id().to_string(),
@@ -522,6 +551,122 @@ impl AgentHost {
             host: self.clone(),
             instance,
         })
+    }
+
+    pub(crate) async fn active_sessions(&self) -> Vec<AgentHandle> {
+        let instances = {
+            let mut active = self.inner.active.lock().await;
+            active.retain(|_, instance| instance.upgrade().is_some());
+            active
+                .values()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>()
+        };
+        instances
+            .into_iter()
+            .map(|instance| AgentHandle {
+                host: self.clone(),
+                instance,
+            })
+            .collect()
+    }
+
+    pub(crate) async fn online_sessions(&self) -> Vec<AgentHandle> {
+        let handles = self.active_sessions().await;
+        let mut online = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if !handle.is_archived().await && handle.status().await != AgentStatus::Closed {
+                online.push(handle);
+            }
+        }
+        online
+    }
+
+    pub(crate) async fn find_online_session(&self, target: &str) -> Option<AgentHandle> {
+        let handles = self.online_sessions().await;
+        if let Some(handle) = handles.iter().find(|handle| handle.session_id() == target) {
+            return Some(handle.clone());
+        }
+        let normalized = crate::session::normalize_collaboration_name(target);
+        for handle in handles {
+            let name = handle
+                .services()
+                .runtime
+                .session()
+                .collaboration_name()
+                .await
+                .ok()
+                .flatten();
+            if name.as_deref().is_some_and(|name| {
+                crate::session::normalize_collaboration_name(name) == normalized
+            }) {
+                return Some(handle);
+            }
+        }
+        None
+    }
+
+    pub(crate) async fn set_session_name(
+        &self,
+        session_id: &str,
+        requested: &str,
+    ) -> Result<String> {
+        let current = self
+            .active(session_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("current session is not active"))?;
+        self.assign_session_name(current.services().runtime.session(), requested)
+            .await
+    }
+
+    async fn ensure_unique_session_name(&self, session: &Session) -> Result<()> {
+        if let Some(name) = session.collaboration_name().await? {
+            self.assign_session_name(session, &name).await?;
+        }
+        Ok(())
+    }
+
+    async fn assign_session_name(&self, session: &Session, requested: &str) -> Result<String> {
+        let _names = self.inner.name_lock.lock().await;
+        let requested = crate::session::validate_collaboration_name(requested)?;
+        let others = self.online_sessions().await;
+        let mut suffix = 1_u64;
+        loop {
+            let candidate = if suffix == 1 {
+                requested.clone()
+            } else {
+                format!("{requested} {suffix}")
+            };
+            let normalized = crate::session::normalize_collaboration_name(&candidate);
+            let mut conflict = false;
+            for handle in &others {
+                if handle.session_id() == session.id() {
+                    continue;
+                }
+                if handle.session_id().eq_ignore_ascii_case(&normalized) {
+                    conflict = true;
+                    break;
+                }
+                let name = handle
+                    .services()
+                    .runtime
+                    .session()
+                    .collaboration_name()
+                    .await
+                    .ok()
+                    .flatten();
+                if name.as_deref().is_some_and(|name| {
+                    crate::session::normalize_collaboration_name(name) == normalized
+                }) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if !conflict {
+                return session.set_collaboration_name(&candidate).await;
+            }
+            suffix += 1;
+        }
     }
 
     async fn remove(&self, session_id: &str, instance: usize) {
@@ -607,9 +752,7 @@ impl AgentHost {
     ) -> Result<AgentServices> {
         let context_state = ContextState::new(session.clone());
         let spec = session.spec().await;
-        let collaboration_state = options
-            .collaboration_enabled
-            .then(|| CollaborationState::new(session.clone()));
+        let collaboration_state = CollaborationState::new(session.clone(), self.clone());
         let plugins = crate::builtins::plugins_with_mcp(
             &self.inner.cwd,
             self.inner.manager.directory(),
@@ -626,13 +769,15 @@ impl AgentHost {
             &mut model_tools,
             self.inner.environment.clone(),
         ))?;
-        if let Some(state) = &collaboration_state {
-            model_tools.register(crate::builtins::traditional::SteerTool::list(state.clone()))?;
-            model_tools.register(crate::builtins::traditional::SteerTool::set_name(
-                state.clone(),
-            ))?;
-            model_tools.register(crate::builtins::traditional::SteerTool::send(state.clone()))?;
-        }
+        model_tools.register(crate::builtins::traditional::SteerTool::list(
+            collaboration_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::SteerTool::set_name(
+            collaboration_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::SteerTool::send(
+            collaboration_state,
+        ))?;
         model_tools.register(crate::builtins::traditional::NotesTool::list(
             context_state.clone(),
         ))?;
@@ -687,14 +832,10 @@ impl AgentHost {
         ));
         runtime.set_compaction_settings(active.compaction).await;
         runtime.set_max_output_tokens(spec.max_output_tokens).await;
-        if let Some(state) = &collaboration_state {
-            state.start(&runtime).await?;
-        }
         Ok(AgentServices {
             runtime,
             context_window,
             model_ready,
-            collaboration: collaboration_state,
             plugins,
         })
     }

@@ -20,9 +20,9 @@ notes_read(id, offset?, limit?)
 notes_add(title, content)
 notes_replace(id, title, content)
 notes_delete(id)
-session_list(scope?)
+session_list()
 session_set_name(name)
-session_send(target, message, delivery?, reply?, scope?, in_reply_to?)
+session_send(target, message, delivery?, reply?, in_reply_to?)
 apply_patch(patch)
 code_exec(code)
 tool_search(query)
@@ -37,7 +37,7 @@ UAT exposes these entry modes:
 - no prompt: a line-oriented REPL;
 - `-x [PROMPT]`: one non-interactive turn, final reply to stdout, progress to
   stderr;
-- `serve`: HTTP ingress with session, steer, cancel, and health routes;
+- `serve`: HTTP ingress with session, archive, steer, cancel, and health routes;
 - `acp`: ACP v1/v2 over stdio, reusing the same sessions and runtime;
 - `mcp auth`: OAuth authorization for a configured remote MCP server.
 

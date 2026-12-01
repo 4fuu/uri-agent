@@ -1,182 +1,73 @@
-//! Cross-session messaging and presence. A session advertises itself while an
-//! `uat` process is active; `session_send` turns one text message into durable
-//! input for another active session.
+//! Messaging between online sessions in the current process.
 
-use crate::agent::SubmitKind;
+use crate::agent::{AgentHost, AgentPrompt, SubmitKind};
 use crate::config::display_path;
-use crate::runtime::AgentRuntime;
-use crate::session::{
-    CollaborationOwnershipConflict, CollaborationParticipant, CollaborationStatus, Session,
-};
+use crate::session::{CollaborationParticipant, CollaborationStatus, Session};
 use anyhow::{Result, anyhow, bail};
-use rig::message::UserContent;
 use std::fmt::Write as _;
-use std::sync::{Arc, Weak};
-use std::time::Duration;
-use tokio::sync::{Mutex, OnceCell};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
-const MAX_PREVIEW_CHARS: usize = 240;
 const MAX_SUMMARY_CHARS: usize = 200;
 
 #[derive(Clone)]
 pub(crate) struct CollaborationState {
-    inner: Arc<CollaborationStateInner>,
-}
-
-struct CollaborationStateInner {
     session: Session,
-    instance_id: String,
-    runtime: OnceCell<Weak<AgentRuntime>>,
-    cancellation: CancellationToken,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    host: AgentHost,
 }
 
 impl CollaborationState {
-    pub(crate) fn new(session: Session) -> Self {
-        Self {
-            inner: Arc::new(CollaborationStateInner {
-                session,
-                instance_id: Uuid::now_v7().simple().to_string(),
-                runtime: OnceCell::new(),
-                cancellation: CancellationToken::new(),
-                worker: Mutex::new(None),
-            }),
-        }
-    }
-
-    pub(crate) async fn start(&self, runtime: &Arc<AgentRuntime>) -> Result<()> {
-        self.inner
-            .runtime
-            .set(Arc::downgrade(runtime))
-            .map_err(|_| anyhow!("collaboration runtime is already bound"))?;
-        if self.inner.session.is_persisted().await {
-            self.refresh_presence(runtime).await?;
-        }
-        let state = self.clone();
-        let worker = tokio::spawn(async move { state.run().await });
-        *self.inner.worker.lock().await = Some(worker);
-        Ok(())
-    }
-
-    async fn run(&self) {
-        let mut last_heartbeat = None;
-        loop {
-            if self.inner.cancellation.is_cancelled() {
-                break;
-            }
-            if self.inner.session.is_persisted().await
-                && let Some(runtime) = self.runtime()
-            {
-                let now = tokio::time::Instant::now();
-                if last_heartbeat.is_none_or(|last| now.duration_since(last) >= HEARTBEAT_INTERVAL)
-                {
-                    if let Err(error) = self.refresh_presence(&runtime).await {
-                        if error.is::<CollaborationOwnershipConflict>() {
-                            break;
-                        }
-                        tokio::select! {
-                            () = self.inner.cancellation.cancelled() => break,
-                            () = tokio::time::sleep(POLL_INTERVAL) => {}
-                        }
-                        continue;
-                    }
-                    last_heartbeat = Some(now);
-                }
-                let _ = runtime.try_reconcile_external_inputs().await;
-            }
-            tokio::select! {
-                () = self.inner.cancellation.cancelled() => break,
-                () = tokio::time::sleep(POLL_INTERVAL) => {}
-            }
-        }
-    }
-
-    fn runtime(&self) -> Option<Arc<AgentRuntime>> {
-        self.inner.runtime.get().and_then(Weak::upgrade)
-    }
-
-    fn runtime_snapshot(&self) -> Result<(Arc<AgentRuntime>, CollaborationStatus, usize)> {
-        let runtime = self
-            .runtime()
-            .ok_or_else(|| anyhow!("collaboration runtime is unavailable"))?;
-        let (working, queued) = runtime.collaboration_snapshot();
-        let status = if working {
-            CollaborationStatus::Working
-        } else {
-            CollaborationStatus::Idle
-        };
-        Ok((runtime, status, queued))
-    }
-
-    async fn refresh_presence(&self, runtime: &Arc<AgentRuntime>) -> Result<Option<String>> {
-        let (working, queued) = runtime.collaboration_snapshot();
-        let status = if working {
-            CollaborationStatus::Working
-        } else {
-            CollaborationStatus::Idle
-        };
-        self.inner
-            .session
-            .refresh_collaboration_presence(&self.inner.instance_id, status, queued)
-            .await
-    }
-
-    async fn ensure_presence(&self) -> Result<Option<String>> {
-        let (runtime, _, _) = self.runtime_snapshot()?;
-        let name = self.refresh_presence(&runtime).await?;
-        runtime.reconcile_external_inputs().await?;
-        Ok(name)
-    }
-
-    async fn set_name(&self, requested: &str) -> Result<String> {
-        let (_, status, queued) = self.runtime_snapshot()?;
-        self.inner
-            .session
-            .set_collaboration_name(&self.inner.instance_id, requested, status, queued)
-            .await
-    }
-
-    pub(crate) async fn shutdown(&self) -> Result<()> {
-        self.inner.cancellation.cancel();
-        if let Some(worker) = self.inner.worker.lock().await.take() {
-            let _ = worker.await;
-        }
-        self.inner
-            .session
-            .clear_collaboration_presence(&self.inner.instance_id)
-            .await
+    pub(crate) fn new(session: Session, host: AgentHost) -> Self {
+        Self { session, host }
     }
 }
 
-pub(crate) async fn list_participants(
-    state: &CollaborationState,
-    scope: Option<&str>,
-) -> Result<String> {
-    let all_projects = parse_scope(scope)?;
-    state.ensure_presence().await?;
-    let participants = state
-        .inner
-        .session
-        .collaboration_participants(all_projects)
-        .await?;
-    Ok(format_participants(
-        &participants,
-        state.inner.session.id(),
-        all_projects,
-    ))
+pub(crate) async fn list_participants(state: &CollaborationState) -> Result<String> {
+    let handles = state.host.online_sessions().await;
+    let mut participants = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let session = handle.services().runtime.session();
+        let spec = session.spec().await;
+        let (working, queued) = handle.services().runtime.collaboration_snapshot();
+        participants.push(CollaborationParticipant {
+            session_id: session.id().to_string(),
+            name: session.collaboration_name().await?,
+            cwd: session.project_directory().to_path_buf(),
+            provider: spec.provider,
+            model: spec.model,
+            summary: session.first_user_text().await?,
+            status: if working {
+                CollaborationStatus::Working
+            } else {
+                CollaborationStatus::Idle
+            },
+            queued,
+        });
+    }
+    participants.sort_by(|left, right| {
+        left.name
+            .is_none()
+            .cmp(&right.name.is_none())
+            .then_with(|| {
+                left.name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .cmp(&right.name.as_deref().unwrap_or_default().to_lowercase())
+            })
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
+    Ok(format_participants(&participants, state.session.id()))
 }
 
 pub(crate) async fn name_session(state: &CollaborationState, name: &str) -> Result<String> {
-    let name = state.set_name(name).await?;
+    let name = state
+        .host
+        .set_session_name(state.session.id(), name)
+        .await?;
     Ok(format!(
-        "Collaboration name: {name}\nSession ID: {}",
-        state.inner.session.id()
+        "Session name: {name}\nSession ID: {}",
+        state.session.id()
     ))
 }
 
@@ -186,10 +77,9 @@ pub(crate) async fn send_tool_message(
     message: &str,
     delivery: Option<&str>,
     reply: Option<&str>,
-    scope: Option<&str>,
     in_reply_to: Option<&str>,
 ) -> Result<String> {
-    let options = SendOptions::parse(delivery, reply, scope, in_reply_to)?;
+    let options = SendOptions::parse(delivery, reply, in_reply_to)?;
     send_message(state, target, message, options).await
 }
 
@@ -200,54 +90,39 @@ async fn send_message(
     options: SendOptions,
 ) -> Result<String> {
     if body.trim().is_empty() {
-        bail!("collaboration message cannot be empty")
+        bail!("session message cannot be empty")
     }
     if body.len() > MAX_MESSAGE_BYTES {
-        bail!("collaboration message cannot exceed 32 KiB")
+        bail!("session message cannot exceed 32 KiB")
     }
-    let source_name = state.ensure_presence().await?;
+    let source_name = state.session.collaboration_name().await?;
     let target = state
-        .inner
-        .session
-        .collaboration_participant(target, options.all_projects, false)
-        .await?
-        .ok_or_else(|| anyhow!("active collaboration participant not found: {target}"))?;
-    if target.session_id == state.inner.session.id() {
-        bail!("cannot send a collaboration message to the current session")
+        .host
+        .find_online_session(target)
+        .await
+        .ok_or_else(|| anyhow!("online session not found: {target}"))?;
+    if target.session_id() == state.session.id() {
+        bail!("cannot send a session message to the current session")
     }
-    let target_instance = target
-        .instance_id
-        .as_deref()
-        .ok_or_else(|| anyhow!("collaboration participant is no longer active"))?;
+    let target_session = target.services().runtime.session();
+    let target_name = target_session.collaboration_name().await?;
+    let target_session_id = target_session.id().to_string();
     let message_id = format!("cm_{}", Uuid::now_v7().simple());
-    let reply_scope_all = target.cwd != state.inner.session.project_directory();
     let envelope = collaboration_envelope(
-        state.inner.session.id(),
+        state.session.id(),
         source_name.as_deref(),
         &message_id,
         options.delivery,
         options.reply_requested,
         options.in_reply_to.as_deref(),
-        reply_scope_all,
         body,
     );
-    let preview = collaboration_preview(source_name.as_deref(), state.inner.session.id(), body);
-    let pending_id = state
-        .inner
-        .session
-        .deliver_collaboration_input(
-            &target.session_id,
-            target_instance,
-            options.delivery.submit_kind(),
-            &preview,
-            &[UserContent::text(envelope)],
-        )
-        .await?
-        .ok_or_else(|| anyhow!("collaboration participant stopped before accepting message"))?;
+    let pending_id = target
+        .submit_prompt(AgentPrompt::text(envelope), options.delivery.submit_kind())
+        .await?;
     Ok(format!(
-        "Message accepted.\nmessage_id: {message_id}\ntarget_name: {}\ntarget_session_id: {}\ndelivery: {}\npending_input_id: {pending_id}\nreply_requested: {}",
-        target.name.as_deref().unwrap_or("(not set)"),
-        target.session_id,
+        "Message accepted.\nmessage_id: {message_id}\ntarget_name: {}\ntarget_session_id: {target_session_id}\ndelivery: {}\npending_input_id: {pending_id}\nreply_requested: {}",
+        target_name.as_deref().unwrap_or("(not set)"),
         options.delivery.as_str(),
         options.reply_requested,
     ))
@@ -278,7 +153,6 @@ impl Delivery {
 struct SendOptions {
     delivery: Delivery,
     reply_requested: bool,
-    all_projects: bool,
     in_reply_to: Option<String>,
 }
 
@@ -286,7 +160,6 @@ impl SendOptions {
     fn parse(
         delivery: Option<&str>,
         reply: Option<&str>,
-        scope: Option<&str>,
         in_reply_to: Option<&str>,
     ) -> Result<Self> {
         let delivery = match delivery {
@@ -299,7 +172,6 @@ impl SendOptions {
             Some("requested") => true,
             Some(_) => bail!("reply must be none or requested"),
         };
-        let all_projects = parse_scope(scope)?;
         let in_reply_to = match in_reply_to {
             None => None,
             Some(value) => {
@@ -317,17 +189,8 @@ impl SendOptions {
         Ok(Self {
             delivery,
             reply_requested,
-            all_projects,
             in_reply_to,
         })
-    }
-}
-
-fn parse_scope(scope: Option<&str>) -> Result<bool> {
-    match scope {
-        None | Some("project") => Ok(false),
-        Some("all") => Ok(true),
-        Some(_) => bail!("scope must be project or all"),
     }
 }
 
@@ -366,23 +229,15 @@ fn write_participant(
         "{indent}summary: {}",
         bounded_line(&participant.summary, MAX_SUMMARY_CHARS)
     );
-    if let Some(last_seen) = participant.last_seen {
-        let _ = writeln!(output, "{indent}last_seen: {}", last_seen.to_rfc3339());
-    }
 }
 
 fn format_participants(
     participants: &[CollaborationParticipant],
     current_session_id: &str,
-    all_projects: bool,
 ) -> String {
-    let mut output = format!(
-        "Active sessions: {} (scope={})\n",
-        participants.len(),
-        if all_projects { "all" } else { "project" }
-    );
+    let mut output = format!("Online sessions: {}\n", participants.len());
     if participants.is_empty() {
-        output.push_str("No active sessions.\n");
+        output.push_str("No online sessions.\n");
         return output;
     }
     for participant in participants {
@@ -409,13 +264,6 @@ fn bounded_line(text: &str, max_chars: usize) -> String {
     bounded
 }
 
-fn collaboration_preview(source_name: Option<&str>, source_id: &str, body: &str) -> String {
-    let source = source_name.unwrap_or("unnamed session");
-    let prefix = format!("Message from {source} ({source_id}): ");
-    let remaining = MAX_PREVIEW_CHARS.saturating_sub(prefix.chars().count());
-    format!("{prefix}{}", bounded_line(body, remaining))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn collaboration_envelope(
     source_id: &str,
@@ -424,7 +272,6 @@ fn collaboration_envelope(
     delivery: Delivery,
     reply_requested: bool,
     in_reply_to: Option<&str>,
-    reply_scope_all: bool,
     body: &str,
 ) -> String {
     let mut output = String::from("<collaboration_message>\n  <source>\n");
@@ -462,9 +309,6 @@ fn collaboration_envelope(
             "in_reply_to".to_string(),
             serde_json::Value::from(message_id),
         );
-        if reply_scope_all {
-            arguments.insert("scope".to_string(), serde_json::Value::from("all"));
-        }
         let step = serde_json::json!({"name": "session_send", "arguments": arguments});
         output.push_str("  <reply requested=\"true\">\n");
         let _ = writeln!(
