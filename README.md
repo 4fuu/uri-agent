@@ -1,5 +1,5 @@
 <p align="center">
-  <strong>UAT</strong>
+  <img src="docs/assets/logo.svg" width="420" alt="UAT logo">
 </p>
 
 # UAT
@@ -20,16 +20,44 @@ text. Callers own files and process composition.
 
 ## Quick start
 
-Requirements: stable Rust, and a model provider credential. Search also uses a
-bundled or downloaded `rg`.
+### Requirements
+
+- credentials for a supported model provider;
+- stable Rust only when building from source.
+
+### Install
+
+With Homebrew on Apple Silicon macOS:
 
 ```bash
-# Release archives bundle the native retrieval library. For a source build,
-# stage it first (see docs/development.md#native-retrieval-assets).
-cargo build --release --bin uat
+brew tap 4fuu/uri-agent https://github.com/4fuu/uri-agent
+brew install 4fuu/uri-agent/uri-agent
+```
 
+With Scoop on 64-bit Windows:
+
+```powershell
+scoop bucket add uri-agent https://github.com/4fuu/uri-agent
+scoop install uri-agent
+```
+
+On x86-64 or ARM64 Linux, the installer verifies the release checksum and
+installs the complete versioned bundle under `~/.local/bin`:
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/4fuu/uri-agent/main/scripts/install.sh | sh
+```
+
+Every installation method above includes the matching zvec dynamic library,
+Jieba dictionaries, and embedding model. UAT does not download these semantic
+retrieval assets at runtime. Source builds must prepare the same assets as
+described in the [development guide](docs/development.md#native-retrieval-assets).
+
+### Run your first turn
+
+```bash
 export DEEPSEEK_API_KEY=...
-./target/release/uat -x "summarize this repository"
+uat -x "summarize this repository"
 ```
 
 `uat -x "<prompt>"` runs one turn, prints only the final assistant reply to

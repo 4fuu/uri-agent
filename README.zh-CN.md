@@ -1,5 +1,5 @@
 <p align="center">
-  <strong>UAT</strong>
+  <img src="docs/assets/logo.svg" width="420" alt="UAT 标志">
 </p>
 
 # UAT
@@ -19,16 +19,43 @@ code_exec、MCP、持久笔记、语义搜索和 HTTP 入口。提示词可以�
 
 ## 快速开始
 
-需要稳定版 Rust 和一个模型 Provider 凭据。搜索会使用内置或自动下载的
-`rg`。
+### 环境要求
+
+- 受支持模型 Provider 的凭据；
+- 只有从源码构建时才需要稳定版 Rust。
+
+### 安装
+
+在 Apple Silicon macOS 上使用 Homebrew：
 
 ```bash
-# 发布包已内置原生 retrieval 库；源码构建需要先准备资源，
-# 见 docs/development.md#native-retrieval-assets。
-cargo build --release --bin uat
+brew tap 4fuu/uri-agent https://github.com/4fuu/uri-agent
+brew install 4fuu/uri-agent/uri-agent
+```
 
+在 64 位 Windows 上使用 Scoop：
+
+```powershell
+scoop bucket add uri-agent https://github.com/4fuu/uri-agent
+scoop install uri-agent
+```
+
+在 x86-64 或 ARM64 Linux 上，安装脚本会校验发布包的校验和，并将完整的版本化
+安装包写入 `~/.local/bin`：
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/4fuu/uri-agent/main/scripts/install.sh | sh
+```
+
+以上每种安装方式都包含匹配的 zvec 动态库、Jieba 词典和嵌入模型。UAT 运行时不会
+下载这些语义检索资产。源码构建需要按[开发文档](docs/development.md#native-retrieval-assets)
+准备同一套资源。
+
+### 运行第一个 turn
+
+```bash
 export DEEPSEEK_API_KEY=...
-./target/release/uat -x "总结这个仓库"
+uat -x "总结这个仓库"
 ```
 
 `uat -x "<prompt>"` 只运行一轮，stdout 只输出最终回复，进度写到 stderr，然后
