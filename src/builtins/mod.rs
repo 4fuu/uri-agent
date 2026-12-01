@@ -2,11 +2,13 @@ mod apply_patch;
 pub(crate) mod collaboration;
 pub(crate) mod context;
 mod grep;
-mod mcp;
+pub(crate) mod mcp;
 mod project;
+pub(crate) mod tool_search;
 pub(crate) mod traditional;
 mod uat_docs;
 
+pub use mcp::authorize_oauth;
 pub(crate) use mcp::{GLOBAL_CONFIG as MCP_GLOBAL_CONFIG, PROJECT_CONFIG as MCP_PROJECT_CONFIG};
 pub use uat_docs::docs_output;
 
@@ -93,9 +95,17 @@ pub(super) fn normalize_line_endings(text: &str) -> String {
 }
 
 pub fn plugins(cwd: &Path, config_directory: &Path) -> PluginRegistry {
+    plugins_with_mcp(cwd, config_directory, &Default::default())
+}
+
+pub fn plugins_with_mcp(
+    cwd: &Path,
+    config_directory: &Path,
+    extra_mcp: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> PluginRegistry {
     let mut plugins = PluginRegistry::new();
     plugins.add(project::ProjectInstructions::new(cwd));
-    plugins.add(mcp::McpPlugin::new(cwd, config_directory));
+    plugins.add(mcp::McpPlugin::new(cwd, config_directory).with_extra(extra_mcp.clone()));
     plugins.add(apply_patch::ApplyPatchTool::new(cwd));
     plugins.add(traditional::TraditionalToolsPlugin::new(cwd));
     plugins

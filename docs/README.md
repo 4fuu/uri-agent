@@ -5,9 +5,9 @@ working session. This directory owns the detailed behavior.
 
 | Topic | Document |
 | --- | --- |
-| Tools, codemode, search, notes, MCP, steering | [Tools](tools.md) |
+| Tools, code exec, search, notes, MCP, steering | [Tools](tools.md) |
 | Models, credentials, settings, environment variables, MCP config | [Configuration](configuration.md) |
-| Sessions, HTTP API, resume, compaction | [Sessions and HTTP](sessions.md) |
+| Sessions, HTTP API, ACP, resume, compaction | [Sessions and HTTP](sessions.md) |
 | Project instructions and frozen startup context | [Context](context.md) |
 | Module ownership, change rules, verification | [Development](development.md) |
 | Versioning and release workflow | [Release](release.md) |

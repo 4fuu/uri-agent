@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod agent;
 mod atomic_file;
 pub mod builtins;

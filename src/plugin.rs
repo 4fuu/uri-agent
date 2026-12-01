@@ -12,8 +12,13 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use tokio_util::sync::CancellationToken;
 
 pub use crate::tool_download::{BinaryDownload, DownloadArchive};
+
+tokio::task_local! {
+    pub(crate) static TOOL_CANCEL: CancellationToken;
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelToolDescriptor {
@@ -68,11 +73,34 @@ pub trait ModelTool: Send + Sync {
     fn descriptor(&self) -> ModelToolDescriptor;
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput>;
+
+    async fn execute_cancellable(
+        &self,
+        arguments: &Value,
+        _cancel: &CancellationToken,
+    ) -> Result<ModelToolOutput> {
+        self.execute(arguments).await
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub module: String,
+    pub invocation: Option<String>,
+}
+
+#[async_trait]
+pub trait ToolCatalogSource: Send + Sync {
+    async fn catalog_entries(&self) -> Result<Vec<ToolCatalogEntry>>;
 }
 
 #[derive(Default)]
 pub struct ModelToolRegistry {
     tools: BTreeMap<String, Arc<dyn ModelTool>>,
+    catalog_sources: Vec<Arc<dyn ToolCatalogSource>>,
     allowed: RwLock<Option<HashSet<String>>>,
 }
 
@@ -93,6 +121,39 @@ impl ModelToolRegistry {
         }
         self.tools.insert(descriptor.name, tool);
         Ok(())
+    }
+
+    pub fn add_catalog_source(&mut self, source: Arc<dyn ToolCatalogSource>) {
+        self.catalog_sources.push(source);
+    }
+
+    pub async fn catalog_entries(&self) -> Result<Vec<ToolCatalogEntry>> {
+        let mut entries = self
+            .tools
+            .values()
+            .filter(|tool| {
+                !matches!(
+                    tool.descriptor().name.as_str(),
+                    "mcp" | "code_exec" | "tool_search"
+                )
+            })
+            .map(|tool| {
+                let descriptor = tool.descriptor();
+                ToolCatalogEntry {
+                    name: descriptor.name,
+                    description: descriptor.description,
+                    parameters: descriptor.parameters,
+                    module: "tools".to_string(),
+                    invocation: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        for source in &self.catalog_sources {
+            entries.extend(source.catalog_entries().await?);
+        }
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries.dedup_by(|left, right| left.name == right.name);
+        Ok(entries)
     }
 
     pub fn select(&self, names: Option<&[String]>) -> Result<()> {
@@ -187,12 +248,46 @@ impl ModelToolRegistry {
                 bail!("unknown model tool: {name}");
             }
         }
+        self.dispatch_with_cancel(name, arguments, &CancellationToken::new())
+            .await
+    }
+
+    pub async fn dispatch_with_cancel(
+        &self,
+        name: &str,
+        arguments: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<ModelToolOutput> {
+        {
+            let allowed = self
+                .allowed
+                .read()
+                .expect("model tool selection lock poisoned");
+            if let Some(selected) = allowed.as_ref()
+                && !selected.contains(name)
+            {
+                bail!("unknown model tool: {name}");
+            }
+        }
+        TOOL_CANCEL
+            .scope(cancel.clone(), self.dispatch_internal(name, arguments))
+            .await
+    }
+
+    pub(crate) async fn dispatch_internal(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<ModelToolOutput> {
         let tool = self
             .tools
             .get(name)
             .cloned()
             .ok_or_else(|| anyhow!("unknown model tool: {name}"))?;
-        tool.execute(arguments).await
+        let cancel = TOOL_CANCEL
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| CancellationToken::new());
+        tool.execute_cancellable(arguments, &cancel).await
     }
 }
 

@@ -3,30 +3,36 @@
 //! session. The session, context, and queue are the ordinary runtime ones;
 //! this module only adapts text to `AgentHandle`.
 
-use crate::agent::{AgentHandle, AgentHost, AgentStatus, SubmitKind};
-use crate::config::Config;
+use crate::agent::{AgentHandle, AgentHost, AgentPrompt, AgentStatus, PromptContent, SubmitKind};
+use crate::builtins::mcp::McpConfigStore;
+use crate::catalog::ThinkingLevel;
+use crate::config::{Config, ConfigScope};
 use crate::execute;
 use crate::session::{Session, SessionEvent, SessionUpdate};
 use anyhow::{Context, Result, bail};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::IF_MATCH};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
+
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
     host: AgentHost,
     config: Arc<Config>,
     sessions: Arc<Mutex<HashMap<String, AgentHandle>>>,
+    config_revision: Arc<Mutex<u64>>,
     token: Option<String>,
 }
 
@@ -42,6 +48,17 @@ type ApiResult<T> = std::result::Result<T, ApiError>;
 
 fn api_error(error: anyhow::Error) -> ApiError {
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+}
+
+fn config_write_error(error: anyhow::Error) -> ApiError {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+    {
+        api_error(error)
+    } else {
+        ApiError(StatusCode::BAD_REQUEST, format!("{error:#}"))
+    }
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
@@ -76,18 +93,10 @@ pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> 
         host,
         config: Arc::new(config),
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        config_revision: Arc::new(Mutex::new(0)),
         token,
     };
-    let app = Router::new()
-        .route("/v1/health", get(health))
-        .route("/v1/sessions", get(list_sessions))
-        .route("/v1/sessions/{id}", get(session_detail))
-        .route("/v1/sessions/{id}/events", get(session_events))
-        .route("/v1/sessions/{id}/events/stream", get(session_event_stream))
-        .route("/v1/sessions/{id}/cancel", post(cancel))
-        .route("/v1/messages", post(messages))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .with_state(state);
+    let app = app(state);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot bind {listen}"))?;
@@ -102,6 +111,35 @@ pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> 
         .await
         .context("HTTP server failed")?;
     Ok(())
+}
+
+fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/sessions", get(list_sessions))
+        .route("/v1/sessions/{id}", get(session_detail))
+        .route("/v1/sessions/{id}/events", get(session_events))
+        .route("/v1/sessions/{id}/events/stream", get(session_event_stream))
+        .route("/v1/sessions/{id}/cancel", post(cancel))
+        .route("/v1/messages", post(messages))
+        .route("/v1/config", get(config_detail))
+        .route("/v1/config/settings", patch(config_patch_settings))
+        .route("/v1/config/model", put(config_set_model))
+        .route(
+            "/v1/config/credentials/{provider}",
+            put(config_set_credential).delete(config_delete_credential),
+        )
+        .route(
+            "/v1/config/environment/{name}",
+            put(config_set_environment).delete(config_delete_environment),
+        )
+        .route(
+            "/v1/config/mcp/{server}",
+            put(config_set_mcp_server).delete(config_delete_mcp_server),
+        )
+        .route("/v1/config/reload", post(config_reload))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .with_state(state)
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<&'static str> {
@@ -272,9 +310,26 @@ async fn session_event_stream(
 #[serde(deny_unknown_fields)]
 struct MessageRequest {
     session: Option<String>,
+    #[serde(default)]
     text: String,
+    content: Option<Vec<PromptContent>>,
     mode: Option<String>,
     wait: Option<bool>,
+}
+
+impl MessageRequest {
+    fn prompt(&self) -> Result<AgentPrompt> {
+        match &self.content {
+            Some(content) => {
+                if !self.text.trim().is_empty() {
+                    bail!("send either text or content, not both");
+                }
+                Ok(AgentPrompt::from_content(content.clone()))
+            }
+            None if self.text.trim().is_empty() => bail!("text or content cannot be empty"),
+            None => Ok(AgentPrompt::text(self.text.trim())),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -291,15 +346,18 @@ async fn messages(
     Json(request): Json<MessageRequest>,
 ) -> ApiResult<Json<MessageResponse>> {
     authorize(&state, &headers)?;
-    if request.text.trim().is_empty() {
-        return Err(bad_request("text cannot be empty"));
-    }
+    let prompt = request
+        .prompt()
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    prompt
+        .validate()
+        .map_err(|error| bad_request(format!("{error:#}")))?;
     let handle = resolve_session(&state, request.session.as_deref()).await?;
     let session = handle.session_id().to_string();
     match request.mode.as_deref().unwrap_or("prompt") {
         "steer" => {
             handle
-                .submit(request.text, SubmitKind::Steer)
+                .submit_prompt(prompt, SubmitKind::Steer)
                 .await
                 .map_err(api_error)?;
             Ok(Json(MessageResponse {
@@ -319,9 +377,9 @@ async fn messages(
                     .map_err(api_error)?
                     .unwrap_or(0);
                 let updates = runtime.session().subscribe();
-                let answer = execute::run_turn(
+                let answer = execute::run_turn_prompt(
                     &runtime,
-                    &request.text,
+                    prompt,
                     updates,
                     |_| {},
                     CancellationToken::new(),
@@ -341,7 +399,7 @@ async fn messages(
                 }))
             } else {
                 handle
-                    .submit(request.text, SubmitKind::Prompt)
+                    .submit_prompt(prompt, SubmitKind::Prompt)
                     .await
                     .map_err(api_error)?;
                 Ok(Json(MessageResponse {
@@ -380,6 +438,469 @@ async fn cancel(
     }))
 }
 
+#[derive(Serialize)]
+struct CredentialEntry {
+    provider: String,
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct ConfigDetail {
+    revision: u64,
+    project: String,
+    active: Value,
+    settings: Value,
+    credentials: Vec<CredentialEntry>,
+    environment: Value,
+    mcp: Value,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigAppliesTo {
+    #[serde(rename = "new_sessions")]
+    Sessions,
+    #[serde(rename = "new_connections")]
+    Connections,
+    #[serde(rename = "new_sessions_and_connections")]
+    SessionsAndConnections,
+}
+
+#[derive(Serialize)]
+struct ConfigMutationResponse {
+    revision: u64,
+    applies_to: ConfigAppliesTo,
+    changed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SettingsPatchRequest {
+    scope: ConfigScope,
+    patch: Value,
+}
+
+#[derive(Deserialize)]
+struct ModelRequest {
+    scope: ConfigScope,
+    provider: String,
+    model: String,
+    thinking: Option<ThinkingLevel>,
+}
+
+#[derive(Deserialize)]
+struct CredentialRequest {
+    #[serde(rename = "apiKey")]
+    api_key: String,
+    metadata: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct EnvironmentRequest {
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct McpScopeQuery {
+    scope: ConfigScope,
+}
+
+async fn authorize_config(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    authorize(state, headers)?;
+    if state.token.is_none() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "the configuration API requires UAT_HTTP_TOKEN".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_config_revision(revision: u64, headers: &HeaderMap) -> ApiResult<()> {
+    let Some(value) = headers.get(IF_MATCH) else {
+        return Ok(());
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "invalid If-Match header".to_string(),
+            )
+        })?
+        .trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    if value.parse::<u64>().ok() != Some(revision) {
+        return Err(ApiError(
+            StatusCode::PRECONDITION_FAILED,
+            format!("configuration revision changed; expected {revision}"),
+        ));
+    }
+    Ok(())
+}
+
+fn changed_settings_keys(patch: &Value) -> Vec<String> {
+    patch
+        .as_object()
+        .map(|keys| keys.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn redacted_mcp_document(document: &Value) -> Value {
+    let mut servers = serde_json::Map::new();
+    if let Some(configured) = document.get("servers").and_then(Value::as_object) {
+        for (name, server) in configured {
+            let Some(server) = server.as_object() else {
+                servers.insert(name.clone(), json!("[invalid]"));
+                continue;
+            };
+            let mut summary = serde_json::Map::new();
+            for key in ["description", "enabled", "transport", "command", "cwd"] {
+                if let Some(value) = server.get(key) {
+                    summary.insert(key.to_string(), value.clone());
+                }
+            }
+            if let Some(args) = server.get("args").and_then(Value::as_array) {
+                summary.insert(
+                    "args".to_string(),
+                    if args.is_empty() {
+                        json!([])
+                    } else {
+                        json!(["[redacted]"])
+                    },
+                );
+            }
+            if let Some(url) = server.get("url").and_then(Value::as_str) {
+                let end = url.find(['?', '#']).unwrap_or(url.len());
+                let mut redacted = url[..end].to_string();
+                if end < url.len() {
+                    redacted.push_str("?[redacted]");
+                }
+                summary.insert("url".to_string(), json!(redacted));
+            }
+            if let Some(headers) = server.get("headers").and_then(Value::as_object) {
+                summary.insert(
+                    "headers".to_string(),
+                    json!(
+                        headers
+                            .keys()
+                            .map(|name| (name.clone(), json!("[redacted]")))
+                            .collect::<serde_json::Map<_, _>>()
+                    ),
+                );
+            }
+            if let Some(environment) = server.get("environment").and_then(Value::as_object) {
+                summary.insert(
+                    "environment".to_string(),
+                    json!(environment.keys().cloned().collect::<Vec<_>>()),
+                );
+            }
+            if let Some(oauth) = server.get("oauth").and_then(Value::as_object) {
+                let mut summary_oauth = serde_json::Map::new();
+                for key in ["clientId", "scopes", "redirectUri"] {
+                    if let Some(value) = oauth.get(key) {
+                        summary_oauth.insert(key.to_string(), value.clone());
+                    }
+                }
+                if oauth.contains_key("clientSecret") {
+                    summary_oauth.insert("clientSecret".to_string(), json!("[redacted]"));
+                }
+                summary.insert("oauth".to_string(), Value::Object(summary_oauth));
+            }
+            servers.insert(name.clone(), Value::Object(summary));
+        }
+    }
+    json!({"servers": servers})
+}
+
+async fn config_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ConfigDetail>> {
+    authorize_config(&state, &headers).await?;
+    let revision_guard = state.config_revision.lock().await;
+    let revision = *revision_guard;
+    let manager = &state.config.manager;
+    let active = manager.current().await;
+    let (global_settings, project_settings) =
+        manager.settings_documents().await.map_err(api_error)?;
+    let credentials = manager
+        .stored_credentials()
+        .await
+        .into_iter()
+        .map(|credential| CredentialEntry {
+            provider: credential.provider,
+            kind: credential.kind,
+        })
+        .collect();
+    let (environment_values, environment_revision) =
+        state.config.environment.snapshot_with_revision().await;
+    let environment_names = environment_values.keys().cloned().collect::<Vec<_>>();
+    let mcp = McpConfigStore::new(&state.config.cwd, manager.directory());
+    let global_mcp =
+        redacted_mcp_document(&mcp.document(ConfigScope::Global).await.map_err(api_error)?);
+    let project_mcp = redacted_mcp_document(
+        &mcp.document(ConfigScope::Project)
+            .await
+            .map_err(api_error)?,
+    );
+    Ok(Json(ConfigDetail {
+        revision,
+        project: crate::config::display_path(&state.config.cwd),
+        active: json!({
+            "provider": active.provider,
+            "model": active.model,
+            "thinking": active.thinking,
+            "sources": {
+                "provider": active.provider_source.label(),
+                "model": active.model_source.label(),
+                "thinking": active.thinking_source.label(),
+            },
+            "compaction": {
+                "enabled": active.compaction.enabled,
+                "reserveTokens": active.compaction.reserve_tokens,
+                "keepRecentTokens": active.compaction.keep_recent_tokens,
+            },
+        }),
+        settings: json!({
+            "global": global_settings,
+            "project": project_settings,
+        }),
+        credentials,
+        environment: json!({
+            "revision": environment_revision,
+            "names": environment_names,
+        }),
+        mcp: json!({
+            "global": global_mcp,
+            "project": project_mcp,
+        }),
+    }))
+}
+
+async fn config_patch_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SettingsPatchRequest>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    let changed = changed_settings_keys(&request.patch);
+    state
+        .config
+        .manager
+        .patch_settings(request.scope, request.patch)
+        .await
+        .map_err(config_write_error)?;
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::Sessions,
+        changed,
+    }))
+}
+
+async fn config_set_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ModelRequest>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    if request.provider.trim().is_empty() || request.model.trim().is_empty() {
+        return Err(bad_request("provider and model cannot be empty"));
+    }
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    state
+        .config
+        .manager
+        .set_model_for_scope(
+            request.scope,
+            &request.provider,
+            &request.model,
+            request.thinking,
+        )
+        .await
+        .map_err(config_write_error)?;
+    *revision += 1;
+    let mut changed = vec!["defaultProvider".to_string(), "defaultModel".to_string()];
+    if request.thinking.is_some() {
+        changed.push("defaultThinkingLevel".to_string());
+    }
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::Sessions,
+        changed,
+    }))
+}
+
+async fn config_set_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(request): Json<CredentialRequest>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    if provider.trim().is_empty() {
+        return Err(bad_request("provider cannot be empty"));
+    }
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    match request.metadata {
+        Some(metadata) => {
+            state
+                .config
+                .manager
+                .set_api_key_with_metadata(&provider, request.api_key, metadata)
+                .await
+                .map_err(config_write_error)?;
+        }
+        None => {
+            state
+                .config
+                .manager
+                .set_api_key(&provider, request.api_key)
+                .await
+                .map_err(config_write_error)?;
+        }
+    }
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::SessionsAndConnections,
+        changed: vec![format!("credentials.{provider}")],
+    }))
+}
+
+async fn config_delete_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    state
+        .config
+        .manager
+        .clear_api_key(&provider)
+        .await
+        .map_err(config_write_error)?;
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::SessionsAndConnections,
+        changed: vec![format!("credentials.{provider}")],
+    }))
+}
+
+async fn config_set_environment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(request): Json<EnvironmentRequest>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    state
+        .config
+        .environment
+        .set(&name, request.value)
+        .await
+        .map_err(config_write_error)?;
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::Connections,
+        changed: vec![format!("environment.{name}")],
+    }))
+}
+
+async fn config_delete_environment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    state
+        .config
+        .environment
+        .remove(&name)
+        .await
+        .map_err(config_write_error)?;
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::Connections,
+        changed: vec![format!("environment.{name}")],
+    }))
+}
+
+async fn config_set_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(server): Path<String>,
+    Query(query): Query<McpScopeQuery>,
+    Json(config): Json<Value>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    McpConfigStore::new(&state.config.cwd, state.config.manager.directory())
+        .set_server(query.scope, &server, config)
+        .await
+        .map_err(config_write_error)?;
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::Connections,
+        changed: vec![format!("mcp.{server}")],
+    }))
+}
+
+async fn config_delete_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(server): Path<String>,
+    Query(query): Query<McpScopeQuery>,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    McpConfigStore::new(&state.config.cwd, state.config.manager.directory())
+        .delete_server(query.scope, &server)
+        .await
+        .map_err(config_write_error)?;
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::Connections,
+        changed: vec![format!("mcp.{server}")],
+    }))
+}
+
+async fn config_reload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ConfigMutationResponse>> {
+    authorize_config(&state, &headers).await?;
+    let mut revision = state.config_revision.lock().await;
+    check_config_revision(*revision, &headers)?;
+    state.config.reload().await.map_err(config_write_error)?;
+    *revision += 1;
+    Ok(Json(ConfigMutationResponse {
+        revision: *revision,
+        applies_to: ConfigAppliesTo::SessionsAndConnections,
+        changed: vec!["all".to_string()],
+    }))
+}
+
 async fn resolve_session(state: &AppState, id: Option<&str>) -> ApiResult<AgentHandle> {
     if let Some(id) = id {
         if let Some(handle) = state.sessions.lock().await.get(id).cloned() {
@@ -411,4 +932,425 @@ async fn resolve_session(state: &AppState, id: Option<&str>) -> ApiResult<AgentH
         .await
         .insert(handle.session_id().to_string(), handle.clone());
     Ok(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConfigManager;
+    use crate::session::SessionChoice;
+    use tempfile::TempDir;
+
+    async fn test_state(token: Option<&str>) -> (TempDir, AppState) {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let project = root.join("project");
+        tokio::fs::create_dir_all(&project).await.unwrap();
+        tokio::fs::write(
+            root.join("models.json"),
+            json!({
+                "providers": {
+                    "stub": {
+                        "api": "openai-completions",
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "models": [{"id": "stub-model", "name": "Stub Model"}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            root.join("settings.json"),
+            json!({
+                "defaultThinkingLevel": "low",
+                "custom": {"keep": true}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let manager = ConfigManager::load_for_test(root, &project).await.unwrap();
+        let environment = Arc::new(crate::config::AgentEnvironment::load(root).await.unwrap());
+        let catalog = Arc::new(
+            crate::catalog::ModelCatalog::load(root, true)
+                .await
+                .unwrap(),
+        );
+        let host = AgentHost::new(
+            manager.clone(),
+            environment.clone(),
+            catalog.clone(),
+            project.clone(),
+        )
+        .await
+        .unwrap();
+        let config = Arc::new(Config {
+            manager,
+            environment,
+            catalog,
+            session: SessionChoice::New,
+            cwd: project,
+        });
+        (
+            temporary,
+            AppState {
+                host,
+                config,
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                config_revision: Arc::new(Mutex::new(0)),
+                token: token.map(str::to_string),
+            },
+        )
+    }
+
+    async fn spawn_test_server(state: AppState) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app(state)).await.unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[test]
+    fn message_request_accepts_content_blocks_and_rejects_mixed_text() {
+        let request: MessageRequest = serde_json::from_value(json!({
+            "content": [
+                {"type": "text", "text": "inspect this"},
+                {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
+            ]
+        }))
+        .unwrap();
+        let prompt = request.prompt().unwrap();
+        assert_eq!(prompt.text, "inspect this");
+        assert!(matches!(
+            &prompt.content[1],
+            PromptContent::Image { data, mime_type }
+                if data == "aGVsbG8=" && mime_type == "image/png"
+        ));
+        prompt.validate().unwrap();
+
+        let mixed: MessageRequest = serde_json::from_value(json!({
+            "text": "also text",
+            "content": [{"type": "text", "text": "content text"}]
+        }))
+        .unwrap();
+        assert!(mixed.prompt().is_err());
+
+        let empty: MessageRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.prompt().is_err());
+    }
+
+    #[test]
+    fn mcp_configuration_view_redacts_secret_bearing_fields() {
+        let document = json!({
+            "servers": {
+                "remote": {
+                    "description": "Remote MCP",
+                    "transport": "streamable-http",
+                    "url": "https://mcp.example.com/mcp?token=url-secret#fragment",
+                    "headers": {"X-Custom": "header-secret"},
+                    "environment": {"TOKEN": "TOKEN_NAME"},
+                    "oauth": {"clientId": "uat", "clientSecret": "oauth-secret", "scopes": ["docs.read"]}
+                }
+            }
+        });
+        let redacted = redacted_mcp_document(&document).to_string();
+        assert!(redacted.contains("https://mcp.example.com/mcp?[redacted]"));
+        assert!(!redacted.contains("url-secret"));
+        assert!(!redacted.contains("header-secret"));
+        assert!(!redacted.contains("TOKEN_NAME"));
+        assert!(!redacted.contains("oauth-secret"));
+        assert!(redacted.contains("docs.read"));
+        assert!(redacted.contains("X-Custom"));
+    }
+
+    #[tokio::test]
+    async fn configuration_api_requires_a_token() {
+        let (_temporary, state) = test_state(None).await;
+        let (base, server) = spawn_test_server(state).await;
+        let response = reqwest::Client::new()
+            .get(format!("{base}/v1/config"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn configuration_api_updates_layered_config_without_exposing_secrets() {
+        let (temporary, state) = test_state(Some("test-token")).await;
+        let (base, server) = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer test-token";
+
+        let detail: Value = client
+            .get(format!("{base}/v1/config"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["revision"], 0);
+        assert_eq!(detail["settings"]["global"]["custom"]["keep"], true);
+
+        let model_response: Value = client
+            .put(format!("{base}/v1/config/model"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({
+                "scope": "global",
+                "provider": "stub",
+                "model": "stub-model",
+                "thinking": "high"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(model_response["revision"], 1);
+
+        let settings_response: Value = client
+            .patch(format!("{base}/v1/config/settings"))
+            .header(AUTHORIZATION, auth)
+            .header(IF_MATCH, "\"1\"")
+            .json(&json!({
+                "scope": "project",
+                "patch": {
+                    "defaultThinkingLevel": "medium",
+                    "compaction": {"enabled": false}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(settings_response["revision"], 2);
+
+        let credential_response: Value = client
+            .put(format!("{base}/v1/config/credentials/stub"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({"apiKey": "credential-secret"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(credential_response["revision"], 3);
+        assert_eq!(
+            credential_response["applies_to"],
+            "new_sessions_and_connections"
+        );
+
+        let environment_response: Value = client
+            .put(format!("{base}/v1/config/environment/STUB_TOKEN"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({"value": "environment-secret"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(environment_response["revision"], 4);
+
+        let mcp_response: Value = client
+            .put(format!("{base}/v1/config/mcp/docs?scope=project"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({
+                "description": "Documentation server",
+                "transport": "stdio",
+                "command": "echo",
+                "args": ["--token", "mcp-arg-secret"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mcp_response["revision"], 5);
+
+        let detail: Value = client
+            .get(format!("{base}/v1/config"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["revision"], 5);
+        assert_eq!(detail["active"]["provider"], "stub");
+        assert_eq!(detail["active"]["model"], "stub-model");
+        assert_eq!(detail["active"]["thinking"], "medium");
+        assert_eq!(detail["active"]["compaction"]["enabled"], false);
+        assert_eq!(detail["credentials"][0]["provider"], "stub");
+        assert_eq!(detail["environment"]["names"][0], "STUB_TOKEN");
+        assert_eq!(
+            detail["mcp"]["project"]["servers"]["docs"]["command"],
+            "echo"
+        );
+        let rendered = detail.to_string();
+        assert!(!rendered.contains("credential-secret"));
+        assert!(!rendered.contains("environment-secret"));
+        assert!(!rendered.contains("mcp-arg-secret"));
+
+        let stale = client
+            .patch(format!("{base}/v1/config/settings"))
+            .header(AUTHORIZATION, auth)
+            .header(IF_MATCH, "\"0\"")
+            .json(&json!({"scope": "global", "patch": {"defaultThinkingLevel": "off"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+
+        let invalid = client
+            .patch(format!("{base}/v1/config/settings"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({
+                "scope": "global",
+                "patch": {"defaultThinkingLevel": "not-a-level"}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let global_before: Value = serde_json::from_slice(
+            &tokio::fs::read(temporary.path().join("settings.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let invalid_compaction = client
+            .patch(format!("{base}/v1/config/settings"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({
+                "scope": "global",
+                "patch": {"compaction": {"reserveTokens": 0}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        let invalid_compaction_status = invalid_compaction.status();
+        let invalid_compaction_body = invalid_compaction.text().await.unwrap();
+        assert_eq!(
+            invalid_compaction_status,
+            StatusCode::BAD_REQUEST,
+            "{invalid_compaction_body}"
+        );
+        let global_after: Value = serde_json::from_slice(
+            &tokio::fs::read(temporary.path().join("settings.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(global_after, global_before);
+
+        let project_settings: Value = serde_json::from_slice(
+            &tokio::fs::read(temporary.path().join("project/.uat/settings.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(project_settings["defaultThinkingLevel"], "medium");
+        assert_eq!(project_settings["compaction"]["enabled"], false);
+
+        tokio::fs::write(
+            temporary.path().join("environment.json"),
+            json!({"EXTERNAL_TOKEN": "should-not-commit"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let mut invalid_project = project_settings.clone();
+        invalid_project["compaction"]["reserveTokens"] = json!(0);
+        tokio::fs::write(
+            temporary.path().join("project/.uat/settings.json"),
+            invalid_project.to_string(),
+        )
+        .await
+        .unwrap();
+        let failed_reload = client
+            .post(format!("{base}/v1/config/reload"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_reload.status(), StatusCode::BAD_REQUEST);
+        let after_failed_reload: Value = client
+            .get(format!("{base}/v1/config"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_failed_reload["revision"], 5);
+        assert!(
+            !after_failed_reload["environment"]["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "EXTERNAL_TOKEN")
+        );
+        assert_eq!(
+            after_failed_reload["active"]["compaction"]["enabled"],
+            false
+        );
+
+        tokio::fs::write(
+            temporary.path().join("project/.uat/settings.json"),
+            project_settings.to_string(),
+        )
+        .await
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(
+                temporary.path().join("environment.json"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .await
+            .unwrap();
+        }
+        let reload_response: Value = client
+            .post(format!("{base}/v1/config/reload"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reload_response["revision"], 6);
+        assert_eq!(
+            reload_response["applies_to"],
+            "new_sessions_and_connections"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(temporary.path().join("environment.json"))
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        server.abort();
+    }
 }

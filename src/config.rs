@@ -129,7 +129,7 @@ servers. Defaults to the current directory; it does not restrict filesystem acce
 
     /// Run one non-interactive prompt turn and exit: print the final reply to
     /// stdout and one-line progress to stderr. Without a value, read the prompt
-    /// from stdin; piped stdin is appended to a given prompt.
+    /// from stdin; with --image, the text prompt may be omitted.
     #[arg(
         short = 'x',
         long,
@@ -138,6 +138,10 @@ servers. Defaults to the current directory; it does not restrict filesystem acce
         default_missing_value = ""
     )]
     pub execute: Option<String>,
+
+    /// With -x, attach an image file to the prompt. Repeat for multiple images.
+    #[arg(long, value_name = "PATH")]
+    pub image: Vec<PathBuf>,
 
     /// With -x, print every persisted session event as JSON Lines instead of
     /// only the final reply.
@@ -170,25 +174,45 @@ warning on stderr. Global flags such as --offline, --provider, and --cwd go befo
         #[arg(long)]
         all: bool,
     },
-    /// Serve the text API over HTTP instead of opening the REPL.
+    /// Serve the HTTP API instead of opening the REPL.
     Serve {
         /// Address to bind, for example 127.0.0.1:8737.
         #[arg(long, default_value = "127.0.0.1:8737")]
         listen: String,
     },
+    /// Expose the agent over ACP v1/v2 stdio.
+    Acp,
+    /// Manage MCP server authentication.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+}
+
+#[derive(Clone, Debug, clap::Subcommand)]
+pub enum McpCommand {
+    /// Authorize an OAuth-enabled MCP server with a loopback callback.
+    Auth {
+        /// Configured MCP server name.
+        server: String,
+        /// Loopback callback URI registered with the authorization server.
+        #[arg(long)]
+        redirect_uri: Option<String>,
+    },
 }
 
 /// Opening paragraph of `uat --help`; `-h` keeps the one-line `about`.
-const LONG_ABOUT: &str = "A text-only coding agent with traditional tools and codemode.
+const LONG_ABOUT: &str = "A script-composable coding agent with traditional tools and code_exec.
 
-UAT runs in three modes. Without mode flags it opens a line-oriented REPL in
+UAT runs in several modes. Without mode flags it opens a line-oriented REPL in
 the current directory. In execute mode (-x, --execute [PROMPT]) it runs one
 prompt, taken from the argument or from standard input when the argument is
 omitted, with piped standard input appended when both are present, prints only
 the final assistant message by default, and exits non-zero when the run fails.
-With `--jsonl`, it prints every persisted event instead. `uat serve` starts the
-HTTP text API instead. Run `uat docs` to list the documentation embedded in
-this binary.";
+Repeat --image to attach images to that turn. With `--jsonl`, it prints every
+persisted event instead. `uat serve` starts the HTTP API, `uat acp` serves
+ACP v1/v2 over stdio, and `uat mcp auth` authorizes a remote MCP server. Run
+`uat docs` to list the documentation embedded in this binary.";
 
 /// Example commands rendered into the long `--help` reference. The execute
 /// mode entries describe `-x`/`--execute`.
@@ -216,6 +240,10 @@ const EXAMPLES: &[(&str, &str)] = &[
         "Pipe a file; standard input is appended to the argument prompt",
     ),
     (
+        "uat -x \"describe this\" --image screenshot.png",
+        "Attach an image to the execute prompt",
+    ),
+    (
         "uat --provider anthropic --model claude-sonnet-4-5",
         "Choose the provider and model for this run",
     ),
@@ -226,7 +254,12 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "uat serve --listen 127.0.0.1:8737",
-        "Serve the HTTP text API on localhost",
+        "Serve the HTTP API on localhost",
+    ),
+    ("uat acp", "Serve ACP v1/v2 over stdio"),
+    (
+        "uat mcp auth docs",
+        "Authorize the configured docs MCP server",
     ),
 ];
 
@@ -582,6 +615,13 @@ impl Config {
         }
         output
     }
+
+    pub async fn reload(&self) -> Result<()> {
+        let environment = self.environment.prepare_reload().await?;
+        self.manager.reload().await?;
+        self.environment.commit_reload(environment).await;
+        Ok(())
+    }
 }
 
 pub fn display_path(path: &Path) -> String {
@@ -629,6 +669,13 @@ impl ValueSource {
     pub fn externally_overridden(&self) -> bool {
         matches!(self, Self::Environment(_) | Self::CommandLine)
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigScope {
+    Global,
+    Project,
 }
 
 #[derive(Clone)]
@@ -756,9 +803,9 @@ const EXAMPLE_SETTINGS_JSON: &str = r#"{
 #[serde(transparent)]
 struct AuthFile(BTreeMap<String, AuthEntry>);
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-struct EnvironmentFile(BTreeMap<String, String>);
+pub(crate) struct EnvironmentFile(BTreeMap<String, String>);
 
 impl EnvironmentFile {
     fn validate(&self) -> Result<()> {
@@ -816,6 +863,35 @@ impl AgentEnvironment {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    pub async fn reload(&self) -> Result<()> {
+        let values = self.prepare_reload().await?;
+        self.commit_reload(values).await;
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_reload(&self) -> Result<EnvironmentFile> {
+        let values: EnvironmentFile = read_json(&self.path).await?;
+        values.validate().with_context(|| {
+            format!("invalid Agent environment in {}", display_path(&self.path))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .with_context(|| format!("cannot secure {}", display_path(&self.path)))?;
+        }
+        Ok(values)
+    }
+
+    pub(crate) async fn commit_reload(&self, values: EnvironmentFile) {
+        let mut current = self.values.write().await;
+        if *current != values {
+            *current = values;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub async fn snapshot_with_revision(&self) -> (BTreeMap<String, String>, u64) {
@@ -897,6 +973,7 @@ fn api_key_type() -> String {
     "api_key".to_string()
 }
 
+#[derive(Clone)]
 struct ConfigFiles {
     global: SettingsFile,
     project: SettingsFile,
@@ -928,6 +1005,12 @@ pub struct ConfigManager {
     files: Mutex<ConfigFiles>,
     active: RwLock<ActiveSettings>,
     auth_update: Mutex<()>,
+}
+
+struct PreparedConfigReload {
+    files: ConfigFiles,
+    active: ActiveSettings,
+    credentials: BTreeMap<String, CatalogCredential>,
 }
 
 impl ConfigManager {
@@ -976,6 +1059,68 @@ impl ConfigManager {
 
     pub async fn current(&self) -> ActiveSettings {
         self.active.read().await.clone()
+    }
+
+    pub async fn settings_documents(&self) -> Result<(Value, Value)> {
+        let files = self.files.lock().await;
+        Ok((
+            serde_json::to_value(&files.global)?,
+            serde_json::to_value(&files.project)?,
+        ))
+    }
+
+    pub async fn patch_settings(&self, scope: ConfigScope, patch: Value) -> Result<ActiveSettings> {
+        let Some(patch) = patch.as_object() else {
+            bail!("settings patch must be a JSON object");
+        };
+        let mut files = self.files.lock().await;
+        let mut next_files = files.clone();
+        let (next, path) = {
+            let (settings, path) = self.settings_for_scope(&mut next_files, scope);
+            let mut document = serde_json::to_value(&*settings)?;
+            merge_settings_patch(&mut document, patch);
+            let next: SettingsFile = serde_json::from_value(document)
+                .context("invalid settings patch; known fields or values have the wrong type")?;
+            *settings = next.clone();
+            (next, path)
+        };
+        let (active, credentials) = self.resolve_active(&next_files).await?;
+        write_json(&path, &next, false).await?;
+        let (settings, _) = self.settings_for_scope(&mut files, scope);
+        *settings = next;
+        self.catalog.activate_discovery(&credentials).await;
+        *self.active.write().await = active.clone();
+        Ok(active)
+    }
+
+    pub async fn set_model_for_scope(
+        &self,
+        scope: ConfigScope,
+        provider: &str,
+        model: &str,
+        thinking: Option<ThinkingLevel>,
+    ) -> Result<ActiveSettings> {
+        if self.catalog.model(provider, model).await.is_none() {
+            bail!("model {provider}/{model} is not runnable in the current catalog");
+        }
+        let mut files = self.files.lock().await;
+        let mut next_files = files.clone();
+        let (next, path) = {
+            let (settings, path) = self.settings_for_scope(&mut next_files, scope);
+            settings.default_provider = Some(provider.to_string());
+            settings.default_model = Some(model.to_string());
+            if let Some(thinking) = thinking {
+                settings.default_thinking_level = Some(thinking);
+            }
+            (settings.clone(), path)
+        };
+        let (active, credentials) = self.resolve_active(&next_files).await?;
+        write_json(&path, &next, false).await?;
+        let (settings, _) = self.settings_for_scope(&mut files, scope);
+        *settings = next;
+        self.catalog.activate_discovery(&credentials).await;
+        *self.active.write().await = active.clone();
+        Ok(active)
     }
 
     /// Return catalog providers that currently have a configured model
@@ -1114,12 +1259,33 @@ impl ConfigManager {
     }
 
     pub async fn reload(&self) -> Result<ActiveSettings> {
+        let _auth_update = self.auth_update.lock().await;
+        let prepared = self.prepare_reload().await?;
+        Ok(self.commit_reload(prepared).await)
+    }
+
+    async fn prepare_reload(&self) -> Result<PreparedConfigReload> {
+        let files = ConfigFiles {
+            global: read_json(&self.settings_path()).await?,
+            project: read_json(&self.project_path).await?,
+            auth: read_json(&self.auth_path()).await?,
+        };
+        compaction_settings(&files.global, &files.project)?;
         self.catalog.reload_user_overrides().await?;
-        let mut files = self.files.lock().await;
-        files.global = read_json(&self.settings_path()).await?;
-        files.project = read_json(&self.project_path).await?;
-        files.auth = read_json(&self.auth_path()).await?;
-        self.recalculate(&files).await
+        let (active, credentials) = self.resolve_active(&files).await?;
+        Ok(PreparedConfigReload {
+            files,
+            active,
+            credentials,
+        })
+    }
+
+    async fn commit_reload(&self, prepared: PreparedConfigReload) -> ActiveSettings {
+        *self.files.lock().await = prepared.files;
+        self.catalog.activate_discovery(&prepared.credentials).await;
+        let active = prepared.active.clone();
+        *self.active.write().await = active.clone();
+        active
     }
 
     pub async fn refresh_catalog(&self, force: bool) -> Result<CatalogRefreshReport> {
@@ -1154,6 +1320,17 @@ impl ConfigManager {
         let report = self.catalog.refresh(force, &credentials).await?;
         self.reload().await?;
         Ok(report)
+    }
+
+    fn settings_for_scope<'a>(
+        &self,
+        files: &'a mut ConfigFiles,
+        scope: ConfigScope,
+    ) -> (&'a mut SettingsFile, PathBuf) {
+        match scope {
+            ConfigScope::Global => (&mut files.global, self.settings_path()),
+            ConfigScope::Project => (&mut files.project, self.project_path.clone()),
+        }
     }
 
     /// The settings file a new persisted value is written to, with its path:
@@ -1461,12 +1638,20 @@ impl ConfigManager {
             .collect()
     }
 
-    async fn recalculate(&self, files: &ConfigFiles) -> Result<ActiveSettings> {
+    async fn resolve_active(
+        &self,
+        files: &ConfigFiles,
+    ) -> Result<(ActiveSettings, BTreeMap<String, CatalogCredential>)> {
         let candidates =
             discovery_credential_candidates(files, &self.catalog, &self.invocation).await;
         let credentials = resolve_discovery_credentials(candidates, false).await;
-        self.catalog.activate_discovery(&credentials).await;
         let active = calculate_active(files, &self.catalog, &self.invocation).await?;
+        Ok((active, credentials))
+    }
+
+    async fn recalculate(&self, files: &ConfigFiles) -> Result<ActiveSettings> {
+        let (active, credentials) = self.resolve_active(files).await?;
+        self.catalog.activate_discovery(&credentials).await;
         *self.active.write().await = active.clone();
         Ok(active)
     }
@@ -2378,6 +2563,27 @@ fn path_entry_exists(path: &Path) -> bool {
         .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotFound)
 }
 
+fn merge_settings_patch(target: &mut Value, patch: &serde_json::Map<String, Value>) {
+    if !target.is_object() {
+        *target = Value::Object(Default::default());
+    }
+    let Some(target) = target.as_object_mut() else {
+        return;
+    };
+    for (key, value) in patch {
+        if value.is_null() {
+            target.remove(key);
+        } else if let Value::Object(nested) = value {
+            let entry = target
+                .entry(key.clone())
+                .or_insert_with(|| Value::Object(Default::default()));
+            merge_settings_patch(entry, nested);
+        } else {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 async fn read_json<T>(path: &Path) -> Result<T>
 where
     T: Default + for<'de> Deserialize<'de>,
@@ -2390,7 +2596,7 @@ where
     }
 }
 
-async fn write_json<T>(path: &Path, value: &T, private: bool) -> Result<()>
+pub(crate) async fn write_json<T>(path: &Path, value: &T, private: bool) -> Result<()>
 where
     T: Serialize,
 {

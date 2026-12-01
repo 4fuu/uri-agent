@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 autobins = false
 license = "MIT"
-description = "A text-only coding agent with traditional tools and codemode"
+description = "A script-composable coding agent with traditional tools and code_exec"
 repository = "https://github.com/4fuu/uri-agent"
 readme = "README.md"
 keywords = ["ai", "agent", "terminal", "coding"]
@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 
 [dependencies]
+agent-client-protocol = { version = "=5.6.1", features = ["stdio", "unstable_protocol_v2"] }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
@@ -34,10 +35,11 @@ getrandom = "0.4"
 half = "=2.7.1"
 http = "1"
 ignore = "0.4"
+jsonschema = { version = "=0.64.0", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["brotli", "deflate", "gzip", "json", "rustls"] }
 rig = { package = "rig-core", version = "=0.42.0" }
-rmcp = { version = "=3.4.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
-rhai = { version = "1", features = ["sync"] }
+rmcp = { version = "=3.12.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "auth"] }
+boa_engine = { version = "=0.22.0", default-features = false }
 safetensors = "=0.8.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

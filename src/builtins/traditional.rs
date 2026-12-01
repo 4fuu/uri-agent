@@ -11,13 +11,12 @@ use crate::process::ProcessTree;
 use crate::retrieval::SearchMode;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use rhai::{Dynamic, Engine, EvalAltResult, ImmutableString, Position};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -91,7 +90,7 @@ impl ModelTool for ReadTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "read".to_string(),
-            description: "Read a UTF-8 text file with a bounded line range. Relative paths resolve from the startup working directory. Use bash to list directories, search, or inspect binary files.".to_string(),
+            description: "Read a UTF-8 text file with a bounded line range. Relative paths resolve from the startup working directory. Use bash to list directories or inspect binary files.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -341,7 +340,7 @@ impl ModelTool for BashTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "bash".to_string(),
-            description: "Run a shell command and return its output and exit code. Use this for other model CLIs, ripgrep, builds, tests, and file operations. Relative cwd resolves from the startup working directory; the command's output is bounded.".to_string(),
+            description: "Run a shell command and return its output and exit code. Use this for other model CLIs, ripgrep, builds, tests, and commands that are not file edits. Relative cwd resolves from the startup working directory; the command's output is bounded.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -658,14 +657,15 @@ impl ModelTool for SteerTool {
     }
 }
 
-/// Runs model-written Rhai scripts against the same tool registry. Only the
-/// script's `text(...)` output and return value reach the model.
+/// Runs model-written JavaScript scripts against the same tool registry. Only
+/// the script's `text(...)` and `print` output and its returned value reach the
+/// model.
 #[derive(Clone)]
-pub(crate) struct CodemodeTool {
+pub(crate) struct CodeExecTool {
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
 }
 
-impl CodemodeTool {
+impl CodeExecTool {
     pub(crate) fn new() -> Self {
         Self {
             tools: Arc::new(OnceLock::new()),
@@ -679,20 +679,20 @@ impl CodemodeTool {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CodemodeArguments {
+struct CodeExecArguments {
     code: String,
 }
 
 #[async_trait]
-impl ModelTool for CodemodeTool {
+impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
-            name: "codemode".to_string(),
-            description: "Run a Rhai script that calls the other tools. Use `bash(\"command\")`, `read(\"path\")`, `write(path, content)`, `edit(path, old, new)`, `search(query)`, `search_mode(query, mode)`, `notes_list()`, `notes_read(id)`, `notes_add(title, content)`, `notes_replace(id, title, content)`, `notes_delete(id)`, `steer(target, message)`, `mcp(server, tool, json_args)`, `apply_patch(patch)`, or `tool(name, json_args)`. Only values passed to `text(...)` or returned reach you; intermediate tool output stays inside the script. Scripts run synchronously with a 60 second limit.".to_string(),
+            name: "code_exec".to_string(),
+            description: "Run a JavaScript script that calls the other tools. Use `tool_search(query)` to look up signatures, `bash(\"command\")`, `read(\"path\")`, `write(path, content)`, `edit(path, old, new)`, `search(query)`, `search_mode(query, mode)`, `notes_list()`, `notes_read(id)`, `notes_add(title, content)`, `notes_replace(id, title, content)`, `notes_delete(id)`, `steer(target, message)`, `apply_patch(patch)`, or `tool(name, arguments)`. MCP is script-only through the `mcp` object; use `tool_search(\"mcp\")` to discover operations. Calls return raw `complete`, `input_required`, or `task` responses; scripts control MRTR retries, task polling/cancellation, subscriptions, and notification draining. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "Rhai script source. Example: let out = bash(\"rg -n TODO src\"); text(out);", "maxLength": 65536}
+                    "code": {"type": "string", "description": "JavaScript source. Example: const out = bash(\"rg -n TODO src\"); text(out);", "maxLength": 65536}
                 },
                 "required": ["code"],
                 "additionalProperties": false
@@ -701,37 +701,36 @@ impl ModelTool for CodemodeTool {
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        let arguments: CodemodeArguments =
-            serde_json::from_value(arguments.clone()).context("invalid codemode tool arguments")?;
+        let arguments: CodeExecArguments = serde_json::from_value(arguments.clone())
+            .context("invalid code_exec tool arguments")?;
         if arguments.code.trim().is_empty() {
-            bail!("codemode script cannot be empty");
+            bail!("code_exec script cannot be empty");
         }
         let sink = Arc::new(Mutex::new(String::new()));
-        let mut engine = Engine::new();
-        engine
-            .set_max_operations(5_000_000)
-            .set_max_string_size(2_000_000)
-            .set_max_array_size(10_000)
-            .set_max_map_size(10_000);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        engine.on_progress(move |_| {
-            (Instant::now() >= deadline).then(|| Dynamic::from("codemode timed out after 60s"))
+        let mut context = boa_engine::Context::default();
+        let mut limits = boa_engine::vm::RuntimeLimits::default();
+        limits.set_loop_iteration_limit(5_000_000);
+        limits.set_recursion_limit(512);
+        context.set_runtime_limits(limits);
+        register_code_exec_functions(&mut context, self.tools.clone(), sink.clone())
+            .map_err(|error| anyhow::anyhow!("cannot initialize code_exec: {error}"))?;
+        let source = format!("(function() {{\n{}\n}})()", arguments.code);
+        let result = tokio::task::block_in_place(|| {
+            context.eval(boa_engine::Source::from_bytes(source.as_bytes()))
         });
-        let print_sink = sink.clone();
-        engine.on_print(move |line| append(&print_sink, line));
-        register_codemode_functions(&mut engine, self.tools.clone(), sink.clone());
-        let result = tokio::task::block_in_place(|| engine.eval::<Dynamic>(&arguments.code));
-        let mut text = sink.lock().expect("codemode output lock poisoned").clone();
+        let mut text = sink.lock().expect("code_exec output lock poisoned").clone();
         match result {
             Ok(value) => {
-                if !value.is_unit() {
-                    append(&sink, &value.to_string());
-                    text = sink.lock().expect("codemode output lock poisoned").clone();
+                if let Some(rendered) = js_value_to_text(&value, &mut context)
+                    .map_err(|error| anyhow::anyhow!("cannot render code_exec result: {error}"))?
+                {
+                    append(&sink, &rendered);
+                    text = sink.lock().expect("code_exec output lock poisoned").clone();
                 }
             }
             Err(error) => {
                 bail!(
-                    "codemode script failed: {error}\n\nPartial output:\n{}",
+                    "code_exec script failed: {error}\n\nPartial output:\n{}",
                     if text.trim().is_empty() {
                         "(none)"
                     } else {
@@ -747,229 +746,479 @@ impl ModelTool for CodemodeTool {
     }
 }
 
-fn register_codemode_functions(
-    engine: &mut Engine,
+#[derive(Clone, Copy)]
+enum JsArgKind {
+    String,
+    Json,
+}
+
+struct DirectFunction {
+    js_name: &'static str,
+    tool_name: &'static str,
+    op: Option<&'static str>,
+    args: &'static [(&'static str, JsArgKind)],
+}
+
+struct McpFunction {
+    js_name: &'static str,
+    op: &'static str,
+    args: &'static [(&'static str, JsArgKind)],
+}
+
+const DIRECT_FUNCTIONS: &[DirectFunction] = &[
+    DirectFunction {
+        js_name: "tool_search",
+        tool_name: "tool_search",
+        op: None,
+        args: &[("query", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "bash",
+        tool_name: "bash",
+        op: None,
+        args: &[("command", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "read",
+        tool_name: "read",
+        op: None,
+        args: &[("path", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "write",
+        tool_name: "write",
+        op: None,
+        args: &[("path", JsArgKind::String), ("content", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "edit",
+        tool_name: "edit",
+        op: None,
+        args: &[
+            ("path", JsArgKind::String),
+            ("old_text", JsArgKind::String),
+            ("new_text", JsArgKind::String),
+        ],
+    },
+    DirectFunction {
+        js_name: "search",
+        tool_name: "search",
+        op: None,
+        args: &[("query", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "search_mode",
+        tool_name: "search",
+        op: None,
+        args: &[("query", JsArgKind::String), ("mode", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "notes_list",
+        tool_name: "notes",
+        op: Some("list"),
+        args: &[],
+    },
+    DirectFunction {
+        js_name: "notes_read",
+        tool_name: "notes",
+        op: Some("read"),
+        args: &[("id", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "notes_add",
+        tool_name: "notes",
+        op: Some("add"),
+        args: &[("title", JsArgKind::String), ("content", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "notes_replace",
+        tool_name: "notes",
+        op: Some("replace"),
+        args: &[
+            ("id", JsArgKind::String),
+            ("title", JsArgKind::String),
+            ("content", JsArgKind::String),
+        ],
+    },
+    DirectFunction {
+        js_name: "notes_delete",
+        tool_name: "notes",
+        op: Some("delete"),
+        args: &[("id", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "steer",
+        tool_name: "steer",
+        op: None,
+        args: &[
+            ("target", JsArgKind::String),
+            ("message", JsArgKind::String),
+        ],
+    },
+    DirectFunction {
+        js_name: "apply_patch",
+        tool_name: "apply_patch",
+        op: None,
+        args: &[("patch", JsArgKind::String)],
+    },
+];
+
+const MCP_FUNCTIONS: &[McpFunction] = &[
+    McpFunction {
+        js_name: "list_servers",
+        op: "list_servers",
+        args: &[],
+    },
+    McpFunction {
+        js_name: "list_tools",
+        op: "list_tools",
+        args: &[("server", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "call_tool",
+        op: "call",
+        args: &[
+            ("server", JsArgKind::String),
+            ("tool", JsArgKind::String),
+            ("arguments", JsArgKind::Json),
+        ],
+    },
+    McpFunction {
+        js_name: "retry_tool",
+        op: "call",
+        args: &[
+            ("server", JsArgKind::String),
+            ("tool", JsArgKind::String),
+            ("arguments", JsArgKind::Json),
+            ("inputResponses", JsArgKind::Json),
+            ("requestState", JsArgKind::String),
+        ],
+    },
+    McpFunction {
+        js_name: "list_resources",
+        op: "list_resources",
+        args: &[("server", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "list_resource_templates",
+        op: "list_resource_templates",
+        args: &[("server", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "read_resource",
+        op: "read_resource",
+        args: &[("server", JsArgKind::String), ("uri", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "retry_resource",
+        op: "read_resource",
+        args: &[
+            ("server", JsArgKind::String),
+            ("uri", JsArgKind::String),
+            ("inputResponses", JsArgKind::Json),
+            ("requestState", JsArgKind::String),
+        ],
+    },
+    McpFunction {
+        js_name: "list_prompts",
+        op: "list_prompts",
+        args: &[("server", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "get_prompt",
+        op: "get_prompt",
+        args: &[
+            ("server", JsArgKind::String),
+            ("prompt", JsArgKind::String),
+            ("arguments", JsArgKind::Json),
+        ],
+    },
+    McpFunction {
+        js_name: "retry_prompt",
+        op: "get_prompt",
+        args: &[
+            ("server", JsArgKind::String),
+            ("prompt", JsArgKind::String),
+            ("arguments", JsArgKind::Json),
+            ("inputResponses", JsArgKind::Json),
+            ("requestState", JsArgKind::String),
+        ],
+    },
+    McpFunction {
+        js_name: "task_get",
+        op: "task_get",
+        args: &[("server", JsArgKind::String), ("taskId", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "task_update",
+        op: "task_update",
+        args: &[
+            ("server", JsArgKind::String),
+            ("taskId", JsArgKind::String),
+            ("inputResponses", JsArgKind::Json),
+        ],
+    },
+    McpFunction {
+        js_name: "task_cancel",
+        op: "task_cancel",
+        args: &[("server", JsArgKind::String), ("taskId", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "complete_prompt",
+        op: "complete_prompt",
+        args: &[
+            ("server", JsArgKind::String),
+            ("reference", JsArgKind::String),
+            ("argument", JsArgKind::String),
+            ("value", JsArgKind::String),
+        ],
+    },
+    McpFunction {
+        js_name: "complete_resource",
+        op: "complete_resource",
+        args: &[
+            ("server", JsArgKind::String),
+            ("reference", JsArgKind::String),
+            ("argument", JsArgKind::String),
+            ("value", JsArgKind::String),
+        ],
+    },
+    McpFunction {
+        js_name: "subscribe",
+        op: "subscribe",
+        args: &[("server", JsArgKind::String), ("uri", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "unsubscribe",
+        op: "unsubscribe",
+        args: &[("server", JsArgKind::String), ("uri", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "notifications",
+        op: "notifications",
+        args: &[("server", JsArgKind::String)],
+    },
+    McpFunction {
+        js_name: "describe_server",
+        op: "describe_server",
+        args: &[("server", JsArgKind::String)],
+    },
+];
+
+macro_rules! native_function {
+    ($closure:expr) => {{
+        // SAFETY: closures capture only Rust-owned handles and static argument specs.
+        unsafe { boa_engine::NativeFunction::from_closure($closure) }
+    }};
+}
+
+fn register_code_exec_functions(
+    context: &mut boa_engine::Context,
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
     sink: Arc<Mutex<String>>,
-) {
-    let text_sink = sink.clone();
-    engine.register_fn("text", move |value: Dynamic| {
-        append(&text_sink, &value.to_string());
+) -> boa_engine::JsResult<()> {
+    register_output_function(context, "text", sink.clone())?;
+    register_output_function(context, "print", sink)?;
+    register_tool_function(context, tools.clone())?;
+    for function in DIRECT_FUNCTIONS {
+        register_direct_function(context, function, tools.clone())?;
+    }
+    for function in MCP_FUNCTIONS {
+        register_mcp_function(context, function, tools.clone())?;
+    }
+    let prelude = mcp_prelude();
+    context.eval(boa_engine::Source::from_bytes(prelude.as_bytes()))?;
+    Ok(())
+}
+
+fn register_output_function(
+    context: &mut boa_engine::Context,
+    name: &str,
+    sink: Arc<Mutex<String>>,
+) -> boa_engine::JsResult<()> {
+    let function = native_function!(move |_this, args, context| {
+        let mut parts = Vec::new();
+        for value in args {
+            if let Some(text) = js_value_to_text(value, context)? {
+                parts.push(text);
+            }
+        }
+        append(&sink, &parts.join(" "));
+        Ok(boa_engine::JsValue::undefined())
     });
+    context.register_global_builtin_callable(boa_engine::JsString::from(name), 1, function)
+}
 
-    let tool_registry = tools.clone();
-    engine.register_fn(
-        "tool",
-        move |name: ImmutableString,
-              args: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            let args: Value = serde_json::from_str(args.as_str())
-                .map_err(|error| script_error(format!("tool arguments must be JSON: {error}")))?;
-            call_tool(&tool_registry, name.as_str(), args).map(ImmutableString::from)
-        },
-    );
+fn register_tool_function(
+    context: &mut boa_engine::Context,
+    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+) -> boa_engine::JsResult<()> {
+    let function = native_function!(move |_this, args, context| {
+        let name_value = args
+            .first()
+            .ok_or_else(|| js_error("tool requires a name"))?;
+        let name = js_string(name_value, context)?;
+        let arguments_value = args
+            .get(1)
+            .ok_or_else(|| js_error("tool requires a JSON argument object"))?;
+        let arguments = js_json_argument(arguments_value, context, "tool arguments")?;
+        let output =
+            call_tool(&tools, &name, arguments).map_err(|error| js_error(format!("{error:#}")))?;
+        Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
+            output.as_str(),
+        )))
+    });
+    context.register_global_builtin_callable(boa_engine::JsString::from("tool"), 2, function)
+}
 
-    let bash_tools = tools.clone();
-    engine.register_fn(
-        "bash",
-        move |command: ImmutableString| -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(&bash_tools, "bash", json!({"command": command.as_str()}))
-                .map(ImmutableString::from)
-        },
-    );
+fn register_direct_function(
+    context: &mut boa_engine::Context,
+    function: &DirectFunction,
+    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+) -> boa_engine::JsResult<()> {
+    let js_name = function.js_name;
+    let tool_name = function.tool_name;
+    let op = function.op;
+    let spec = function.args;
+    let native = native_function!(move |_this, args, context| {
+        let mut arguments = build_arguments(args, context, spec)?;
+        if let Some(op) = op {
+            arguments["op"] = json!(op);
+        }
+        let output = call_tool(&tools, tool_name, arguments)
+            .map_err(|error| js_error(format!("{error:#}")))?;
+        Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
+            output.as_str(),
+        )))
+    });
+    context.register_global_builtin_callable(
+        boa_engine::JsString::from(js_name),
+        spec.len(),
+        native,
+    )
+}
 
-    let read_tools = tools.clone();
-    engine.register_fn(
-        "read",
-        move |path: ImmutableString| -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(&read_tools, "read", json!({"path": path.as_str()}))
-                .map(ImmutableString::from)
-        },
-    );
+fn register_mcp_function(
+    context: &mut boa_engine::Context,
+    function: &McpFunction,
+    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+) -> boa_engine::JsResult<()> {
+    let js_name = function.js_name;
+    let op = function.op;
+    let spec = function.args;
+    let native = native_function!(move |_this, args, context| {
+        let mut arguments = build_arguments(args, context, spec)?;
+        arguments["op"] = json!(op);
+        call_mcp(&tools, arguments, context)
+    });
+    context.register_global_builtin_callable(
+        boa_engine::JsString::from(format!("__uat_mcp_{js_name}")),
+        spec.len(),
+        native,
+    )
+}
 
-    let write_tools = tools.clone();
-    engine.register_fn(
-        "write",
-        move |path: ImmutableString,
-              content: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &write_tools,
-                "write",
-                json!({"path": path.as_str(), "content": content.as_str()}),
-            )
-            .map(ImmutableString::from)
-        },
-    );
+fn mcp_prelude() -> String {
+    let mut prelude = String::from("globalThis.mcp = {\n");
+    for function in MCP_FUNCTIONS {
+        let params = function
+            .args
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        prelude.push_str(&format!(
+            "  {}: ({params}) => __uat_mcp_{}({params}),\n",
+            function.js_name, function.js_name
+        ));
+    }
+    prelude.push_str("};\n");
+    prelude
+}
 
-    let edit_tools = tools.clone();
-    engine.register_fn(
-        "edit",
-        move |path: ImmutableString,
-              old_text: ImmutableString,
-              new_text: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &edit_tools,
-                "edit",
-                json!({
-                    "path": path.as_str(),
-                    "old_text": old_text.as_str(),
-                    "new_text": new_text.as_str()
-                }),
-            )
-            .map(ImmutableString::from)
-        },
-    );
+fn build_arguments(
+    args: &[boa_engine::JsValue],
+    context: &mut boa_engine::Context,
+    spec: &[(&str, JsArgKind)],
+) -> boa_engine::JsResult<Value> {
+    let mut object = serde_json::Map::new();
+    for (index, (name, kind)) in spec.iter().enumerate() {
+        let value = args
+            .get(index)
+            .ok_or_else(|| js_error(format!("missing argument `{name}`")))?;
+        let value = match kind {
+            JsArgKind::String => Value::String(js_string(value, context)?),
+            JsArgKind::Json => js_json_argument(value, context, name)?,
+        };
+        object.insert((*name).to_string(), value);
+    }
+    Ok(Value::Object(object))
+}
 
-    let search_tools = tools.clone();
-    engine.register_fn(
-        "search",
-        move |query: ImmutableString| -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(&search_tools, "search", json!({"query": query.as_str()}))
-                .map(ImmutableString::from)
-        },
-    );
+fn js_string(
+    value: &boa_engine::JsValue,
+    context: &mut boa_engine::Context,
+) -> boa_engine::JsResult<String> {
+    Ok(value.to_string(context)?.to_std_string_escaped())
+}
 
-    let search_mode_tools = tools.clone();
-    engine.register_fn(
-        "search_mode",
-        move |query: ImmutableString,
-              mode: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &search_mode_tools,
-                "search",
-                json!({"query": query.as_str(), "mode": mode.as_str()}),
-            )
-            .map(ImmutableString::from)
-        },
-    );
+fn js_json_argument(
+    value: &boa_engine::JsValue,
+    context: &mut boa_engine::Context,
+    label: &str,
+) -> boa_engine::JsResult<Value> {
+    let value = if value.is_string() {
+        let text = js_string(value, context)?;
+        serde_json::from_str(&text)
+            .map_err(|error| js_error(format!("{label} must be valid JSON: {error}")))?
+    } else {
+        value
+            .to_json(context)?
+            .ok_or_else(|| js_error(format!("{label} must be a JSON object")))?
+    };
+    if !value.is_object() {
+        return Err(js_error(format!("{label} must be a JSON object")));
+    }
+    Ok(value)
+}
 
-    let notes_tools = tools.clone();
-    engine.register_fn(
-        "notes_list",
-        move || -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(&notes_tools, "notes", json!({"op": "list"})).map(ImmutableString::from)
-        },
-    );
+fn js_value_to_text(
+    value: &boa_engine::JsValue,
+    context: &mut boa_engine::Context,
+) -> boa_engine::JsResult<Option<String>> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    if value.is_object()
+        && let Some(value) = value.to_json(context)?
+    {
+        return Ok(Some(
+            serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string()),
+        ));
+    }
+    Ok(Some(value.to_string(context)?.to_std_string_escaped()))
+}
 
-    let notes_read_tools = tools.clone();
-    engine.register_fn(
-        "notes_read",
-        move |id: ImmutableString| -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &notes_read_tools,
-                "notes",
-                json!({"op": "read", "id": id.as_str()}),
-            )
-            .map(ImmutableString::from)
-        },
-    );
+fn js_error(message: impl Into<String>) -> boa_engine::JsError {
+    boa_engine::JsNativeError::error()
+        .with_message(message.into())
+        .into()
+}
 
-    let notes_add_tools = tools.clone();
-    engine.register_fn(
-        "notes_add",
-        move |title: ImmutableString,
-              content: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &notes_add_tools,
-                "notes",
-                json!({"op": "add", "title": title.as_str(), "content": content.as_str()}),
-            )
-            .map(ImmutableString::from)
-        },
-    );
-
-    let notes_replace_tools = tools.clone();
-    engine.register_fn(
-        "notes_replace",
-        move |id: ImmutableString,
-              title: ImmutableString,
-              content: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &notes_replace_tools,
-                "notes",
-                json!({
-                    "op": "replace",
-                    "id": id.as_str(),
-                    "title": title.as_str(),
-                    "content": content.as_str()
-                }),
-            )
-            .map(ImmutableString::from)
-        },
-    );
-
-    let notes_delete_tools = tools.clone();
-    engine.register_fn(
-        "notes_delete",
-        move |id: ImmutableString| -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &notes_delete_tools,
-                "notes",
-                json!({"op": "delete", "id": id.as_str()}),
-            )
-            .map(ImmutableString::from)
-        },
-    );
-
-    let steer_tools = tools.clone();
-    engine.register_fn(
-        "steer",
-        move |target: ImmutableString,
-              message: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &steer_tools,
-                "steer",
-                json!({"target": target.as_str(), "message": message.as_str()}),
-            )
-            .map(ImmutableString::from)
-        },
-    );
-
-    let mcp_tools = tools.clone();
-    engine.register_fn(
-        "mcp",
-        move |server: ImmutableString,
-              tool_name: ImmutableString,
-              args: ImmutableString|
-              -> Result<ImmutableString, Box<EvalAltResult>> {
-            let args: Value = serde_json::from_str(args.as_str()).map_err(|error| {
-                script_error(format!("mcp arguments must be a JSON object: {error}"))
-            })?;
-            call_tool(
-                &mcp_tools,
-                "mcp",
-                json!({
-                    "server": server.as_str(),
-                    "tool": tool_name.as_str(),
-                    "arguments": args
-                }),
-            )
-            .map(ImmutableString::from)
-        },
-    );
-
-    let apply_patch_tools = tools;
-    engine.register_fn(
-        "apply_patch",
-        move |patch: ImmutableString| -> Result<ImmutableString, Box<EvalAltResult>> {
-            call_tool(
-                &apply_patch_tools,
-                "apply_patch",
-                json!({"patch": patch.as_str()}),
-            )
-            .map(ImmutableString::from)
-        },
-    );
+fn call_mcp(
+    tools: &Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    arguments: Value,
+    context: &mut boa_engine::Context,
+) -> boa_engine::JsResult<boa_engine::JsValue> {
+    let output =
+        call_tool(tools, "mcp", arguments).map_err(|error| js_error(format!("{error:#}")))?;
+    let value: Value = serde_json::from_str(&output)
+        .map_err(|error| js_error(format!("mcp returned invalid JSON: {error}")))?;
+    boa_engine::JsValue::from_json(&value, context)
 }
 
 fn append(sink: &Arc<Mutex<String>>, text: &str) {
-    let mut output = sink.lock().expect("codemode output lock poisoned");
+    let mut output = sink.lock().expect("code_exec output lock poisoned");
     if !output.is_empty() {
         output.push('\n');
     }
@@ -980,24 +1229,16 @@ fn call_tool(
     tools: &Arc<OnceLock<Weak<ModelToolRegistry>>>,
     name: &str,
     args: Value,
-) -> std::result::Result<String, Box<EvalAltResult>> {
+) -> Result<String> {
     let registry = tools
         .get()
         .and_then(Weak::upgrade)
-        .ok_or_else(|| script_error("tool registry is not ready"))?;
-    let result =
-        tokio::runtime::Handle::current().block_on(async { registry.dispatch(name, &args).await });
-    match result {
-        Ok(output) => Ok(output.text().to_string()),
-        Err(error) => Err(script_error(format!("tool {name} failed: {error:#}"))),
-    }
-}
-
-fn script_error(message: impl Into<String>) -> Box<EvalAltResult> {
-    Box::new(EvalAltResult::ErrorRuntime(
-        message.into().into(),
-        Position::NONE,
-    ))
+        .ok_or_else(|| anyhow::anyhow!("tool registry is not ready"))?;
+    let result = tokio::runtime::Handle::current()
+        .block_on(async { registry.dispatch_internal(name, &args).await });
+    result
+        .map(|output| output.text().to_string())
+        .map_err(|error| anyhow::anyhow!("tool {name} failed: {error:#}"))
 }
 
 async fn run_command(
@@ -1188,18 +1429,135 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn codemode_runs_a_script_and_returns_only_script_output() {
+    async fn code_exec_runs_a_script_and_returns_only_script_output() {
         let mut registry = ModelToolRegistry::new();
         registry.register(EchoTool).unwrap();
         let registry = Arc::new(registry);
-        let tool = CodemodeTool::new();
+        let tool = CodeExecTool::new();
         tool.bind(Arc::downgrade(&registry));
         let result = tool
             .execute(&json!({
-                "code": r#"let out = tool("echo", "{\"text\":\"hi\"}"); text(out);"#
+                "code": r#"const out = tool("echo", {"text":"hi"}); text(out);"#
             }))
             .await
             .unwrap();
         assert!(result.text().contains("echo:hi"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_exec_renders_nested_maps_as_json() {
+        let mut registry = ModelToolRegistry::new();
+        registry.register(EchoTool).unwrap();
+        let registry = Arc::new(registry);
+        let tool = CodeExecTool::new();
+        tool.bind(Arc::downgrade(&registry));
+        let result = tool
+            .execute(&json!({
+                "code": r#"const value = {a: 1, b: [true, "x"]}; text(JSON.stringify(value));"#
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.text(), r#"{"a":1,"b":[true,"x"]}"#);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_exec_supports_javascript_return_and_print() {
+        let mut registry = ModelToolRegistry::new();
+        registry.register(EchoTool).unwrap();
+        let registry = Arc::new(registry);
+        let tool = CodeExecTool::new();
+        tool.bind(Arc::downgrade(&registry));
+        let result = tool
+            .execute(&json!({
+                "code": "print(\"hello\"); return {ok: true};"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.text(), "hello\n{\"ok\":true}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_search_is_shared_by_direct_calls_and_scripts() {
+        let mut registry = ModelToolRegistry::new();
+        registry.register(EchoTool).unwrap();
+        registry.register(McpStubTool).unwrap();
+        let search = super::super::tool_search::ToolSearchTool::new();
+        registry.register(search.clone()).unwrap();
+        let registry = Arc::new(registry);
+        search.bind(Arc::downgrade(&registry));
+        registry.select(Some(&["echo".to_string()])).unwrap();
+
+        let direct = search.execute(&json!({"query": "echo"})).await.unwrap();
+        assert!(direct.text().contains("text: string"));
+        assert!(!direct.text().contains("Stub MCP"));
+
+        let code = CodeExecTool::new();
+        code.bind(Arc::downgrade(&registry));
+        let scripted = code
+            .execute(&json!({"code": "text(tool_search(\"echo\"));"}))
+            .await
+            .unwrap();
+        assert_eq!(scripted.text(), direct.text());
+    }
+
+    struct McpStubTool;
+
+    #[async_trait]
+    impl ModelTool for McpStubTool {
+        fn descriptor(&self) -> ModelToolDescriptor {
+            ModelToolDescriptor {
+                name: "mcp".to_string(),
+                description: "Stub MCP module.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"op": {"type": "string"}},
+                    "required": ["op"],
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
+            let output = match arguments["op"].as_str() {
+                Some("list_servers") => json!({
+                    "untrusted": true,
+                    "servers": [{"name": "docs", "description": "Documentation"}]
+                }),
+                Some("call") => json!({
+                    "untrusted": true,
+                    "server": "docs",
+                    "tool": "search",
+                    "result": {"content": [{"type": "text", "text": "mcp-result"}], "isError": false}
+                }),
+                other => panic!("unexpected MCP operation: {other:?}"),
+            };
+            Ok(output.to_string().into())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_exec_can_call_script_only_mcp_tools() {
+        let mut registry = ModelToolRegistry::new();
+        registry.register(McpStubTool).unwrap();
+        let tool = CodeExecTool::new();
+        registry.register(tool.clone()).unwrap();
+        let registry = Arc::new(registry);
+        tool.bind(Arc::downgrade(&registry));
+        registry.select(Some(&["code_exec".to_string()])).unwrap();
+
+        assert!(
+            registry
+                .dispatch("mcp", &json!({"op": "list_servers"}))
+                .await
+                .is_err()
+        );
+        let result = tool
+            .execute(
+                &json!({"code": "const servers = mcp.list_servers(); const called = mcp.call_tool(\"docs\", \"search\", {}); text(servers.servers[0].name); text(called.result.content[0].text);"}),
+            )
+            .await
+            .unwrap();
+        assert!(result.text().contains("docs"));
+        assert!(result.text().contains("mcp-result"));
     }
 }

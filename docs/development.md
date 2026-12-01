@@ -8,7 +8,7 @@ tools are registered by built-in plugins and the linked MCP provider.
 
 | Path | Ownership |
 | --- | --- |
-| `src/main.rs` | CLI dispatch: docs, models, REPL, execute, serve |
+| `src/main.rs` | CLI dispatch: docs, models, REPL, execute, serve, ACP, MCP OAuth |
 | `src/config.rs` | CLI, layered settings, credentials, Agent Environment, MCP paths |
 | `src/catalog.rs` | Model catalog, provider discovery, model limits |
 | `src/model/` | Provider HTTP/WebSocket transports and retry/failure rules |
@@ -16,12 +16,13 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/runtime.rs` | Turn loop, tool dispatch, steering queue, compaction |
 | `src/session.rs` | Append-only SQLite sessions, replay, usage, notes events |
 | `src/compaction.rs` | Context measurement and summary checkpoint planning |
-| `src/builtins/` | Tools, project instructions, MCP, notes, search, codemode |
+| `src/builtins/` | Tools, project instructions, MCP, notes, search, code exec |
 | `src/plugin.rs` | Model-tool registry and linked-plugin boundary |
 | `src/prompts.rs` | Generated text-mode system prompt |
 | `src/execute.rs` | Non-interactive `-x` mode and shared turn helper |
 | `src/repl.rs` | Line REPL |
 | `src/serve.rs` | HTTP ingress |
+| `src/acp.rs` | ACP v1/v2 stdio adapter over the ordinary session runtime |
 | `src/retrieval/` | Local semantic code index |
 | `src/tool_download.rs` | Download and verify ripgrep and binary assets |
 
@@ -66,16 +67,23 @@ trait ModelTool {
 }
 ```
 
-Tool results are text. Binary or media content is summarized rather than added
-to model history. `codemode` calls the same registry through `dispatch`, so a
-tool cannot behave differently in a script.
+Tool results are text. Direct tools do not inject binary or media content into
+model history. MCP keeps binary content as base64 text inside `code_exec`; it
+enters model history only if the script returns it. `code_exec` calls the same
+registry through internal dispatch, so a tool cannot behave differently in a
+script. MCP is registered but excluded from the direct model tool selection.
+
+A user prompt is an ordered `AgentPrompt` of `PromptContent::Text` and
+`PromptContent::Image`. CLI `--image`, HTTP `content`, and ACP image blocks all
+convert to the same model-level `UserContent::Image`; callers send inline base64
+and a supported image MIME type. The runtime rejects images before dispatch when
+the active model does not advertise image input.
 
 ## Invariants
 
-- There is no URI, protocol address, help gate, command palette, or TUI layer.
-- `notes`, `steer`, `codemode`, and `mcp` are ordinary registered tools.
-- The model can only return text; the host does not write final answers to
-  files.
+- `notes`, `steer`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools.
+- `tool_search` reads the registry catalog independently of direct-tool selection; MCP stays script-only.
+- The model returns text; answer files and process composition belong to callers.
 - Event APIs expose complete persisted events and live updates. Field selection
   and filtering belong to callers, not the runtime.
 - Sessions remain append-only. A turn boundary is durable before completion is
@@ -88,6 +96,8 @@ tool cannot behave differently in a script.
 - Peer messages and MCP content are marked untrusted. Peer content never grants
   authorization.
 - `uat serve` refuses a non-loopback bind without `UAT_HTTP_TOKEN`.
+- ACP stdout carries only JSON-RPC; v1/v2 adapters share UAT sessions and never replace the runtime.
+- MCP calls return raw complete/input-required/task responses; scripts own retry, polling, and cancellation policy.
 
 ## Verification
 
@@ -126,8 +136,8 @@ see extra runnable providers.
 
 - Put behavior in its owning module; do not add a wrapper when the existing
   source of truth can change.
-- Keep the tool surface small. Prefer `codemode` composition or an MCP server
-  over a new always-visible tool.
+- Keep the tool surface small. Prefer `code_exec` composition or an MCP server
+  over a new always-visible tool. MCP must remain script-only.
 - Update the owning document for domain behavior and both root READMEs for
   public setup or top-level behavior.
 - Do not commit credentials, session databases, generated run files, `.uat/`,

@@ -13,15 +13,18 @@
 //! answer questions, so it states assumptions instead of asking and leaves
 //! approval-requiring actions undone and reported.
 
-use crate::agent::{AgentHandle, AgentHost, AgentSpec};
+use crate::agent::{AgentHandle, AgentHost, AgentPrompt, AgentSpec, PromptContent};
 use crate::config::Config;
 use crate::prompts;
 use crate::runtime::{AgentRuntime, TurnOutcome};
 use crate::session::{EventKind, SessionChoice, SessionUpdate};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -36,17 +39,23 @@ const PROGRESS_LINE_LIMIT: usize = 200;
 ///
 /// Returns `None` when execute mode was not requested. `-x "<prompt>"`
 /// keeps that text as the prompt and appends piped stdin when stdin is not a
-/// terminal; `-x` without a value reads the whole prompt from stdin.
-pub async fn read_prompt(argument: Option<&str>) -> Result<Option<String>> {
+/// terminal; `-x` without a value reads the whole prompt from stdin. An empty
+/// text prompt is allowed when the caller also supplies images.
+pub async fn read_prompt(argument: Option<&str>, has_images: bool) -> Result<Option<String>> {
     let Some(argument) = argument else {
         return Ok(None);
     };
-    let stdin = if argument.trim().is_empty() || !std::io::stdin().is_terminal() {
+    let terminal = std::io::stdin().is_terminal();
+    let stdin = if !terminal || (argument.trim().is_empty() && !has_images) {
         read_stdin().await?
     } else {
         String::new()
     };
-    Ok(Some(assemble_prompt(Some(argument), &stdin)?))
+    Ok(Some(assemble_prompt_with_images(
+        Some(argument),
+        &stdin,
+        has_images,
+    )?))
 }
 
 async fn read_stdin() -> Result<String> {
@@ -61,8 +70,16 @@ async fn read_stdin() -> Result<String> {
 /// A non-empty argument is the prompt and piped stdin follows it after a
 /// blank line, so `cat file | uat -x "explain this"` asks about the
 /// piped content. An argument-less run uses stdin alone. Whitespace-only
-/// input is rejected.
+/// input is rejected unless images accompany it.
 pub fn assemble_prompt(argument: Option<&str>, stdin: &str) -> Result<String> {
+    assemble_prompt_with_images(argument, stdin, false)
+}
+
+fn assemble_prompt_with_images(
+    argument: Option<&str>,
+    stdin: &str,
+    has_images: bool,
+) -> Result<String> {
     let argument = argument.unwrap_or_default().trim();
     let stdin = stdin.trim();
     let prompt = match (argument.is_empty(), stdin.is_empty()) {
@@ -71,18 +88,100 @@ pub fn assemble_prompt(argument: Option<&str>, stdin: &str) -> Result<String> {
         (false, true) => argument.to_string(),
         (false, false) => format!("{argument}\n\n{stdin}"),
     };
-    if prompt.is_empty() {
+    if prompt.is_empty() && !has_images {
         bail!("the execute prompt is empty: pass -x \"<prompt>\" or pipe text through stdin");
     }
     Ok(prompt)
+}
+
+/// Read `--image` files into ordered inline image blocks.
+pub async fn read_images(paths: &[PathBuf]) -> Result<Vec<PromptContent>> {
+    let mut images = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = fs::read(path)
+            .await
+            .with_context(|| format!("cannot read image {}", path.display()))?;
+        let mime_type = image_mime_type(path, &bytes).with_context(|| {
+            format!(
+                "cannot determine image type for {}; use a PNG, JPEG, GIF, WebP, HEIC, HEIF, or SVG file",
+                path.display()
+            )
+        })?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        images.push(PromptContent::Image {
+            data,
+            mime_type: mime_type.to_string(),
+        });
+    }
+    Ok(images)
+}
+
+/// Build the prompt content sent by execute mode. Text comes first, followed
+/// by images in the order they were passed on the command line.
+pub fn prompt_with_images(text: String, images: Vec<PromptContent>) -> AgentPrompt {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    if !text.trim().is_empty() {
+        content.push(PromptContent::Text { text });
+    }
+    content.extend(images);
+    AgentPrompt::from_content(content)
+}
+
+fn image_mime_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"heic" | b"heix" | b"mif1" | b"msf1") {
+            return Some(if brand == b"mif1" || brand == b"msf1" {
+                "image/heif"
+            } else {
+                "image/heic"
+            });
+        }
+    }
+    let text = std::str::from_utf8(bytes).ok()?.trim_start();
+    if text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg")) {
+        return Some("image/svg+xml");
+    }
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        Some("heic") => Some("image/heic"),
+        Some("heif") => Some("image/heif"),
+        Some("svg") => Some("image/svg+xml"),
+        _ => None,
+    }
 }
 
 /// Run one non-interactive prompt turn and print the final reply to stdout, or
 /// every persisted event as JSON Lines when `jsonl` is set.
 ///
 /// The run uses the simple tool set (`read`, `write`, `edit`, `bash`,
-/// `search`, `notes`, `steer`, `codemode`, `mcp`, `apply_patch`).
-pub async fn run(host: &AgentHost, config: &Config, prompt: &str, jsonl: bool) -> Result<()> {
+/// `search`, `notes`, `steer`, `code_exec`, `apply_patch`).
+pub async fn run(
+    host: &AgentHost,
+    config: &Config,
+    prompt: &AgentPrompt,
+    jsonl: bool,
+) -> Result<()> {
     let requested = match &config.session {
         SessionChoice::New => None,
         SessionChoice::Latest => Some("latest"),
@@ -143,9 +242,9 @@ pub(crate) fn simple_spec(
         "search",
         "notes",
         "steer",
-        "codemode",
-        "mcp",
         "apply_patch",
+        "code_exec",
+        "tool_search",
     ]);
     if non_interactive {
         spec.append_system_prompt(prompts::EXECUTE_MODE_PROMPT)
@@ -154,7 +253,7 @@ pub(crate) fn simple_spec(
     }
 }
 
-async fn run_agent(agent: &AgentHandle, prompt: &str, jsonl: bool) -> Result<()> {
+async fn run_agent(agent: &AgentHandle, prompt: &AgentPrompt, jsonl: bool) -> Result<()> {
     let runtime = agent.services().runtime.clone();
     eprintln!("session {}", agent.session_id());
     let mut updates = runtime.session().subscribe();
@@ -180,7 +279,8 @@ async fn run_agent(agent: &AgentHandle, prompt: &str, jsonl: bool) -> Result<()>
             interrupt.cancel();
         }
     });
-    let result = run_turn(&runtime, prompt, updates, stderr_line, cancellation).await;
+    let result =
+        run_turn_prompt(&runtime, prompt.clone(), updates, stderr_line, cancellation).await;
     if jsonl {
         for event in runtime.session().events_since(after).await? {
             println!("{}", serde_json::to_string(&event)?);
@@ -224,13 +324,30 @@ fn report_update(update: SessionUpdate, progress: &mut impl FnMut(String)) {
 pub(crate) async fn run_turn(
     runtime: &Arc<AgentRuntime>,
     prompt: &str,
+    updates: broadcast::Receiver<SessionUpdate>,
+    progress: impl FnMut(String),
+    cancellation: CancellationToken,
+) -> Result<String> {
+    run_turn_prompt(
+        runtime,
+        AgentPrompt::text(prompt),
+        updates,
+        progress,
+        cancellation,
+    )
+    .await
+}
+
+pub(crate) async fn run_turn_prompt(
+    runtime: &Arc<AgentRuntime>,
+    prompt: AgentPrompt,
     mut updates: broadcast::Receiver<SessionUpdate>,
     mut progress: impl FnMut(String),
     cancellation: CancellationToken,
 ) -> Result<String> {
     let session = runtime.session().clone();
     let mut completions = runtime.subscribe_turn_completions();
-    let submission = runtime.submit_exclusive(prompt.to_string()).await?;
+    let submission = runtime.submit_prompt_exclusive(prompt).await?;
     let submission_id = submission.id;
     let mut cancelling = false;
     loop {
@@ -375,6 +492,59 @@ mod tests {
     }
 
     #[test]
+    fn detects_image_type_from_bytes_and_extension() {
+        assert_eq!(
+            image_mime_type(Path::new("unknown"), b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            image_mime_type(Path::new("photo.unknown"), b"\xff\xd8\xffrest"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            image_mime_type(Path::new("icon.svg"), b"<svg></svg>"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            image_mime_type(Path::new("photo.webp"), b"RIFF1234WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(image_mime_type(Path::new("text.txt"), b"hello"), None);
+    }
+
+    #[test]
+    fn image_only_prompts_use_a_display_placeholder() {
+        assert_eq!(
+            assemble_prompt_with_images(None, "", true).unwrap(),
+            String::new()
+        );
+        let prompt = prompt_with_images(
+            String::new(),
+            vec![PromptContent::Image {
+                data: "aGVsbG8=".to_string(),
+                mime_type: "image/png".to_string(),
+            }],
+        );
+        assert_eq!(prompt.text, "[image]");
+        assert_eq!(prompt.content.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reads_image_files_into_base64_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dot.png");
+        tokio::fs::write(&path, b"\x89PNG\r\n\x1a\npayload")
+            .await
+            .unwrap();
+        let images = read_images(&[path]).await.unwrap();
+        assert!(matches!(
+            &images[0],
+            PromptContent::Image { data, mime_type }
+                if mime_type == "image/png" && !data.is_empty()
+        ));
+    }
+
+    #[test]
     fn simple_spec_selects_the_text_tools() {
         let spec = simple_spec(
             "provider",
@@ -396,9 +566,9 @@ mod tests {
                 "search",
                 "notes",
                 "steer",
-                "codemode",
-                "mcp",
-                "apply_patch"
+                "apply_patch",
+                "code_exec",
+                "tool_search"
             ]
         );
         assert!(matches!(

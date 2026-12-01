@@ -14,7 +14,7 @@ use crate::session::{EventKind, Session, SessionContext};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -25,12 +25,14 @@ pub const ROOT_AGENT_DEPTH: u8 = 1;
 #[derive(Clone, Debug)]
 pub struct AgentOpenOptions {
     pub collaboration_enabled: bool,
+    pub extra_mcp: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for AgentOpenOptions {
     fn default() -> Self {
         Self {
             collaboration_enabled: true,
+            extra_mcp: BTreeMap::new(),
         }
     }
 }
@@ -42,15 +44,129 @@ pub enum SubmitKind {
     Steer,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// One ordered prompt block accepted by the HTTP API and ACP.
+///
+/// The wire shape matches ACP content blocks: `text` blocks carry text and
+/// `image` blocks carry base64 data plus a MIME type. Images are inline data;
+/// callers that have a file or URL read or download it before composing the
+/// prompt.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PromptContent {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AgentPrompt {
+    /// Display text for pending queues, ACP notifications, and session events.
+    /// It is `[image]` when the prompt contains only image blocks.
     pub text: String,
+    /// Ordered content sent to the model.
+    pub content: Vec<PromptContent>,
 }
 
 impl AgentPrompt {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
+        let text = text.into();
+        Self {
+            content: vec![PromptContent::Text { text: text.clone() }],
+            text,
+        }
     }
+
+    pub fn from_content(content: Vec<PromptContent>) -> Self {
+        let text = content
+            .iter()
+            .filter_map(|part| match part {
+                PromptContent::Text { text } => Some(text.as_str()),
+                PromptContent::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let text = if text.trim().is_empty()
+            && content
+                .iter()
+                .any(|part| matches!(part, PromptContent::Image { .. }))
+        {
+            let images = content
+                .iter()
+                .filter(|part| matches!(part, PromptContent::Image { .. }))
+                .count();
+            if images == 1 {
+                "[image]".to_string()
+            } else {
+                format!("[{images} images]")
+            }
+        } else {
+            text
+        };
+        Self { text, content }
+    }
+
+    /// Validate the content that every frontend can send. The runtime repeats
+    /// this check before converting to the model representation.
+    pub fn validate(&self) -> Result<()> {
+        if self.content.is_empty() {
+            anyhow::bail!("message has no content");
+        }
+        let mut has_payload = false;
+        for part in &self.content {
+            match part {
+                PromptContent::Text { text } => {
+                    has_payload |= !text.trim().is_empty();
+                }
+                PromptContent::Image { data, mime_type } => {
+                    let data = data.split_whitespace().collect::<String>();
+                    if data.is_empty() {
+                        anyhow::bail!("image data cannot be empty");
+                    }
+                    if crate::agent::image_media_type(mime_type).is_none() {
+                        anyhow::bail!(
+                            "unsupported image MIME type {mime_type:?}; use image/png, image/jpeg, image/gif, image/webp, image/heic, image/heif, or image/svg+xml"
+                        );
+                    }
+                    let decoded = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        data.as_bytes(),
+                    )
+                    .map_err(|error| anyhow::anyhow!("image data is not valid base64: {error}"))?;
+                    if decoded.len() > MAX_PROMPT_IMAGE_BYTES {
+                        anyhow::bail!(
+                            "image is {} bytes; the maximum is {MAX_PROMPT_IMAGE_BYTES} bytes",
+                            decoded.len()
+                        );
+                    }
+                    has_payload = true;
+                }
+            }
+        }
+        if !has_payload {
+            anyhow::bail!("message has no text or image content");
+        }
+        Ok(())
+    }
+}
+
+const MAX_PROMPT_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+pub(crate) fn image_media_type(mime_type: &str) -> Option<rig::message::ImageMediaType> {
+    use rig::message::MimeType as _;
+
+    let mime_type = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    rig::message::ImageMediaType::from_mime_type(&mime_type)
+        .or_else(|| (mime_type == "image/jpg").then_some(rig::message::ImageMediaType::JPEG))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -226,7 +342,7 @@ impl AgentHandle {
             .instance
             .services
             .runtime
-            .submit(prompt.text, kind)
+            .submit_prompt(prompt, kind)
             .await?
             .id)
     }
@@ -239,7 +355,7 @@ impl AgentHandle {
             .instance
             .services
             .runtime
-            .submit_exclusive(prompt.text)
+            .submit_prompt_exclusive(prompt)
             .await?
             .id)
     }
@@ -369,9 +485,7 @@ impl AgentHost {
             return Ok(handle);
         }
         let resume_pending = resume_pending && !session.pending_inputs().await?.is_empty();
-        let services = self
-            .build_services(session.clone(), options.collaboration_enabled)
-            .await?;
+        let services = self.build_services(session.clone(), &options).await?;
         if let Err(error) = services.runtime.prepare_context().await {
             services.runtime.shutdown().await;
             let _ = services.plugins.shutdown().await;
@@ -489,13 +603,18 @@ impl AgentHost {
     async fn build_services(
         &self,
         session: Session,
-        collaboration_enabled: bool,
+        options: &AgentOpenOptions,
     ) -> Result<AgentServices> {
         let context_state = ContextState::new(session.clone());
         let spec = session.spec().await;
-        let collaboration_state =
-            collaboration_enabled.then(|| CollaborationState::new(session.clone()));
-        let plugins = crate::builtins::plugins(&self.inner.cwd, self.inner.manager.directory());
+        let collaboration_state = options
+            .collaboration_enabled
+            .then(|| CollaborationState::new(session.clone()));
+        let plugins = crate::builtins::plugins_with_mcp(
+            &self.inner.cwd,
+            self.inner.manager.directory(),
+            &options.extra_mcp,
+        );
         let startup_notices = plugins.startup_notices();
         let active = self
             .inner
@@ -513,10 +632,13 @@ impl AgentHost {
         model_tools.register(crate::builtins::traditional::NotesTool::new(
             context_state.clone(),
         ))?;
-        let codemode = crate::builtins::traditional::CodemodeTool::new();
-        model_tools.register(codemode.clone())?;
+        let code_exec = crate::builtins::traditional::CodeExecTool::new();
+        model_tools.register(code_exec.clone())?;
+        let tool_search = crate::builtins::tool_search::ToolSearchTool::new();
+        model_tools.register(tool_search.clone())?;
         let model_tools = Arc::new(model_tools);
-        codemode.bind(Arc::downgrade(&model_tools));
+        code_exec.bind(Arc::downgrade(&model_tools));
+        tool_search.bind(Arc::downgrade(&model_tools));
         let plugins = Arc::new(plugins);
 
         let mut startup_notices = startup_notices;
@@ -663,5 +785,43 @@ mod tests {
         assert!(validate_spec(&invalid).is_err());
 
         validate_spec(&spec().replace_system_prompt("child prompt")).unwrap();
+    }
+
+    #[test]
+    fn prompts_validate_text_and_inline_images() {
+        let image = PromptContent::Image {
+            data: "aGVsbG8=".to_string(),
+            mime_type: "image/png".to_string(),
+        };
+        let prompt = AgentPrompt::from_content(vec![image.clone()]);
+        assert_eq!(prompt.text, "[image]");
+        prompt.validate().unwrap();
+
+        assert!(AgentPrompt::from_content(vec![]).validate().is_err());
+        assert!(
+            AgentPrompt::from_content(vec![PromptContent::Image {
+                data: "not base64".to_string(),
+                mime_type: "image/png".to_string(),
+            }])
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AgentPrompt::from_content(vec![PromptContent::Image {
+                data: "aGVsbG8=".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+            }])
+            .validate()
+            .is_err()
+        );
+
+        let mixed = AgentPrompt::from_content(vec![
+            PromptContent::Text {
+                text: "inspect".to_string(),
+            },
+            image,
+        ]);
+        assert_eq!(mixed.text, "inspect");
+        assert_eq!(mixed.content.len(), 2);
     }
 }

@@ -8,16 +8,15 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-6ed2c2.svg)](LICENSE)
 
-UAT is a small, text-only coding agent designed to be composed by scripts. It
-provides ordinary tools, a Rhai codemode for combining them, MCP access, durable
-notes, code search, and an HTTP ingress. Inputs and outputs are plain text; UAT
-does not write final answers to files on its own.
+UAT is a small, script-composable coding agent. It provides ordinary tools, a
+JavaScript code_exec for combining them, MCP access, durable notes, code search,
+and an HTTP ingress. Prompts accept text and inline images; replies are text.
+Callers own files and process composition.
 
 > [!NOTE]
 > The previous URI/protocol implementation is preserved on the
 > [`legacy/uri-protocol`](https://github.com/4fuu/uri-agent/tree/legacy/uri-protocol)
-> branch. Its last version is `2026.1030.0`. The current `main` branch has no
-> URI/protocol tool form.
+> branch. Its last version is `2026.1030.0`.
 
 ## Quick start
 
@@ -40,6 +39,18 @@ prompt:
 ```bash
 cat error.log | uat -x "explain this failure"
 ```
+
+Attach one or more images to the same turn with repeated `--image` flags. The
+prompt text may be omitted when images are present:
+
+```bash
+uat -x "describe the layout" --image screenshot.png
+uat -x --image before.png --image after.png
+```
+
+The image file is read by the CLI and sent as inline base64. Supported types are
+PNG, JPEG, GIF, WebP, HEIC, HEIF, and SVG; the active model must accept image
+input.
 
 Use `--jsonl` to return every persisted session event instead of only the final
 reply. Each stdout line is one complete JSON event, including tool calls, tool
@@ -69,16 +80,17 @@ UAT exposes a deliberately small model-facing surface:
 | `search` | Exact ripgrep search, or semantic/hybrid code search |
 | `notes` | List, read, add, replace, and delete durable session notes |
 | `steer` | List active sessions, name this session, or send another session a message |
-| `mcp` | List and call tools, prompts, and resources on configured MCP servers |
 | `apply_patch` | Apply one transactional multi-file Codex-style patch |
-| `codemode` | Run a Rhai script that calls the other tools |
+| `code_exec` | Run a JavaScript script that calls other tools and the script-only `mcp` object |
+| `tool_search` | Look up exact tool/MCP signatures, modules, or keywords on demand |
 
-`codemode` keeps intermediate tool output inside the script. Only values passed
-to `text(...)` or returned by the script enter the model conversation.
+`code_exec` keeps intermediate tool output inside the script. Only values passed
+to `text(...)`, `print` output, and a returned value enter the model
+conversation.
 
-```rhai
-let files = bash("rg -n 'TODO' src");
-let notes = notes_list();
+```js
+const files = bash("rg -n 'TODO' src");
+const notes = notes_list();
 text(files);
 text(notes);
 ```
@@ -98,6 +110,13 @@ curl -s http://127.0.0.1:8737/v1/messages \
   -H 'Authorization: Bearer change-me' \
   -H 'content-type: application/json' \
   -d '{"text":"review the current diff"}'
+
+# Send ordered text and image content blocks (the ACP prompt shape).
+image=$(base64 -w0 screenshot.png)
+curl -s http://127.0.0.1:8737/v1/messages \
+  -H 'Authorization: Bearer change-me' \
+  -H 'content-type: application/json' \
+  -d "{\"content\":[{\"type\":\"text\",\"text\":\"describe this\"},{\"type\":\"image\",\"data\":\"$image\",\"mimeType\":\"image/png\"}]}"
 
 # Start work without waiting, then poll the session.
 curl -s http://127.0.0.1:8737/v1/messages \
@@ -127,15 +146,30 @@ curl -N http://127.0.0.1:8737/v1/sessions/<session-id>/events/stream \
   -H 'Authorization: Bearer change-me'
 ```
 
-Endpoints: `GET /v1/health`, `GET /v1/sessions`,
+Conversation endpoints: `GET /v1/health`, `GET /v1/sessions`,
 `GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/events`,
 `GET /v1/sessions/{id}/events/stream`, `POST /v1/messages`, and
-`POST /v1/sessions/{id}/cancel`. A non-loopback bind requires
-`UAT_HTTP_TOKEN`; protect a loopback server too if other local users are not
-trusted.
+`POST /v1/sessions/{id}/cancel`. Configuration endpoints live under
+`/v1/config`. A non-loopback bind requires `UAT_HTTP_TOKEN`; every
+`/v1/config` route requires it even on loopback.
 
 One `uat serve` process owns multiple independent sessions. Omitting `session`
 creates a new one; pass the returned ID to continue the same conversation.
+
+## ACP interface
+
+`uat acp` speaks ACP v1 and v2 over stdio for editor and client integration. It
+uses the same UAT sessions and runtime; stdout contains only JSON-RPC.
+
+```bash
+uat --cwd /path/to/project acp
+```
+
+The adapter supports multiple sessions, text/image/resource-link prompts,
+cancellation, listing, resume/replay, close, and persistent idempotency keys.
+V1 also accepts stdio and Streamable HTTP MCP servers from the client. V2 does
+not advertise MCP session transports; configure MCP in `mcp.json`. HTTP and
+`steer` remain available unchanged.
 
 ## Sessions and context
 
@@ -168,8 +202,26 @@ project. The file shape is:
 }
 ```
 
-The `mcp` tool then lists server tools and calls them. MCP content is marked as
-untrusted reference data.
+MCP runs inside `code_exec` through the `mcp` object:
+
+```js
+const servers = mcp.list_servers();
+const tools = mcp.list_tools("github");
+const result = mcp.call_tool("github", "search_issues", {query:"crash"});
+text(JSON.stringify(result));
+```
+
+MCP results are structured JSON values marked `untrusted: true`. Tool, resource,
+and prompt calls preserve raw `complete`, `input_required`, or `task` responses;
+scripts control MRTR retries, task polling/cancellation, subscriptions, and
+notification draining. `tool_search("mcp")` lists the available operations. Use
+`JSON.stringify(result)` when the output must be JSON text for another script or
+`grep`.
+
+Remote Streamable HTTP servers can enable OAuth 2.1 with `"oauth": {}`. Run
+`uat mcp auth <server>` to complete the PKCE browser flow; credentials are
+stored under `<config>/mcp-oauth/` with owner-only permissions and refreshed
+automatically.
 
 ## Configuration
 
@@ -177,12 +229,15 @@ UAT reads `<config>/settings.json`, project `.uat/settings.json`, environment
 variables, and command-line flags. The default config directory is
 `~/.config/uat` on Linux/macOS (use `UAT_CONFIG_DIR` to override). API keys may
 come from provider environment variables, `--api-key`, or `<config>/auth.json`.
-Without the URI protocol layer there is no in-app settings panel; these files
-and `uat --help` are the configuration surface.
+`uat serve` also exposes authenticated `/v1/config` routes for reading and
+updating settings, defaults, credentials, Agent Environment, and MCP servers.
+Secret values are write-only through that API. See
+[Configuration](docs/configuration.md#http-configuration-api) for the exact
+routes and revision rules.
 
 See [documentation](docs/README.md) for details:
 
-- [Tools and codemode](docs/tools.md)
+- [Tools and code_exec](docs/tools.md)
 - [Configuration](docs/configuration.md)
 - [Sessions and HTTP](docs/sessions.md)
 - [Project context](docs/context.md)

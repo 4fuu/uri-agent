@@ -806,6 +806,13 @@ mod tests {
                 Message::User {
                     content: vec![UserContent::ToolResult(result)],
                 },
+                Message::User {
+                    content: vec![UserContent::image_base64(
+                        "user-image",
+                        Some(ImageMediaType::PNG),
+                        None,
+                    )],
+                },
             ],
             tools: vec![],
             estimated_context: 1,
@@ -820,6 +827,10 @@ mod tests {
         assert_eq!(
             body["context"]["messages"][1]["content"][1]["mimeType"],
             "image/png"
+        );
+        assert_eq!(
+            body["context"]["messages"][2]["content"][0],
+            json!({"type":"image","data":"user-image","mimeType":"image/png"})
         );
     }
     #[tokio::test]

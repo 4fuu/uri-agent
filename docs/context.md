@@ -5,7 +5,7 @@
 A new session builds its system prompt from:
 
 - the text-mode operating prompt;
-- the selected tool names and descriptions;
+- the selected tool names with short summaries; tool schemas carry the full descriptions;
 - the project's `AGENTS.md`, when present.
 
 The complete prompt is frozen in the session's `session_context` event before
@@ -22,12 +22,12 @@ session.
 The model sees only selected tools. The simple spec selects:
 
 ```text
-read, write, edit, bash, search, notes, steer, codemode, mcp, apply_patch
+read, write, edit, bash, search, notes, steer, apply_patch, code_exec, tool_search
 ```
 
 Tool definitions are part of every request and therefore part of the measured
-context. Adding tools is not free. Prefer extending `codemode` or an MCP server
-over adding another always-visible tool.
+context. Adding tools is not free. Prefer extending `code_exec` or an MCP server
+over adding another always-visible tool. MCP remains script-only.
 
 ## Notes
 
@@ -56,9 +56,9 @@ the warning appears.
 `search` reads the live workspace. It does not depend on session history and
 does not index previous conversations.
 
-UAT does not expose a history-search tool. If a later session needs prior work,
-the earlier session's notes are the compact handoff; the caller can also pass
-relevant text into the prompt or write a file for the next session to read.
+For prior work, the earlier session's notes are the compact handoff; the caller
+can also pass relevant text into the prompt or write a file for the next session
+to read.
 
 ## Context checkpoints
 
@@ -76,5 +76,3 @@ changes the model-visible history.
 
 Project instructions come from `<project>/AGENTS.md`. A session can also be
 created with an appended or replaced system prompt through the library API.
-There are no Skills, protocol help pages, or URI context routes in the current
-mode.

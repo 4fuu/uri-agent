@@ -2,7 +2,8 @@
 
 UAT combines the pi model catalog, layered settings, provider credentials, and
 project MCP configuration. Run `uat --help` for the generated command-line
-reference. There is no in-app settings panel.
+reference. `uat serve` also exposes an authenticated HTTP configuration API for
+scripts.
 
 ## Precedence
 
@@ -27,6 +28,7 @@ sessions from that project.
 | `<config>/environment.json` | Agent Environment values available to MCP servers |
 | `<config>/mcp.json` | Global MCP servers |
 | `<project>/.agents/mcp.json` | Project MCP servers |
+| `<config>/mcp-oauth/` | OAuth credentials for remote MCP servers |
 | `<config>/models.json` | Custom provider and model definitions |
 | `<project>/AGENTS.md` | Project instructions, frozen into new sessions |
 
@@ -162,8 +164,135 @@ For Streamable HTTP servers, headers may reference Agent Environment with
 `${NAME}`. Credential-bearing headers must use such a reference; literal secrets
 in MCP config are rejected.
 
-Edit these files directly. The `mcp` tool is read-only with respect to server
-configuration; it lists and calls configured servers.
+Edit these files directly or use the HTTP configuration API below. MCP is
+script-only inside `code_exec`; its `mcp` object lists and calls configured
+servers. Change server configuration in these files or through the HTTP API.
+
+### OAuth for remote MCP servers
+
+Add `"oauth": {}` to a Streamable HTTP server to enable OAuth 2.1 discovery,
+PKCE, dynamic registration or CIMD, issuer-bound credential storage, and token
+refresh. Optional fields are `clientId`, `clientSecret`, `scopes`, and
+`redirectUri`. Global `clientSecret` values must reference Agent Environment
+with `${NAME}`; session-provided literal values are also accepted. Do not set an
+`Authorization` header on an OAuth-managed server.
+
+```json
+{
+  "description": "Protected documentation server",
+  "transport": "streamable-http",
+  "url": "https://mcp.example.com/mcp",
+  "oauth": {
+    "clientId": "uat",
+    "scopes": ["docs.read"],
+    "redirectUri": "http://127.0.0.1:8765/callback"
+  }
+}
+```
+
+Authorize once from a terminal:
+
+```bash
+uat mcp auth docs
+```
+
+UAT prints the authorization URL, waits up to five minutes for the loopback
+callback, exchanges the code, and stores credentials with owner-only file
+permissions. Scripts can parse the URL from stderr and complete the browser
+step themselves. Re-run the command to authorize again or after revocation.
+MCP requests made before authorization fail with an explicit authorization
+error; they never silently fall back to an unauthenticated request.
+
+## ACP stdio interface
+
+`uat acp` exposes the same sessions through the official ACP v1/v2 stdio router.
+Stdout is reserved for JSON-RPC; diagnostics go to stderr. The process selects
+v1 or v2 from the client's `initialize` request.
+
+```bash
+uat --cwd /path/to/project acp
+```
+
+The ACP adapter supports text, image, and resource-link prompts, multiple sessions,
+prompt acceptance, cancellation, session listing, resume/replay, close, and
+persistent ACP message IDs plus idempotency keys. V1 also accepts stdio and
+Streamable HTTP MCP servers from `session/new`, `session/load`, and
+`session/resume`. V2 does not advertise MCP session transports; configure those
+in `mcp.json`. ACP uses the ordinary UAT runtime, so HTTP, notes, search,
+compaction, and `steer` remain unchanged.
+
+## HTTP configuration API
+
+All `/v1/config` routes require `UAT_HTTP_TOKEN`, including loopback servers.
+Requests use the same bearer token as the conversation API:
+
+```text
+Authorization: Bearer <token>
+```
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /v1/config` | Read the active configuration, raw settings layers, credential metadata, environment names, redacted MCP summaries, and revision |
+| `PATCH /v1/config/settings` | Merge a partial settings patch into an explicit `global` or `project` layer |
+| `PUT /v1/config/model` | Set the default provider, model, and optional thinking level in an explicit layer |
+| `PUT /v1/config/credentials/{provider}` | Store an API key and optional provider metadata |
+| `DELETE /v1/config/credentials/{provider}` | Remove a stored credential |
+| `PUT /v1/config/environment/{name}` | Set an Agent Environment value |
+| `DELETE /v1/config/environment/{name}` | Remove an Agent Environment value |
+| `PUT /v1/config/mcp/{server}?scope=global\|project` | Create or replace an MCP server |
+| `DELETE /v1/config/mcp/{server}?scope=global\|project` | Remove an MCP server |
+| `POST /v1/config/reload` | Reload settings, credentials, model overrides, and Agent Environment from disk |
+
+Settings and model writes name their layer explicitly:
+
+```json
+{
+  "scope": "project",
+  "patch": {
+    "defaultThinkingLevel": "high",
+    "compaction": {"enabled": true}
+  }
+}
+```
+
+```json
+{
+  "scope": "global",
+  "provider": "openai",
+  "model": "gpt-5.2",
+  "thinking": "high"
+}
+```
+
+A null patch value removes that setting. Nested objects merge, and unknown
+fields already present in a settings file are preserved. Writes are atomic and
+validated before the previous file is replaced.
+
+Every successful mutation returns:
+
+```json
+{
+  "revision": 43,
+  "applies_to": "new_sessions",
+  "changed": ["defaultProvider", "defaultModel"]
+}
+```
+
+`applies_to` is `new_sessions` for settings and model changes, `new_connections`
+for Agent Environment and MCP changes, and `new_sessions_and_connections` for
+credential changes and reload. Existing sessions keep their frozen model,
+thinking level, system prompt, and tool set; credential-backed transports and
+MCP server listings/connections can observe changes on the next request.
+
+Writes may include `If-Match: "<revision>"`. A stale revision returns `412
+Precondition Failed`. The revision is process-local and changes after each
+successful API mutation or reload.
+
+Credential and Environment values are write-only through this API. Reads return
+credential provider/kind metadata and Environment names, never secret values.
+MCP reads redact argument values, header values, URL queries, and Environment
+mapping values. MCP stdio configuration can execute arbitrary commands and is
+therefore an administrator operation.
 
 ## Compaction
 

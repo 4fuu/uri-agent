@@ -8,15 +8,14 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-6ed2c2.svg)](LICENSE)
 
-UAT 是一个极简、纯文本的编码 Agent，目标是方便脚本编排。它提供普通工具、
-Rhai codemode、MCP、持久笔记、代码搜索和 HTTP 入口。输入和输出都是文本；
-UAT 不会自行把最终答案写入文件。
+UAT 是一个极简、方便脚本编排的编码 Agent。它提供普通工具、JavaScript
+code_exec、MCP、持久笔记、代码搜索和 HTTP 入口。提示词可以包含文本和内联图片；
+回复始终是文本。文件和进程组合由调用方负责。
 
 > [!NOTE]
 > 旧的 URI/protocol 实现保留在
 > [`legacy/uri-protocol`](https://github.com/4fuu/uri-agent/tree/legacy/uri-protocol)
-> 分支，最后版本为 `2026.1030.0`。当前 `main` 分支不再包含任何
-> URI/protocol 工具形式。
+> 分支，最后版本为 `2026.1030.0`。
 
 ## 快速开始
 
@@ -38,6 +37,16 @@ export DEEPSEEK_API_KEY=...
 ```bash
 cat error.log | uat -x "解释这个错误"
 ```
+
+用可重复的 `--image` 给同一轮附加图片。有图片时提示词文本可以省略：
+
+```bash
+uat -x "描述这个布局" --image screenshot.png
+uat -x --image before.png --image after.png
+```
+
+CLI 读取图片并以 base64 内联发送。支持 PNG、JPEG、GIF、WebP、HEIC、HEIF 和
+SVG；当前模型必须支持图片输入。
 
 加 `--jsonl` 可以输出全部持久化会话事件，而不是只输出最终回复。stdout 每行
 一个完整 JSON 事件，包括 tool call、tool result、reasoning、usage、错误和
@@ -67,16 +76,16 @@ UAT 只向模型暴露少量工具：
 | `search` | ripgrep 精确搜索，或语义/混合代码搜索 |
 | `notes` | 列出、读取、添加、替换、删除会话笔记 |
 | `steer` | 列出活跃会话、命名当前会话、给其他会话发消息 |
-| `mcp` | 列出并调用已配置 MCP 服务器的工具、prompt 和 resource |
 | `apply_patch` | 应用一个事务性的多文件 Codex 风格 patch |
-| `codemode` | 运行 Rhai 脚本，在脚本内调用其他工具 |
+| `code_exec` | 运行 JavaScript 脚本，在脚本内调用其他工具和脚本专用的 `mcp` 对象 |
+| `tool_search` | 按名称、模块或关键词查询工具与 MCP 的完整签名 |
 
-`codemode` 的中间工具输出留在脚本内。只有传给 `text(...)` 的值或脚本返回值
-进入模型上下文。
+`code_exec` 的中间工具输出留在脚本内。只有传给 `text(...)`、`print` 的值或
+非空返回值进入模型上下文。
 
-```rhai
-let files = bash("rg -n 'TODO' src");
-let notes = notes_list();
+```js
+const files = bash("rg -n 'TODO' src");
+const notes = notes_list();
 text(files);
 text(notes);
 ```
@@ -95,6 +104,13 @@ curl -s http://127.0.0.1:8737/v1/messages \
   -H 'Authorization: Bearer change-me' \
   -H 'content-type: application/json' \
   -d '{"text":"审查当前 diff"}'
+
+# 发送有序的文本和图片 content block（ACP prompt 的形状）。
+image=$(base64 -w0 screenshot.png)
+curl -s http://127.0.0.1:8737/v1/messages \
+  -H 'Authorization: Bearer change-me' \
+  -H 'content-type: application/json' \
+  -d "{\"content\":[{\"type\":\"text\",\"text\":\"描述这个界面\"},{\"type\":\"image\",\"data\":\"$image\",\"mimeType\":\"image/png\"}]}"
 
 # 只提交，不等待；之后轮询会话。
 curl -s http://127.0.0.1:8737/v1/messages \
@@ -123,14 +139,28 @@ curl -N http://127.0.0.1:8737/v1/sessions/<session-id>/events/stream \
   -H 'Authorization: Bearer change-me'
 ```
 
-端点：`GET /v1/health`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、
+对话端点：`GET /v1/health`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、
 `GET /v1/sessions/{id}/events`、`GET /v1/sessions/{id}/events/stream`、
-`POST /v1/messages`、`POST /v1/sessions/{id}/cancel`。绑定非 loopback 地址时
-必须设置 `UAT_HTTP_TOKEN`；即使只绑定 loopback，如果本机有其他不可信用户，
-也应设置 token。
+`POST /v1/messages`、`POST /v1/sessions/{id}/cancel`。配置端点位于
+`/v1/config`。绑定非 loopback 地址时必须设置 `UAT_HTTP_TOKEN`；所有
+`/v1/config` 路由即使只绑定 loopback 也必须设置 token。
 
 一个 `uat serve` 进程可以同时持有多个独立会话。不传 `session` 会创建新会话；
 继续同一对话需要回传返回的 session ID。
+
+## ACP 接口
+
+`uat acp` 通过 stdio 提供 ACP v1/v2，供编辑器和其他客户端接入。它复用同一套
+UAT 会话与运行时，stdout 只输出 JSON-RPC：
+
+```bash
+uat --cwd /path/to/project acp
+```
+
+适配器支持多会话、文本/图片/resource-link 提示词、取消、列表、恢复/回放、关闭，
+以及持久化的幂等键。V1 还接受客户端提供的 stdio 和 Streamable HTTP MCP
+服务器；V2 不广告会话级 MCP 传输，请在 `mcp.json` 中配置。HTTP 与 `steer`
+保持不变。
 
 ## 会话与上下文
 
@@ -160,19 +190,37 @@ curl -N http://127.0.0.1:8737/v1/sessions/<session-id>/events/stream \
 }
 ```
 
-之后用 `mcp` 工具列出并调用服务器工具。MCP 内容一律标记为不可信参考数据。
+MCP 只能在 `code_exec` 内通过 `mcp` 对象调用：
+
+```js
+const servers = mcp.list_servers();
+const tools = mcp.list_tools("github");
+const result = mcp.call_tool("github", "search_issues", {query:"crash"});
+text(JSON.stringify(result));
+```
+
+MCP 结果是带有 `untrusted: true` 的结构化 JSON 值。工具、资源和 prompt 调用
+保留原始的 `complete`、`input_required` 或 `task` 响应；MRTR 重试、任务轮询/
+取消、订阅和通知消费都由脚本控制。`tool_search("mcp")` 会列出可用操作。需要
+给其他脚本或 `grep` 读取 JSON 时，使用 `JSON.stringify(result)`。
+
+远程 Streamable HTTP 服务器可添加 `"oauth": {}` 启用 OAuth 2.1。运行
+`uat mcp auth <server>` 完成 PKCE 浏览器授权；凭据以仅所有者可读的权限保存在
+`<config>/mcp-oauth/`，并会自动刷新。
 
 ## 配置
 
 UAT 读取 `<config>/settings.json`、项目 `.uat/settings.json`、环境变量和命令行
 参数。Linux/macOS 默认配置目录是 `~/.config/uat`，可用 `UAT_CONFIG_DIR`
 覆盖。API key 可来自 Provider 环境变量、`--api-key` 或
-`<config>/auth.json`。去掉 URI protocol 层后没有应用内设置面板；配置文件和
-`uat --help` 就是配置入口。
+`<config>/auth.json`。`uat serve` 还提供需要认证的 `/v1/config` 路由，用于
+读取和修改设置、默认模型、凭据、Agent Environment 和 MCP 服务器。秘密值
+在该 API 中只写不读。具体路由和 revision 规则见
+[配置文档](docs/configuration.md#http-configuration-api)。
 
 详细文档：
 
-- [工具与 codemode](docs/tools.md)
+- [工具与 code_exec](docs/tools.md)
 - [配置](docs/configuration.md)
 - [会话与 HTTP](docs/sessions.md)
 - [项目上下文](docs/context.md)

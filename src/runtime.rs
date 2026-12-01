@@ -1,5 +1,6 @@
 use crate::agent::{
-    AgentSpec, CapabilitySelection, CompactionCallback, SubmitKind, SystemPromptUpdate,
+    AgentPrompt, AgentSpec, CapabilitySelection, CompactionCallback, PromptContent, SubmitKind,
+    SystemPromptUpdate,
 };
 use crate::builtins::context::ContextState;
 use crate::catalog::ModelLimits;
@@ -649,16 +650,16 @@ impl AgentRuntime {
         false
     }
 
-    async fn prepared_submission(&self, prompt: String) -> Result<(String, Vec<UserContent>)> {
+    async fn prepared_submission(&self, prompt: AgentPrompt) -> Result<(String, Vec<UserContent>)> {
         if self.shutting_down.load(Ordering::Acquire) {
             bail!("Agent runtime is shutting down")
         }
-        let prompt = prompt.trim().to_string();
-        if prompt.is_empty() {
+        let content = prompt_user_content(&prompt)?;
+        let prompt = prompt.text.trim().to_string();
+        if prompt.is_empty() && content.is_empty() {
             bail!("message is empty")
         }
         self.prepare_context().await?;
-        let content = vec![UserContent::text(prompt.as_str())];
         Ok((prompt, content))
     }
 
@@ -667,6 +668,14 @@ impl AgentRuntime {
     pub async fn submit(
         self: &Arc<Self>,
         prompt: String,
+        kind: SubmitKind,
+    ) -> Result<PendingMessage> {
+        self.submit_prompt(AgentPrompt::text(prompt), kind).await
+    }
+
+    pub async fn submit_prompt(
+        self: &Arc<Self>,
+        prompt: AgentPrompt,
         kind: SubmitKind,
     ) -> Result<PendingMessage> {
         let (prompt, content) = self.prepared_submission(prompt).await?;
@@ -695,6 +704,14 @@ impl AgentRuntime {
     /// request/response prompt contract use this to keep cancellation and
     /// completion tied to the accepted submission rather than an earlier turn.
     pub async fn submit_exclusive(self: &Arc<Self>, prompt: String) -> Result<PendingMessage> {
+        self.submit_prompt_exclusive(AgentPrompt::text(prompt))
+            .await
+    }
+
+    pub async fn submit_prompt_exclusive(
+        self: &Arc<Self>,
+        prompt: AgentPrompt,
+    ) -> Result<PendingMessage> {
         let (prompt, content) = self.prepared_submission(prompt).await?;
 
         let mut active = self.active_turn.lock().await;
@@ -1710,20 +1727,41 @@ impl AgentRuntime {
         let (result, cancellation) = if let Some(cancellation) = *cancel.borrow() {
             (Err(anyhow!(cancellation.message())), Some(cancellation))
         } else {
-            let dispatch = self.model_tools.dispatch(&name, &call.function.arguments);
+            let tool_cancel = tokio_util::sync::CancellationToken::new();
+            let watcher_cancel = tool_cancel.clone();
+            let mut watcher = cancel.clone();
+            let watcher_task = tokio::spawn(async move {
+                loop {
+                    if watcher.borrow().is_some() {
+                        watcher_cancel.cancel();
+                        return;
+                    }
+                    if watcher.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let dispatch = self.model_tools.dispatch_with_cancel(
+                &name,
+                &call.function.arguments,
+                &tool_cancel,
+            );
             tokio::pin!(dispatch);
-            tokio::select! {
+            let outcome = tokio::select! {
                 result = &mut dispatch => (result, None),
                 changed = cancel.changed() => {
                     if changed.is_ok()
                         && let Some(cancellation) = *cancel.borrow()
                     {
+                        tool_cancel.cancel();
                         (Err(anyhow!(cancellation.message())), Some(cancellation))
                     } else {
                         (dispatch.await, None)
                     }
                 }
-            }
+            };
+            watcher_task.abort();
+            outcome
         };
         let (output, failed) = match result {
             Ok(output) => (output.into_text(), false),
@@ -1816,6 +1854,27 @@ fn is_context_overflow(error: &anyhow::Error, provider: &str) -> bool {
         || looks_like_cerebras_bodyless_overflow(&message, provider)
 }
 
+fn prompt_user_content(prompt: &AgentPrompt) -> Result<Vec<UserContent>> {
+    prompt.validate()?;
+    let mut content = Vec::with_capacity(prompt.content.len());
+    for part in &prompt.content {
+        match part {
+            PromptContent::Text { text } => {
+                if !text.trim().is_empty() {
+                    content.push(UserContent::text(text.as_str()));
+                }
+            }
+            PromptContent::Image { data, mime_type } => {
+                let media_type = crate::agent::image_media_type(mime_type)
+                    .ok_or_else(|| anyhow!("unsupported image MIME type {mime_type:?}"))?;
+                let data = data.split_whitespace().collect::<String>();
+                content.push(UserContent::image_base64(&data, Some(media_type), None));
+            }
+        }
+    }
+    Ok(content)
+}
+
 fn reported_input_tokens(response: &ModelResponse) -> u64 {
     response.usage.as_ref().map_or(0, |usage| {
         usage
@@ -1865,4 +1924,31 @@ fn truncate_tool_output(output: String) -> String {
         &output[..head],
         &output[tail_start..]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_content_converts_images_to_model_content() {
+        let prompt = AgentPrompt::from_content(vec![
+            PromptContent::Text {
+                text: "inspect".to_string(),
+            },
+            PromptContent::Image {
+                data: "aGVsbG8=".to_string(),
+                mime_type: "image/png".to_string(),
+            },
+        ]);
+        let content = prompt_user_content(&prompt).unwrap();
+        assert_eq!(content.len(), 2);
+        assert!(matches!(&content[0], UserContent::Text(text) if text.text == "inspect"));
+        assert!(matches!(
+            &content[1],
+            UserContent::Image(image)
+                if image.media_type == Some(rig::message::ImageMediaType::PNG)
+                    && image.data == rig::message::DocumentSourceKind::Base64("aGVsbG8=".to_string())
+        ));
+    }
 }

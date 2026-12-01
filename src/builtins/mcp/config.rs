@@ -1,11 +1,12 @@
 //! Layered user and project MCP server configuration, with validation.
 
-use crate::config::{display_path, validate_environment_name};
+use crate::config::{ConfigScope, display_path, validate_environment_name, write_json};
 use crate::plugin::PluginEnvironment;
 use anyhow::{Context, Result, anyhow, bail};
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +17,23 @@ pub(super) struct McpServerConfig {
     pub(super) description: String,
     #[serde(default = "enabled_by_default")]
     pub(super) enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) oauth: Option<McpOAuthConfig>,
     #[serde(flatten)]
     pub(super) transport: McpTransportConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct McpOAuthConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) redirect_uri: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -47,6 +63,23 @@ impl McpServerConfig {
         if self.description.trim().is_empty() {
             bail!("MCP server {name:?} requires a description");
         }
+        if self.oauth.is_some()
+            && !matches!(self.transport, McpTransportConfig::StreamableHttp { .. })
+        {
+            bail!("MCP server {name:?} OAuth requires streamable-http transport");
+        }
+        if let Some(oauth) = &self.oauth {
+            if oauth.client_secret.is_some() && oauth.client_id.is_none() {
+                bail!("MCP server {name:?} OAuth clientSecret requires clientId");
+            }
+            if let Some(client_secret) = &oauth.client_secret
+                && !template_references_environment(client_secret)
+            {
+                bail!(
+                    "MCP server {name:?} OAuth clientSecret must reference Agent Environment with ${{NAME}}"
+                );
+            }
+        }
         match &self.transport {
             McpTransportConfig::Stdio {
                 command,
@@ -72,6 +105,11 @@ impl McpServerConfig {
                     header.parse::<HeaderName>().with_context(|| {
                         format!("invalid MCP server {name:?} HTTP header {header:?}")
                     })?;
+                    if self.oauth.is_some() && header.eq_ignore_ascii_case("authorization") {
+                        bail!(
+                            "MCP server {name:?} OAuth manages the Authorization header; remove it from headers"
+                        );
+                    }
                     if sensitive_header(header) && !template_references_environment(template) {
                         bail!(
                             "MCP server {name:?} credential header {header:?} must reference Agent Environment with ${{NAME}}"
@@ -86,6 +124,17 @@ impl McpServerConfig {
     pub(super) fn validate_session(&self, name: &str) -> Result<()> {
         if name.trim().is_empty() {
             bail!("MCP server name cannot be empty");
+        }
+        if self.oauth.is_some()
+            && !matches!(self.transport, McpTransportConfig::StreamableHttp { .. })
+        {
+            bail!("MCP server {name:?} OAuth requires streamable-http transport");
+        }
+        if let Some(oauth) = &self.oauth
+            && oauth.client_secret.is_some()
+            && oauth.client_id.is_none()
+        {
+            bail!("MCP server {name:?} OAuth clientSecret requires clientId");
         }
         match &self.transport {
             McpTransportConfig::Stdio {
@@ -109,6 +158,11 @@ impl McpServerConfig {
                     header.parse::<HeaderName>().with_context(|| {
                         format!("invalid MCP server {name:?} HTTP header {header:?}")
                     })?;
+                    if self.oauth.is_some() && header.eq_ignore_ascii_case("authorization") {
+                        bail!(
+                            "MCP server {name:?} OAuth manages the Authorization header; remove it from headers"
+                        );
+                    }
                     HeaderValue::from_str(value).with_context(|| {
                         format!("invalid MCP server {name:?} HTTP header {header:?}")
                     })?;
@@ -143,29 +197,136 @@ impl EffectiveServer {
 }
 
 #[derive(Clone)]
-pub(super) struct McpConfigStore {
-    pub(super) project: PathBuf,
+pub(crate) struct McpConfigStore {
+    project: PathBuf,
     global: PathBuf,
+    extra: BTreeMap<String, Value>,
 }
 
 impl McpConfigStore {
-    pub(super) fn new(cwd: &Path, config_directory: &Path) -> Self {
+    pub(crate) fn new(cwd: &Path, config_directory: &Path) -> Self {
         Self {
             project: cwd.join(PROJECT_CONFIG),
             global: config_directory.join(GLOBAL_CONFIG),
+            extra: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
+        self.extra = extra;
+        self
+    }
+
+    fn path(&self, scope: ConfigScope) -> PathBuf {
+        match scope {
+            ConfigScope::Global => self.global.clone(),
+            ConfigScope::Project => self.project.clone(),
+        }
+    }
+
+    pub(super) fn oauth_credentials_path(&self, server: &str) -> PathBuf {
+        let digest = sha2::Sha256::digest(server.as_bytes());
+        self.global
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("mcp-oauth")
+            .join(format!("{}.json", crate::hex_lower(&digest)))
+    }
+
+    pub(crate) async fn document(&self, scope: ConfigScope) -> Result<Value> {
+        read_document(&self.path(scope)).await
+    }
+
+    pub(crate) async fn set_server(
+        &self,
+        scope: ConfigScope,
+        name: &str,
+        config: Value,
+    ) -> Result<()> {
+        if name.trim().is_empty() {
+            bail!("MCP server name cannot be empty");
+        }
+        let parsed: McpServerConfig = serde_json::from_value(config.clone())
+            .with_context(|| format!("invalid MCP server configuration for {name:?}"))?;
+        parsed.validate(name)?;
+        self.write_server(scope, name, Some(config)).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_server(&self, scope: ConfigScope, name: &str) -> Result<bool> {
+        if name.trim().is_empty() {
+            bail!("MCP server name cannot be empty");
+        }
+        self.write_server(scope, name, None).await
+    }
+
+    async fn write_server(
+        &self,
+        scope: ConfigScope,
+        name: &str,
+        config: Option<Value>,
+    ) -> Result<bool> {
+        let path = self.path(scope);
+        let mut document = read_document(&path).await?;
+        let object = document.as_object_mut().ok_or_else(|| {
+            anyhow!(
+                "MCP configuration must be a JSON object: {}",
+                display_path(&path)
+            )
+        })?;
+        let servers = object
+            .entry("servers")
+            .or_insert_with(|| Value::Object(Default::default()));
+        let servers = servers.as_object_mut().ok_or_else(|| {
+            anyhow!(
+                "MCP configuration servers must be an object: {}",
+                display_path(&path)
+            )
+        })?;
+        let changed = match config {
+            Some(config) => {
+                let changed = servers.get(name) != Some(&config);
+                servers.insert(name.to_string(), config);
+                changed
+            }
+            None => servers.remove(name).is_some(),
+        };
+        if changed {
+            write_json(&path, &document, false).await?;
+        }
+        Ok(changed)
     }
 
     pub(super) fn effective_sync(&self) -> Result<BTreeMap<String, EffectiveServer>> {
         let global = read_servers_sync(&self.global)?;
         let project = read_servers_sync(&self.project)?;
-        Ok(layer_servers(global, project))
+        let mut servers = layer_servers(global, project);
+        servers.extend(self.extra_servers());
+        Ok(servers)
     }
 
     pub(super) async fn effective(&self) -> Result<BTreeMap<String, EffectiveServer>> {
         let global = read_servers(&self.global).await?;
         let project = read_servers(&self.project).await?;
-        Ok(layer_servers(global, project))
+        let mut servers = layer_servers(global, project);
+        servers.extend(self.extra_servers());
+        Ok(servers)
+    }
+
+    fn extra_servers(&self) -> BTreeMap<String, EffectiveServer> {
+        self.extra
+            .iter()
+            .map(|(name, raw)| {
+                (
+                    name.clone(),
+                    EffectiveServer {
+                        name: name.clone(),
+                        raw: raw.clone(),
+                        value_mode: McpValueMode::Literal,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub(super) async fn resolve(&self, name: &str) -> Result<EffectiveServer> {
@@ -193,10 +354,12 @@ impl McpResolver {
     }
 
     pub(super) async fn resolve(&self, name: &str) -> Result<(McpServerConfig, McpValueMode)> {
-        Ok((
-            self.store.resolve(name).await?.parse()?,
-            McpValueMode::EnvironmentReferences,
-        ))
+        let server = self.store.resolve(name).await?;
+        Ok((server.parse()?, server.value_mode))
+    }
+
+    pub(super) fn store(&self) -> &McpConfigStore {
+        &self.store
     }
 
     pub(super) fn project_directory(&self) -> PathBuf {
@@ -260,6 +423,24 @@ async fn read_servers(path: &Path) -> Result<BTreeMap<String, Value>> {
         .await
         .with_context(|| format!("cannot read MCP configuration {}", display_path(path)))?;
     parse_servers(&bytes, path)
+}
+
+async fn read_document(path: &Path) -> Result<Value> {
+    if !path.exists() {
+        return Ok(serde_json::json!({"servers": {}}));
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("cannot read MCP configuration {}", display_path(path)))?;
+    let document: Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("cannot parse MCP configuration {}", display_path(path)))?;
+    if !document.is_object() {
+        bail!(
+            "MCP configuration must be a JSON object: {}",
+            display_path(path)
+        );
+    }
+    Ok(document)
 }
 
 fn parse_servers(bytes: &[u8], path: &Path) -> Result<BTreeMap<String, Value>> {

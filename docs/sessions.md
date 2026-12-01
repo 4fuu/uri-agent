@@ -42,6 +42,23 @@ At 15%, 30%, 50%, and near-limit context thresholds, the host may inject a
 short reminder to update `notes`. Reminders are host messages, not user
 requests.
 
+## ACP sessions
+
+`uat acp` is a stdio adapter over the same session runtime. ACP v1 and v2 are
+negotiated from `initialize`; stdout carries only JSON-RPC. Each ACP session ID
+is the ordinary UAT session ID, so notes, compaction, pending input, and HTTP
+access continue to work across interfaces. Text, image, and resource-link prompt
+blocks are converted into the same ordered `AgentPrompt`; the active model must
+accept image input for image blocks.
+
+V2 prompt responses acknowledge a durable user-message insertion. Output and
+completion arrive through `session/update`, including `running` and `idle`
+states. Message IDs and idempotency keys are stored in the session's private
+record, so resume can replay the same ACP conversation. A prompt submitted while
+the session is busy is queued by the ordinary exclusive-turn mechanism; it is
+not rejected merely because another turn is active. Cancellation interrupts the
+active turn and reports `cancelled`.
+
 ## CLI event output
 
 `uat -x` prints only the final reply by default. Add `--jsonl` to print every
@@ -124,6 +141,18 @@ file.
 }
 ```
 
+Use `content` instead of `text` when the prompt contains inline images. Its
+blocks match ACP prompt content and keep their order:
+
+```json
+{
+  "content": [
+    {"type": "text", "text": "describe this"},
+    {"type": "image", "data": "iVBORw0KGgo...", "mimeType": "image/png"}
+  ]
+}
+```
+
 - Without `session`, UAT creates a new session for the configured project. To
   continue a conversation, pass the returned session ID on the next request.
 - `mode` is `prompt` (default) or `steer`.
@@ -133,6 +162,9 @@ file.
   `events` array; read events separately.
 - `steer` returns immediately after durable acceptance with an empty `events`
   array.
+- Send either `text` or `content`, not both. Image data is standard base64 and
+  the MIME type must be PNG, JPEG, GIF, WebP, HEIC, HEIF, or SVG. The active
+  model must accept image input. The HTTP body limit is 32 MiB.
 
 Responses:
 
@@ -199,10 +231,20 @@ Requests cancellation of the active turn:
 
 `accepted` is `false` when no turn was active.
 
+## Configuration API
+
+`uat serve` also exposes authenticated configuration routes under `/v1/config`.
+They are a separate control plane from conversation sessions: scripts can read
+and update settings, defaults, credentials, Agent Environment, and MCP servers
+without sending a model prompt. See
+[HTTP configuration API](configuration.md#http-configuration-api) for the exact
+routes, revision rules, and secret-handling behavior.
+
 ## Composing with scripts
 
-The HTTP surface is intentionally plain text so a shell script, Python process,
-or another agent can own orchestration:
+The HTTP surface is text-oriented so a shell script, Python process, or another
+agent can own orchestration. Prompts may also carry inline images through the
+`content` blocks above; replies and events remain JSON/text.
 
 ```bash
 base=http://127.0.0.1:8737
@@ -218,8 +260,7 @@ curl -s "$base/v1/messages" -H "$auth" -H 'content-type: application/json' \
 curl -s "$base/v1/sessions/$session" -H "$auth" | jq .
 ```
 
-UAT does not create a final-answer file, result log, or transcript export on its
-own. Write those in the calling script if needed.
+Answer files, result logs, and transcript exports belong to the calling script.
 
 ## Steering across processes
 

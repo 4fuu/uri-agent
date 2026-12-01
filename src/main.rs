@@ -10,6 +10,10 @@ async fn main() -> Result<()> {
     if jsonl && cli.execute.is_none() {
         anyhow::bail!("`--jsonl` requires `-x`");
     }
+    if !cli.image.is_empty() && cli.execute.is_none() {
+        anyhow::bail!("`--image` requires `-x`");
+    }
+    let image_paths = cli.image.clone();
     if let Some(uat::config::Subcommand::Docs { topic }) = &cli.command {
         print!("{}", uat::builtins::docs_output(topic.as_deref())?);
         return Ok(());
@@ -22,14 +26,38 @@ async fn main() -> Result<()> {
         Some(uat::config::Subcommand::Serve { listen }) => Some(listen.clone()),
         _ => None,
     };
+    let acp = matches!(&cli.command, Some(uat::config::Subcommand::Acp));
+    let mcp_auth = match &cli.command {
+        Some(uat::config::Subcommand::Mcp {
+            command:
+                uat::config::McpCommand::Auth {
+                    server,
+                    redirect_uri,
+                },
+        }) => Some((server.clone(), redirect_uri.clone())),
+        _ => None,
+    };
     if models.is_some() && cli.execute.is_some() {
         anyhow::bail!("`models` cannot be combined with --execute");
     }
     if serve_listen.is_some() && cli.execute.is_some() {
         anyhow::bail!("`serve` cannot be combined with --execute");
     }
-    let execute_prompt = uat::execute::read_prompt(cli.execute.as_deref()).await?;
+    if mcp_auth.is_some() && cli.execute.is_some() {
+        anyhow::bail!("`mcp auth` cannot be combined with --execute");
+    }
+    if acp && cli.execute.is_some() {
+        anyhow::bail!("`acp` cannot be combined with --execute");
+    }
+    if acp && serve_listen.is_some() {
+        anyhow::bail!("`acp` cannot be combined with `serve`");
+    }
+    let execute_prompt =
+        uat::execute::read_prompt(cli.execute.as_deref(), !image_paths.is_empty()).await?;
     let config = Config::load(cli).await?;
+    if let Some((server, redirect_uri)) = mcp_auth {
+        return uat::builtins::authorize_oauth(&config, &server, redirect_uri).await;
+    }
     if let Some(all) = models {
         if let Some(warning) = config.refresh_catalog_for_cli().await {
             eprintln!("warning: {warning}");
@@ -51,10 +79,15 @@ or pass --all to list every catalog model"
         config.cwd.clone(),
     )
     .await?;
+    if acp {
+        return uat::acp::run(host, config).await;
+    }
     if let Some(listen) = serve_listen {
         return uat::serve::serve(host, config, &listen).await;
     }
     if let Some(prompt) = execute_prompt {
+        let images = uat::execute::read_images(&image_paths).await?;
+        let prompt = uat::execute::prompt_with_images(prompt, images);
         return uat::execute::run(&host, &config, &prompt, jsonl).await;
     }
     uat::repl::run(&host, &config).await

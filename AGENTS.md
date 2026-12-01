@@ -5,8 +5,8 @@ entry point; detailed contracts belong to the linked documents.
 
 ## Project contract
 
-UAT is a text-only Rust coding agent for script composition. It registers a
-small set of ordinary tools and a codemode:
+UAT is a script-composable Rust coding agent. It registers a
+small set of ordinary tools and a `code_exec` tool:
 
 ```text
 read(path, offset?, limit?)
@@ -16,27 +16,29 @@ bash(command, cwd?, timeout_ms?)
 search(query, mode?, root?, glob?, limit?)
 notes(op, id?, title?, content?, offset?, limit?)
 steer(op?, target?, message?, name?, delivery?, reply?, scope?, in_reply_to?)
-mcp(op?, server?, tool?, arguments?, uri?, prompt?)
 apply_patch(patch)
-codemode(code)
+code_exec(code)
+tool_search(query)
 ```
 
-There is no URI/protocol address form, no help-loading gate, no command palette,
-and no TUI. The model-facing interface is exactly the selected tool schemas.
-`codemode` runs Rhai against the same tool registry; only `text(...)`, `print`
-output, and a non-void return value reach the model.
+`code_exec` runs JavaScript against the same tool registry; only `text(...)`,
+`print` output, and a returned value reach the model. MCP is available inside
+`code_exec` through the `mcp` object.
 
-UAT exposes three entry modes:
+UAT exposes these entry modes:
 
 - no prompt: a line-oriented REPL;
 - `-x [PROMPT]`: one non-interactive turn, final reply to stdout, progress to
   stderr;
-- `serve`: HTTP text ingress with session, steer, cancel, and health routes.
+- `serve`: HTTP ingress with session, steer, cancel, and health routes;
+- `acp`: ACP v1/v2 over stdio, reusing the same sessions and runtime;
+- `mcp auth`: OAuth authorization for a configured remote MCP server.
 
-Input and output are text. UAT does not write final answers to files on its own.
-Callers compose processes with scripts and HTTP. `uat --jsonl -x` and the HTTP
-event endpoints expose complete session events; filtering belongs to the caller
-or another tool.
+Replies and event payloads are text; callers own files and process composition.
+Prompts may also carry ordered inline image blocks through `--image`, HTTP
+`content`, or ACP image content. `uat --jsonl -x` and the HTTP event endpoints
+expose complete session events; filtering belongs to the caller or another
+tool.
 
 ## Read before changing
 
@@ -46,7 +48,7 @@ that owns the affected behavior:
 
 | Area | Authoritative detail |
 | --- | --- |
-| Tools, codemode, search, notes, MCP, steering | [`docs/tools.md`](docs/tools.md) |
+| Tools, code exec, search, notes, MCP, steering | [`docs/tools.md`](docs/tools.md) |
 | Models, authentication, configuration, CLI, MCP files | [`docs/configuration.md`](docs/configuration.md) |
 | HTTP ingress, sessions, queue/steer, retries, compaction | [`docs/sessions.md`](docs/sessions.md) |
 | Project instructions and frozen startup context | [`docs/context.md`](docs/context.md) |
@@ -60,13 +62,14 @@ make them consistent.
 
 ## Working rules
 
-- Keep the tool surface small. Prefer `codemode` or MCP over another
-  always-visible tool.
+- Keep the tool surface small. Prefer `code_exec` or MCP over another
+  always-visible tool. MCP must remain script-only.
 - Put behavior in the module that owns its state and contract. Change the
   source of truth instead of adding a wrapper or duplicate type.
 - Preserve sessions, steering, notes, search, and frozen project context when
   changing the runtime.
-- Do not introduce URI addresses, protocol nouns, help pages, or TUI code.
+- Keep HTTP configuration writes authenticated, scoped, revision-checked, and
+  secret-free in responses.
 - Make the smallest complete change. Leave unrelated refactors alone.
 - Follow references when removing behavior and remove code that exists only for
   that behavior.
