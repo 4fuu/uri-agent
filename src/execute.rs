@@ -77,11 +77,12 @@ pub fn assemble_prompt(argument: Option<&str>, stdin: &str) -> Result<String> {
     Ok(prompt)
 }
 
-/// Run one non-interactive prompt turn and print the final reply to stdout.
+/// Run one non-interactive prompt turn and print the final reply to stdout, or
+/// every persisted event as JSON Lines when `jsonl` is set.
 ///
 /// The run uses the simple tool set (`read`, `write`, `edit`, `bash`,
 /// `search`, `notes`, `steer`, `codemode`, `mcp`, `apply_patch`).
-pub async fn run(host: &AgentHost, config: &Config, prompt: &str) -> Result<()> {
+pub async fn run(host: &AgentHost, config: &Config, prompt: &str, jsonl: bool) -> Result<()> {
     let requested = match &config.session {
         SessionChoice::New => None,
         SessionChoice::Latest => Some("latest"),
@@ -120,7 +121,7 @@ IDs",
         true,
     );
     let agent = host.open_root(requested, spec).await?;
-    let result = run_agent(&agent, prompt).await;
+    let result = run_agent(&agent, prompt, jsonl).await;
     agent.close().await;
     result
 }
@@ -153,7 +154,7 @@ pub(crate) fn simple_spec(
     }
 }
 
-async fn run_agent(agent: &AgentHandle, prompt: &str) -> Result<()> {
+async fn run_agent(agent: &AgentHandle, prompt: &str, jsonl: bool) -> Result<()> {
     let runtime = agent.services().runtime.clone();
     eprintln!("session {}", agent.session_id());
     let mut updates = runtime.session().subscribe();
@@ -171,6 +172,7 @@ async fn run_agent(agent: &AgentHandle, prompt: &str) -> Result<()> {
         }
         tokio::time::sleep(SETTLE_POLL_INTERVAL).await;
     }
+    let after = runtime.session().latest_sequence().await?.unwrap_or(0);
     let cancellation = CancellationToken::new();
     let interrupt = cancellation.clone();
     tokio::spawn(async move {
@@ -178,8 +180,16 @@ async fn run_agent(agent: &AgentHandle, prompt: &str) -> Result<()> {
             interrupt.cancel();
         }
     });
-    let answer = run_turn(&runtime, prompt, updates, stderr_line, cancellation).await?;
-    println!("{answer}");
+    let result = run_turn(&runtime, prompt, updates, stderr_line, cancellation).await;
+    if jsonl {
+        for event in runtime.session().events_since(after).await? {
+            println!("{}", serde_json::to_string(&event)?);
+        }
+    }
+    let answer = result?;
+    if !jsonl {
+        println!("{answer}");
+    }
     Ok(())
 }
 

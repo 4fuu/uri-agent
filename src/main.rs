@@ -6,6 +6,10 @@ use uat::config::{Cli, Config};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let jsonl = cli.jsonl;
+    if jsonl && cli.execute.is_none() {
+        anyhow::bail!("`--jsonl` requires `-x`");
+    }
     if let Some(uat::config::Subcommand::Docs { topic }) = &cli.command {
         print!("{}", uat::builtins::docs_output(topic.as_deref())?);
         return Ok(());
@@ -51,7 +55,7 @@ or pass --all to list every catalog model"
         return uat::serve::serve(host, config, &listen).await;
     }
     if let Some(prompt) = execute_prompt {
-        return uat::execute::run(&host, &config, &prompt).await;
+        return uat::execute::run(&host, &config, &prompt, jsonl).await;
     }
     uat::repl::run(&host, &config).await
 }

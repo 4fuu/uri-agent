@@ -139,6 +139,11 @@ servers. Defaults to the current directory; it does not restrict filesystem acce
     )]
     pub execute: Option<String>,
 
+    /// With -x, print every persisted session event as JSON Lines instead of
+    /// only the final reply.
+    #[arg(long)]
+    pub jsonl: bool,
+
     #[command(subcommand)]
     pub command: Option<Subcommand>,
 }
@@ -180,9 +185,10 @@ UAT runs in three modes. Without mode flags it opens a line-oriented REPL in
 the current directory. In execute mode (-x, --execute [PROMPT]) it runs one
 prompt, taken from the argument or from standard input when the argument is
 omitted, with piped standard input appended when both are present, prints only
-the final assistant message, and exits non-zero when the run fails. `uat serve`
-starts the HTTP text API instead. Run `uat docs` to list the documentation
-embedded in this binary.";
+the final assistant message by default, and exits non-zero when the run fails.
+With `--jsonl`, it prints every persisted event instead. `uat serve` starts the
+HTTP text API instead. Run `uat docs` to list the documentation embedded in
+this binary.";
 
 /// Example commands rendered into the long `--help` reference. The execute
 /// mode entries describe `-x`/`--execute`.
@@ -196,6 +202,10 @@ const EXAMPLES: &[(&str, &str)] = &[
     (
         "uat -x \"find the failing test\"",
         "Execute one prompt, print only the final reply, and exit",
+    ),
+    (
+        "uat --jsonl -x \"review the diff\"",
+        "Print every persisted session event as JSON Lines",
     ),
     (
         "echo \"explain the build failure\" | uat -x",

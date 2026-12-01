@@ -34,7 +34,9 @@ UAT exposes three entry modes:
 - `serve`: HTTP text ingress with session, steer, cancel, and health routes.
 
 Input and output are text. UAT does not write final answers to files on its own.
-Callers compose processes with scripts and HTTP.
+Callers compose processes with scripts and HTTP. `uat --jsonl -x` and the HTTP
+event endpoints expose complete session events; filtering belongs to the caller
+or another tool.
 
 ## Read before changing
 

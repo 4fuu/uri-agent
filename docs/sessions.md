@@ -42,6 +42,29 @@ At 15%, 30%, 50%, and near-limit context thresholds, the host may inject a
 short reminder to update `notes`. Reminders are host messages, not user
 requests.
 
+## CLI event output
+
+`uat -x` prints only the final reply by default. Add `--jsonl` to print every
+persisted event from the submission as one JSON object per line:
+
+```bash
+uat --jsonl -x "review the diff" > events.jsonl
+jq -c 'select(.kind == "tool_call")' events.jsonl
+jq -c 'select(.kind == "assistant_text")' events.jsonl
+```
+
+Progress still goes to stderr. JSONL mode does not add a separate final-answer
+line; the answer is present in the assistant events.
+
+## Multiple sessions in one process
+
+`uat serve` supports multiple independent sessions in one process. Each call
+without `session` creates a new session and returns its ID. Calls with the same
+ID share that session's runtime, context, queue, and notes. The sessions run
+independently; opening a session is serialized, but model turns are not.
+
+The line REPL and a single `uat -x` process each own one session.
+
 ## HTTP ingress
 
 Start the server:
@@ -101,26 +124,77 @@ file.
 }
 ```
 
-- Without `session`, UAT opens or resumes a session for the configured project.
-  The response includes the session ID.
+- Without `session`, UAT creates a new session for the configured project. To
+  continue a conversation, pass the returned session ID on the next request.
 - `mode` is `prompt` (default) or `steer`.
 - `wait` defaults to `true` for prompt. With `wait: true`, the response includes
-  `answer` when the turn completes. With `wait: false`, the response contains
-  only acceptance and the session ID.
-- `steer` returns immediately after durable acceptance.
+  `answer` and every persisted event produced by the submission. With
+  `wait: false`, the response contains acceptance, the session ID, and an empty
+  `events` array; read events separately.
+- `steer` returns immediately after durable acceptance with an empty `events`
+  array.
 
 Responses:
 
 ```json
-{"session": "...", "accepted": true, "answer": "..."}
+{
+  "session": "...",
+  "accepted": true,
+  "answer": "...",
+  "events": [
+    {"sequence": 2, "at": "...", "kind": "user", "text": "..."},
+    {"sequence": 3, "at": "...", "kind": "tool_call", "call_id": "...", "name": "read", "arguments": {"path": "src/main.rs"}},
+    {"sequence": 4, "at": "...", "kind": "tool_result", "call_id": "...", "name": "read", "output": "...", "failed": false},
+    {"sequence": 5, "at": "...", "kind": "assistant_text", "text": "..."},
+    {"sequence": 6, "at": "...", "kind": "turn_finished"}
+  ]
+}
 ```
+
+UAT does not choose which event fields are visible. `answer` is a convenience
+projection; `events` is the complete persisted record for the submission.
+
+### `GET /v1/sessions/{id}/events`
+
+Returns persisted events in sequence order. `after` is exclusive; omitting it
+starts at sequence 0. `limit` defaults to 512 and must be between 1 and 5000.
+
+```json
+{
+  "session": "...",
+  "events": ["..."],
+  "next_after": 42,
+  "has_more": true
+}
+```
+
+When `has_more` is true, pass `next_after` as the next `after` value. Pagination
+only chunks transport; it does not filter event content.
+
+### `GET /v1/sessions/{id}/events/stream`
+
+Subscribes to a Server-Sent Events stream. The server first sends the persisted
+history, then streams new persisted and transient events. Each SSE `data:` value
+is a JSON `SessionUpdate`:
+
+```json
+{"update":"persisted","event":{"sequence":42,"at":"...","kind":"tool_result","...":"..."}}
+```
+
+```json
+{"update":"transient","event":{"kind":"assistant_text","text":"..."}}
+```
+
+If the in-memory broadcast falls behind, the server emits an SSE event named
+`lagged` with the number of skipped updates. Reconnect with the events endpoint
+and the last persisted sequence to resynchronize.
 
 ### `POST /v1/sessions/{id}/cancel`
 
 Requests cancellation of the active turn:
 
 ```json
-{"session": "...", "accepted": true, "answer": null}
+{"session": "...", "accepted": true, "answer": null, "events": []}
 ```
 
 `accepted` is `false` when no turn was active.

@@ -76,6 +76,8 @@ tool cannot behave differently in a script.
 - `notes`, `steer`, `codemode`, and `mcp` are ordinary registered tools.
 - The model can only return text; the host does not write final answers to
   files.
+- Event APIs expose complete persisted events and live updates. Field selection
+  and filtering belong to callers, not the runtime.
 - Sessions remain append-only. A turn boundary is durable before completion is
   published.
 - A steer accepted while a turn is active is injected at a model boundary. If

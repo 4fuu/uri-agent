@@ -41,6 +41,14 @@ prompt:
 cat error.log | uat -x "explain this failure"
 ```
 
+Use `--jsonl` to return every persisted session event instead of only the final
+reply. Each stdout line is one complete JSON event, including tool calls, tool
+results, reasoning, usage, errors, and turn state:
+
+```bash
+uat --jsonl -x "review the diff" | jq -c 'select(.kind == "tool_result")'
+```
+
 Run `uat` without a prompt for the line-oriented REPL, or resume a session:
 
 ```bash
@@ -107,11 +115,27 @@ curl -s http://127.0.0.1:8737/v1/messages \
   -d '{"session":"<session-id>","text":"also check Windows paths","mode":"steer"}'
 ```
 
+A waiting `POST /v1/messages` response includes `answer` plus the complete
+`events` array for that submission. Asynchronous callers can read persisted
+events by sequence or subscribe to the live SSE stream:
+
+```bash
+curl -s http://127.0.0.1:8737/v1/sessions/<session-id>/events?after=0&limit=500 \
+  -H 'Authorization: Bearer change-me'
+
+curl -N http://127.0.0.1:8737/v1/sessions/<session-id>/events/stream \
+  -H 'Authorization: Bearer change-me'
+```
+
 Endpoints: `GET /v1/health`, `GET /v1/sessions`,
-`GET /v1/sessions/{id}`, `POST /v1/messages`, and
+`GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/events`,
+`GET /v1/sessions/{id}/events/stream`, `POST /v1/messages`, and
 `POST /v1/sessions/{id}/cancel`. A non-loopback bind requires
 `UAT_HTTP_TOKEN`; protect a loopback server too if other local users are not
 trusted.
+
+One `uat serve` process owns multiple independent sessions. Omitting `session`
+creates a new one; pass the returned ID to continue the same conversation.
 
 ## Sessions and context
 

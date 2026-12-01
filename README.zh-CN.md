@@ -39,6 +39,14 @@ export DEEPSEEK_API_KEY=...
 cat error.log | uat -x "解释这个错误"
 ```
 
+加 `--jsonl` 可以输出全部持久化会话事件，而不是只输出最终回复。stdout 每行
+一个完整 JSON 事件，包括 tool call、tool result、reasoning、usage、错误和
+turn 状态：
+
+```bash
+uat --jsonl -x "审查 diff" | jq -c 'select(.kind == "tool_result")'
+```
+
 不带 `-x` 时进入逐行 REPL，也可以恢复会话：
 
 ```bash
@@ -104,10 +112,25 @@ curl -s http://127.0.0.1:8737/v1/messages \
   -d '{"session":"<session-id>","text":"也检查 Windows 路径","mode":"steer"}'
 ```
 
+等待完成的 `POST /v1/messages` 响应包含 `answer` 和本次提交的完整 `events`
+数组。异步调用可以按 sequence 读取持久化事件，或订阅实时 SSE 流：
+
+```bash
+curl -s http://127.0.0.1:8737/v1/sessions/<session-id>/events?after=0&limit=500 \
+  -H 'Authorization: Bearer change-me'
+
+curl -N http://127.0.0.1:8737/v1/sessions/<session-id>/events/stream \
+  -H 'Authorization: Bearer change-me'
+```
+
 端点：`GET /v1/health`、`GET /v1/sessions`、`GET /v1/sessions/{id}`、
+`GET /v1/sessions/{id}/events`、`GET /v1/sessions/{id}/events/stream`、
 `POST /v1/messages`、`POST /v1/sessions/{id}/cancel`。绑定非 loopback 地址时
 必须设置 `UAT_HTTP_TOKEN`；即使只绑定 loopback，如果本机有其他不可信用户，
 也应设置 token。
+
+一个 `uat serve` 进程可以同时持有多个独立会话。不传 `session` 会创建新会话；
+继续同一对话需要回传返回的 session ID。
 
 ## 会话与上下文
 

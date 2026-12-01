@@ -122,7 +122,8 @@ pub struct SessionContext {
     pub system_prompt: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "update", content = "event", rename_all = "snake_case")]
 pub enum SessionUpdate {
     Persisted(SessionEvent),
     Transient(EventKind),
@@ -1831,6 +1832,19 @@ impl Session {
         }
         drop(state);
         self.query_event_page(EventPage::All).await
+    }
+
+    pub(crate) async fn latest_sequence(&self) -> Result<Option<u64>> {
+        Ok(self.snapshot().await?.last().map(|event| event.sequence))
+    }
+
+    pub(crate) async fn events_since(&self, after: u64) -> Result<Vec<SessionEvent>> {
+        Ok(self
+            .snapshot()
+            .await?
+            .into_iter()
+            .filter(|event| event.sequence > after)
+            .collect())
     }
 
     pub async fn task_reports(&self) -> Result<Vec<TaskReport>> {
@@ -3678,6 +3692,17 @@ mod tests {
             vec![0, 1, 2, 3]
         );
         assert!(matches!(events[3].kind, EventKind::TurnFinished));
+        assert_eq!(reopened.latest_sequence().await.unwrap(), Some(3));
+        assert_eq!(
+            reopened
+                .events_since(2)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
     }
 
     #[tokio::test]
