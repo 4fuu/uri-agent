@@ -1,6 +1,6 @@
 //! Cross-session messaging and presence. A session advertises itself while an
-//! `uat` process is active; `steer` turns one text message into durable input
-//! for another active session.
+//! `uat` process is active; `session_send` turns one text message into durable
+//! input for another active session.
 
 use crate::agent::SubmitKind;
 use crate::config::display_path;
@@ -452,7 +452,6 @@ fn collaboration_envelope(
     }
     if reply_requested {
         let mut arguments = serde_json::Map::new();
-        arguments.insert("op".to_string(), serde_json::Value::from("send"));
         arguments.insert("target".to_string(), serde_json::Value::from(source_id));
         arguments.insert(
             "message".to_string(),
@@ -466,7 +465,7 @@ fn collaboration_envelope(
         if reply_scope_all {
             arguments.insert("scope".to_string(), serde_json::Value::from("all"));
         }
-        let step = serde_json::json!({"name": "steer", "arguments": arguments});
+        let step = serde_json::json!({"name": "session_send", "arguments": arguments});
         output.push_str("  <reply requested=\"true\">\n");
         let _ = writeln!(
             output,

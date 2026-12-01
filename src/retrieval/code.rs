@@ -94,13 +94,16 @@ pub(crate) async fn code_corpus(cwd: &Path, root: &Path, glob: Option<&str>) -> 
 fn build_code_corpus(cwd: &Path, root: &Path, glob: Option<&str>) -> Result<CodeCorpus> {
     let canonical_cwd = cwd.canonicalize().with_context(|| {
         format!(
-            "cannot resolve code search working directory: {}",
+            "cannot resolve semantic search working directory: {}",
             display_path(cwd)
         )
     })?;
-    let canonical = root
-        .canonicalize()
-        .with_context(|| format!("cannot resolve code search root: {}", display_path(root)))?;
+    let canonical = root.canonicalize().with_context(|| {
+        format!(
+            "cannot resolve semantic search root: {}",
+            display_path(root)
+        )
+    })?;
     let identity = format!(
         "{}\nglob={}",
         canonical.to_string_lossy(),
@@ -164,7 +167,7 @@ fn matching_files(root: &Path, glob: Option<&str>) -> Result<Vec<PathBuf>> {
     }
     let mut files = Vec::new();
     for entry in builder.build() {
-        let entry = entry.context("cannot walk code search root")?;
+        let entry = entry.context("cannot walk semantic search root")?;
         if entry
             .file_type()
             .is_some_and(|file_type| file_type.is_file())

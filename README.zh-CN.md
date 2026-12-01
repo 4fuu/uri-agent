@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-6ed2c2.svg)](LICENSE)
 
 UAT 是一个极简、方便脚本编排的编码 Agent。它提供普通工具、JavaScript
-code_exec、MCP、持久笔记、代码搜索和 HTTP 入口。提示词可以包含文本和内联图片；
+code_exec、MCP、持久笔记、语义搜索和 HTTP 入口。提示词可以包含文本和内联图片；
 回复始终是文本。文件和进程组合由调用方负责。
 
 > [!NOTE]
@@ -73,9 +73,16 @@ UAT 只向模型暴露少量工具：
 | `write` | 原子写入文件 |
 | `edit` | 替换一处完全匹配的文本 |
 | `bash` | 在项目目录运行 shell 命令，返回输出和退出码 |
-| `search` | ripgrep 精确搜索，或语义/混合代码搜索 |
-| `notes` | 列出、读取、添加、替换、删除会话笔记 |
-| `steer` | 列出活跃会话、命名当前会话、给其他会话发消息 |
+| `grep` | 搜索已知字符串、符号或正则表达式 |
+| `semantic_search` | 按概念查找排序后的文本片段 |
+| `notes_list` | 列出持久会话笔记 |
+| `notes_read` | 读取一条持久会话笔记 |
+| `notes_add` | 添加持久会话笔记 |
+| `notes_replace` | 替换持久会话笔记 |
+| `notes_delete` | 删除持久会话笔记 |
+| `session_list` | 列出活跃会话 |
+| `session_set_name` | 命名当前会话 |
+| `session_send` | 向其他活跃会话发送消息 |
 | `apply_patch` | 应用一个事务性的多文件 Codex 风格 patch |
 | `code_exec` | 运行 JavaScript 脚本，在脚本内调用其他工具和脚本专用的 `mcp` 对象 |
 | `tool_search` | 按名称、模块或关键词查询工具与 MCP 的完整签名 |
@@ -84,7 +91,7 @@ UAT 只向模型暴露少量工具：
 非空返回值进入模型上下文。
 
 ```js
-const files = bash("rg -n 'TODO' src");
+const files = grep("TODO");
 const notes = notes_list();
 text(files);
 text(notes);
@@ -159,18 +166,19 @@ uat --cwd /path/to/project acp
 
 适配器支持多会话、文本/图片/resource-link 提示词、取消、列表、恢复/回放、关闭，
 以及持久化的幂等键。V1 还接受客户端提供的 stdio 和 Streamable HTTP MCP
-服务器；V2 不广告会话级 MCP 传输，请在 `mcp.json` 中配置。HTTP 与 `steer`
-保持不变。
+服务器；V2 不广告会话级 MCP 传输，请在 `mcp.json` 中配置。HTTP 与会话协作
+工具保持不变。
 
 ## 会话与上下文
 
 会话保存在只追加的 SQLite 记录中。新会话会冻结系统提示词和项目指令；重启
-后可以恢复待处理输入；接近模型上限时用摘要做上下文检查点。`notes` 是持久
-工作记录，`search` 面向当前工作区。
+后可以恢复待处理输入；接近模型上限时用摘要做上下文检查点。`notes_*` 工具是
+持久工作记录，`grep` 和 `semantic_search` 面向当前工作区。
 
-`steer` 用于协调已经运行的 UAT 进程。`delivery: "steer"` 在目标的下一个模型
-边界注入，`delivery: "queue"` 安排到后续 turn。发送成功只代表目标持久接收了
-消息，不代表任务已经完成。
+`session_list`、`session_set_name` 和 `session_send` 用于协调已经运行的 UAT
+进程。`session_send` 使用 `delivery: "steer"` 在目标的下一个模型边界注入，使用
+`delivery: "queue"` 安排到后续 turn。发送成功只代表目标持久接收了消息，不代表
+任务已经完成。
 
 ## MCP
 

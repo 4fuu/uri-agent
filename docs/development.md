@@ -81,7 +81,7 @@ the active model does not advertise image input.
 
 ## Invariants
 
-- `notes`, `steer`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools.
+- `notes_*`, `session_*`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools. Each direct tool has one action; `code_exec` exposes the same names as JavaScript functions.
 - `tool_search` reads the registry catalog independently of direct-tool selection; MCP stays script-only.
 - The model returns text; answer files and process composition belong to callers.
 - Event APIs expose complete persisted events and live updates. Field selection

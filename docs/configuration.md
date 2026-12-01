@@ -219,7 +219,7 @@ persistent ACP message IDs plus idempotency keys. V1 also accepts stdio and
 Streamable HTTP MCP servers from `session/new`, `session/load`, and
 `session/resume`. V2 does not advertise MCP session transports; configure those
 in `mcp.json`. ACP uses the ordinary UAT runtime, so HTTP, notes, search,
-compaction, and `steer` remain unchanged.
+compaction, and session collaboration remain unchanged.
 
 ## HTTP configuration API
 
@@ -299,8 +299,8 @@ therefore an administrator operation.
 UAT estimates request size from the frozen system prompt, history, and tool
 schemas. When usage approaches the model window, it asks the model for a
 checkpoint summary and replaces older history while retaining recent turns.
-`notes` remain available after a checkpoint. Scripts rely on automatic
-checkpoints and durable notes.
+The `notes_*` tools remain available after a checkpoint. Scripts rely on
+automatic checkpoints and durable notes.
 
 ## Security
 

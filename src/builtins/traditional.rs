@@ -48,7 +48,8 @@ impl Plugin for TraditionalToolsPlugin {
             WriteTool::new(&self.cwd).descriptor(),
             EditTool::new(&self.cwd).descriptor(),
             BashTool::new(&self.cwd).descriptor(),
-            search_descriptor(),
+            search_descriptor(SearchToolKind::Grep),
+            search_descriptor(SearchToolKind::Semantic),
         ]
     }
 
@@ -59,7 +60,9 @@ impl Plugin for TraditionalToolsPlugin {
         host.model_tools.register(BashTool::new(&self.cwd))?;
         let downloads = host.downloads()?;
         host.model_tools
-            .register(SearchTool::new(&self.cwd, downloads))?;
+            .register(SearchTool::grep(&self.cwd, downloads.clone()))?;
+        host.model_tools
+            .register(SearchTool::semantic_search(&self.cwd, downloads))?;
         Ok(())
     }
 }
@@ -395,22 +398,44 @@ impl ModelTool for BashTool {
     }
 }
 
-fn search_descriptor() -> ModelToolDescriptor {
-    ModelToolDescriptor {
-        name: "search".to_string(),
-        description: "Search file contents. `exact` uses ripgrep and returns `path:line:text` lines; `semantic` and `hybrid` use the local code index and return ranked fragments. Relative roots resolve from the startup working directory.".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Search pattern or natural-language query."},
-                "mode": {"type": "string", "enum": ["exact", "semantic", "hybrid"], "description": "Search mode. Default exact."},
-                "root": {"type": "string", "description": "Project-relative or absolute file/directory root. Default the startup directory."},
-                "glob": {"type": "string", "description": "Optional ripgrep-style glob filter."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum matches. Exact default 200; ranked default 7 and at most 50."}
-            },
-            "required": ["query"],
-            "additionalProperties": false
-        }),
+#[derive(Clone, Copy)]
+enum SearchToolKind {
+    Grep,
+    Semantic,
+}
+
+fn search_descriptor(kind: SearchToolKind) -> ModelToolDescriptor {
+    match kind {
+        SearchToolKind::Grep => ModelToolDescriptor {
+            name: "grep".to_string(),
+            description: "Search file contents with ripgrep. Use for known strings, symbols, or regular expressions; results are `path:line:text` lines. Relative roots resolve from the startup working directory.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "String or regular expression to find."},
+                    "root": {"type": "string", "description": "Project-relative or absolute file/directory root. Default the startup directory."},
+                    "glob": {"type": "string", "description": "Optional ripgrep-style glob filter."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum matching lines. Default 200."}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        SearchToolKind::Semantic => ModelToolDescriptor {
+            name: "semantic_search".to_string(),
+            description: "Search readable text files by concept, including code, documentation, and configuration. Uses local hybrid retrieval and returns ranked fragments. Binary, non-UTF-8, and files larger than 1 MiB are skipped. Relative roots resolve from the startup working directory.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Natural-language description of the content or behavior to find."},
+                    "root": {"type": "string", "description": "Project-relative or absolute file/directory root. Default the startup directory."},
+                    "glob": {"type": "string", "description": "Optional ripgrep-style glob filter."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum ranked fragments. Default 7."}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
     }
 }
 
@@ -418,13 +443,23 @@ fn search_descriptor() -> ModelToolDescriptor {
 struct SearchTool {
     cwd: PathBuf,
     downloads: PluginDownloads,
+    kind: SearchToolKind,
 }
 
 impl SearchTool {
-    fn new(cwd: &Path, downloads: PluginDownloads) -> Self {
+    fn grep(cwd: &Path, downloads: PluginDownloads) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
             downloads,
+            kind: SearchToolKind::Grep,
+        }
+    }
+
+    fn semantic_search(cwd: &Path, downloads: PluginDownloads) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            downloads,
+            kind: SearchToolKind::Semantic,
         }
     }
 }
@@ -433,7 +468,6 @@ impl SearchTool {
 #[serde(deny_unknown_fields)]
 struct SearchArguments {
     query: String,
-    mode: Option<String>,
     root: Option<String>,
     glob: Option<String>,
     limit: Option<usize>,
@@ -442,18 +476,22 @@ struct SearchArguments {
 #[async_trait]
 impl ModelTool for SearchTool {
     fn descriptor(&self) -> ModelToolDescriptor {
-        search_descriptor()
+        search_descriptor(self.kind)
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        let arguments: SearchArguments =
-            serde_json::from_value(arguments.clone()).context("invalid search tool arguments")?;
+        let tool = match self.kind {
+            SearchToolKind::Grep => "grep",
+            SearchToolKind::Semantic => "semantic_search",
+        };
+        let arguments: SearchArguments = serde_json::from_value(arguments.clone())
+            .with_context(|| format!("invalid {tool} tool arguments"))?;
         if arguments.query.trim().is_empty() {
-            bail!("search query cannot be empty");
+            bail!("{tool} query cannot be empty");
         }
         let root = arguments.root.as_deref().unwrap_or_default();
-        match arguments.mode.as_deref() {
-            None | Some("exact") => grep::exact_search(
+        match self.kind {
+            SearchToolKind::Grep => grep::exact_search(
                 &self.downloads,
                 &self.cwd,
                 root,
@@ -463,20 +501,37 @@ impl ModelTool for SearchTool {
             )
             .await
             .map(Into::into),
-            Some(mode @ ("semantic" | "hybrid")) => {
-                let mode = SearchMode::parse(mode, "search")?;
-                grep::semantic_search(
-                    &self.cwd,
-                    root,
-                    &arguments.query,
-                    mode,
-                    arguments.glob.as_deref(),
-                    arguments.limit,
-                )
-                .await
-                .map(Into::into)
-            }
-            Some(other) => bail!("search mode must be exact, semantic, or hybrid; got {other:?}"),
+            SearchToolKind::Semantic => grep::semantic_search(
+                &self.cwd,
+                root,
+                &arguments.query,
+                SearchMode::Hybrid,
+                arguments.glob.as_deref(),
+                arguments.limit,
+            )
+            .await
+            .map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NotesOperation {
+    List,
+    Read,
+    Add,
+    Replace,
+    Delete,
+}
+
+impl NotesOperation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::List => "notes_list",
+            Self::Read => "notes_read",
+            Self::Add => "notes_add",
+            Self::Replace => "notes_replace",
+            Self::Delete => "notes_delete",
         }
     }
 }
@@ -484,18 +539,49 @@ impl ModelTool for SearchTool {
 #[derive(Clone)]
 pub(crate) struct NotesTool {
     state: ContextState,
+    op: NotesOperation,
 }
 
 impl NotesTool {
-    pub(crate) fn new(state: ContextState) -> Self {
-        Self { state }
+    pub(crate) fn list(state: ContextState) -> Self {
+        Self {
+            state,
+            op: NotesOperation::List,
+        }
+    }
+
+    pub(crate) fn read(state: ContextState) -> Self {
+        Self {
+            state,
+            op: NotesOperation::Read,
+        }
+    }
+
+    pub(crate) fn add(state: ContextState) -> Self {
+        Self {
+            state,
+            op: NotesOperation::Add,
+        }
+    }
+
+    pub(crate) fn replace(state: ContextState) -> Self {
+        Self {
+            state,
+            op: NotesOperation::Replace,
+        }
+    }
+
+    pub(crate) fn delete(state: ContextState) -> Self {
+        Self {
+            state,
+            op: NotesOperation::Delete,
+        }
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NotesArguments {
-    op: String,
     id: Option<String>,
     title: Option<String>,
     content: Option<String>,
@@ -506,75 +592,140 @@ struct NotesArguments {
 #[async_trait]
 impl ModelTool for NotesTool {
     fn descriptor(&self) -> ModelToolDescriptor {
+        let (description, properties, required) = match self.op {
+            NotesOperation::List => (
+                "List this session's durable working notes, returning each note's ID, title, and size.",
+                json!({}),
+                json!([]),
+            ),
+            NotesOperation::Read => (
+                "Read one durable session note by ID, with optional character pagination.",
+                json!({
+                    "id": {"type": "string", "description": "Note ID returned by notes_list."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Zero-based character offset. Default 0."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 7000, "description": "Maximum characters to return. Default 7000."}
+                }),
+                json!(["id"]),
+            ),
+            NotesOperation::Add => (
+                "Add a durable working note to this session.",
+                json!({
+                    "title": {"type": "string", "description": "Single-line title, at most 120 characters."},
+                    "content": {"type": "string", "description": "Complete note body."}
+                }),
+                json!(["title", "content"]),
+            ),
+            NotesOperation::Replace => (
+                "Replace the title and body of one durable session note.",
+                json!({
+                    "id": {"type": "string", "description": "Note ID returned by notes_list."},
+                    "title": {"type": "string", "description": "Single-line replacement title, at most 120 characters."},
+                    "content": {"type": "string", "description": "Complete replacement body."}
+                }),
+                json!(["id", "title", "content"]),
+            ),
+            NotesOperation::Delete => (
+                "Delete one durable session note by ID.",
+                json!({
+                    "id": {"type": "string", "description": "Note ID returned by notes_list."}
+                }),
+                json!(["id"]),
+            ),
+        };
         ModelToolDescriptor {
-            name: "notes".to_string(),
-            description: "Maintain this session's durable working notes. `list` shows the note index, `read` returns one note, and `add`, `replace`, `delete` mutate the session's note state. Titles are single-line and at most 120 characters.".to_string(),
+            name: self.op.name().to_string(),
+            description: description.to_string(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "op": {"type": "string", "enum": ["list", "read", "add", "replace", "delete"], "description": "Operation."},
-                    "id": {"type": "string", "description": "Note ID, required for read, replace, and delete."},
-                    "title": {"type": "string", "description": "Single-line title, required for add and replace."},
-                    "content": {"type": "string", "description": "Note body, required for add and replace."},
-                    "offset": {"type": "integer", "minimum": 1, "description": "Character offset for read. Default start."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 7000, "description": "Maximum characters for read. Default 7000."}
-                },
-                "required": ["op"],
+                "properties": properties,
+                "required": required,
                 "additionalProperties": false
             }),
         }
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        let arguments: NotesArguments =
-            serde_json::from_value(arguments.clone()).context("invalid notes tool arguments")?;
-        let result = match arguments.op.as_str() {
-            "list" => context::notes_list_tool(&self.state).await,
-            "read" => {
-                let id = required_field(arguments.id, "id", "read")?;
+        let arguments: NotesArguments = serde_json::from_value(arguments.clone())
+            .with_context(|| format!("invalid {} tool arguments", self.op.name()))?;
+        let result = match self.op {
+            NotesOperation::List => context::notes_list_tool(&self.state).await,
+            NotesOperation::Read => {
+                let id = required_field(arguments.id, "id", self.op.name())?;
                 context::notes_read_tool(&self.state, &id, arguments.offset, arguments.limit).await
             }
-            "add" => {
-                let title = required_field(arguments.title, "title", "add")?;
-                let content = required_field(arguments.content, "content", "add")?;
+            NotesOperation::Add => {
+                let title = required_field(arguments.title, "title", self.op.name())?;
+                let content = required_field(arguments.content, "content", self.op.name())?;
                 context::notes_add_tool(&self.state, &title, &content).await
             }
-            "replace" => {
-                let id = required_field(arguments.id, "id", "replace")?;
-                let title = required_field(arguments.title, "title", "replace")?;
-                let content = required_field(arguments.content, "content", "replace")?;
+            NotesOperation::Replace => {
+                let id = required_field(arguments.id, "id", self.op.name())?;
+                let title = required_field(arguments.title, "title", self.op.name())?;
+                let content = required_field(arguments.content, "content", self.op.name())?;
                 context::notes_replace_tool(&self.state, &id, &title, &content).await
             }
-            "delete" => {
-                let id = required_field(arguments.id, "id", "delete")?;
+            NotesOperation::Delete => {
+                let id = required_field(arguments.id, "id", self.op.name())?;
                 context::notes_delete_tool(&self.state, &id).await
             }
-            other => bail!("notes op must be list, read, add, replace, or delete; got {other:?}"),
         }?;
         Ok(result.into())
     }
 }
 
-fn required_field(value: Option<String>, field: &str, op: &str) -> Result<String> {
-    value.ok_or_else(|| anyhow::anyhow!("notes op {op} requires `{field}`"))
+fn required_field(value: Option<String>, field: &str, tool: &str) -> Result<String> {
+    value.ok_or_else(|| anyhow::anyhow!("{tool} requires `{field}`"))
+}
+
+#[derive(Clone, Copy)]
+enum SteerOperation {
+    Send,
+    List,
+    Name,
+}
+
+impl SteerOperation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Send => "session_send",
+            Self::List => "session_list",
+            Self::Name => "session_set_name",
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct SteerTool {
     state: CollaborationState,
+    op: SteerOperation,
 }
 
 impl SteerTool {
-    pub(crate) fn new(state: CollaborationState) -> Self {
-        Self { state }
+    pub(crate) fn send(state: CollaborationState) -> Self {
+        Self {
+            state,
+            op: SteerOperation::Send,
+        }
+    }
+
+    pub(crate) fn list(state: CollaborationState) -> Self {
+        Self {
+            state,
+            op: SteerOperation::List,
+        }
+    }
+
+    pub(crate) fn set_name(state: CollaborationState) -> Self {
+        Self {
+            state,
+            op: SteerOperation::Name,
+        }
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SteerArguments {
-    #[serde(default = "default_steer_op")]
-    op: String,
     target: Option<String>,
     message: Option<String>,
     name: Option<String>,
@@ -584,61 +735,78 @@ struct SteerArguments {
     in_reply_to: Option<String>,
 }
 
-fn default_steer_op() -> String {
-    "send".to_string()
-}
-
 #[async_trait]
 impl ModelTool for SteerTool {
     fn descriptor(&self) -> ModelToolDescriptor {
-        ModelToolDescriptor {
-            name: "steer".to_string(),
-            description: "Work with other active UAT sessions. `send` (default) delivers text to a session; `delivery: \"steer\"` targets the next model boundary and `queue` schedules a later turn. `list` shows active sessions. `name` assigns this session a stable name for other sessions to target.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "op": {"type": "string", "enum": ["send", "list", "name"], "description": "Operation. Default send."},
-                    "target": {"type": "string", "description": "Live session name or stable session ID, for send."},
-                    "message": {"type": "string", "description": "Message body, for send."},
-                    "name": {"type": "string", "description": "New session name, for name."},
+        let (description, properties, required) = match self.op {
+            SteerOperation::Send => (
+                "Send a text message to another active UAT session. Delivery defaults to `queue`; use `steer` to inject at the target's next model boundary.",
+                json!({
+                    "target": {"type": "string", "description": "Live session name or stable session ID."},
+                    "message": {"type": "string", "description": "Message body."},
                     "delivery": {"type": "string", "enum": ["queue", "steer"], "description": "Delivery mode. Default queue."},
                     "reply": {"type": "string", "enum": ["none", "requested"], "description": "Whether to request a reply. Default none."},
                     "scope": {"type": "string", "enum": ["project", "all"], "description": "Target lookup scope. Default project."},
                     "in_reply_to": {"type": "string", "description": "Optional collaboration message ID being answered."}
-                },
-                "required": [],
+                }),
+                json!(["target", "message"]),
+            ),
+            SteerOperation::List => (
+                "List active UAT sessions that can receive messages.",
+                json!({
+                    "scope": {"type": "string", "enum": ["project", "all"], "description": "Include only the current project or all projects. Default project."}
+                }),
+                json!([]),
+            ),
+            SteerOperation::Name => (
+                "Assign a stable human-readable name to this session so other sessions can target it.",
+                json!({
+                    "name": {"type": "string", "description": "New session name."}
+                }),
+                json!(["name"]),
+            ),
+        };
+        ModelToolDescriptor {
+            name: self.op.name().to_string(),
+            description: description.to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": properties,
+                "required": required,
                 "additionalProperties": false
             }),
         }
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        let arguments: SteerArguments =
-            serde_json::from_value(arguments.clone()).context("invalid steer tool arguments")?;
-        match arguments.op.as_str() {
-            "list" => collaboration::list_participants(&self.state, arguments.scope.as_deref())
-                .await
-                .map(Into::into),
-            "name" => {
+        let arguments: SteerArguments = serde_json::from_value(arguments.clone())
+            .with_context(|| format!("invalid {} tool arguments", self.op.name()))?;
+        match self.op {
+            SteerOperation::List => {
+                collaboration::list_participants(&self.state, arguments.scope.as_deref())
+                    .await
+                    .map(Into::into)
+            }
+            SteerOperation::Name => {
                 let name = arguments
                     .name
-                    .ok_or_else(|| anyhow::anyhow!("steer op name requires `name`"))?;
+                    .ok_or_else(|| anyhow::anyhow!("session_set_name requires `name`"))?;
                 if name.trim().is_empty() {
-                    bail!("steer name cannot be empty");
+                    bail!("session name cannot be empty");
                 }
                 collaboration::name_session(&self.state, &name)
                     .await
                     .map(Into::into)
             }
-            "send" => {
+            SteerOperation::Send => {
                 let target = arguments
                     .target
-                    .ok_or_else(|| anyhow::anyhow!("steer op send requires `target`"))?;
+                    .ok_or_else(|| anyhow::anyhow!("session_send requires `target`"))?;
                 let message = arguments
                     .message
-                    .ok_or_else(|| anyhow::anyhow!("steer op send requires `message`"))?;
+                    .ok_or_else(|| anyhow::anyhow!("session_send requires `message`"))?;
                 if target.trim().is_empty() {
-                    bail!("steer target cannot be empty");
+                    bail!("session_send target cannot be empty");
                 }
                 collaboration::send_tool_message(
                     &self.state,
@@ -652,7 +820,6 @@ impl ModelTool for SteerTool {
                 .await
                 .map(Into::into)
             }
-            other => bail!("steer op must be send, list, or name; got {other:?}"),
         }
     }
 }
@@ -688,7 +855,7 @@ impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "code_exec".to_string(),
-            description: "Run a JavaScript script that calls the other tools. Use `tool_search(query)` to look up signatures, `bash(\"command\")`, `read(\"path\")`, `write(path, content)`, `edit(path, old, new)`, `search(query)`, `search_mode(query, mode)`, `notes_list()`, `notes_read(id)`, `notes_add(title, content)`, `notes_replace(id, title, content)`, `notes_delete(id)`, `steer(target, message)`, `apply_patch(patch)`, or `tool(name, arguments)`. MCP is script-only through the `mcp` object; use `tool_search(\"mcp\")` to discover operations. Calls return raw `complete`, `input_required`, or `task` responses; scripts control MRTR retries, task polling/cancellation, subscriptions, and notification draining. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
+            description: "Run a JavaScript script that calls the other tools. Use `tool_search(query)` to look up signatures, `bash(\"command\")`, `read(\"path\")`, `write(path, content)`, `edit(path, old, new)`, `grep(\"query\")`, `semantic_search(\"query\")`, `notes_list()`, `notes_read(id)`, `notes_add(title, content)`, `notes_replace(id, title, content)`, `notes_delete(id)`, `session_list()`, `session_set_name(name)`, `session_send(target, message)`, `apply_patch(patch)`, or `tool(name, arguments)`. MCP is script-only through the `mcp` object; use `tool_search(\"mcp\")` to discover operations. Calls return raw `complete`, `input_required`, or `task` responses; scripts control MRTR retries, task polling/cancellation, subscriptions, and notification draining. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -755,7 +922,6 @@ enum JsArgKind {
 struct DirectFunction {
     js_name: &'static str,
     tool_name: &'static str,
-    op: Option<&'static str>,
     args: &'static [(&'static str, JsArgKind)],
 }
 
@@ -769,31 +935,26 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     DirectFunction {
         js_name: "tool_search",
         tool_name: "tool_search",
-        op: None,
         args: &[("query", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "bash",
         tool_name: "bash",
-        op: None,
         args: &[("command", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "read",
         tool_name: "read",
-        op: None,
         args: &[("path", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "write",
         tool_name: "write",
-        op: None,
         args: &[("path", JsArgKind::String), ("content", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "edit",
         tool_name: "edit",
-        op: None,
         args: &[
             ("path", JsArgKind::String),
             ("old_text", JsArgKind::String),
@@ -801,39 +962,33 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
         ],
     },
     DirectFunction {
-        js_name: "search",
-        tool_name: "search",
-        op: None,
+        js_name: "grep",
+        tool_name: "grep",
         args: &[("query", JsArgKind::String)],
     },
     DirectFunction {
-        js_name: "search_mode",
-        tool_name: "search",
-        op: None,
-        args: &[("query", JsArgKind::String), ("mode", JsArgKind::String)],
+        js_name: "semantic_search",
+        tool_name: "semantic_search",
+        args: &[("query", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "notes_list",
-        tool_name: "notes",
-        op: Some("list"),
+        tool_name: "notes_list",
         args: &[],
     },
     DirectFunction {
         js_name: "notes_read",
-        tool_name: "notes",
-        op: Some("read"),
+        tool_name: "notes_read",
         args: &[("id", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "notes_add",
-        tool_name: "notes",
-        op: Some("add"),
+        tool_name: "notes_add",
         args: &[("title", JsArgKind::String), ("content", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "notes_replace",
-        tool_name: "notes",
-        op: Some("replace"),
+        tool_name: "notes_replace",
         args: &[
             ("id", JsArgKind::String),
             ("title", JsArgKind::String),
@@ -842,14 +997,22 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     },
     DirectFunction {
         js_name: "notes_delete",
-        tool_name: "notes",
-        op: Some("delete"),
+        tool_name: "notes_delete",
         args: &[("id", JsArgKind::String)],
     },
     DirectFunction {
-        js_name: "steer",
-        tool_name: "steer",
-        op: None,
+        js_name: "session_list",
+        tool_name: "session_list",
+        args: &[],
+    },
+    DirectFunction {
+        js_name: "session_set_name",
+        tool_name: "session_set_name",
+        args: &[("name", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "session_send",
+        tool_name: "session_send",
         args: &[
             ("target", JsArgKind::String),
             ("message", JsArgKind::String),
@@ -858,7 +1021,6 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     DirectFunction {
         js_name: "apply_patch",
         tool_name: "apply_patch",
-        op: None,
         args: &[("patch", JsArgKind::String)],
     },
 ];
@@ -1078,13 +1240,9 @@ fn register_direct_function(
 ) -> boa_engine::JsResult<()> {
     let js_name = function.js_name;
     let tool_name = function.tool_name;
-    let op = function.op;
     let spec = function.args;
     let native = native_function!(move |_this, args, context| {
-        let mut arguments = build_arguments(args, context, spec)?;
-        if let Some(op) = op {
-            arguments["op"] = json!(op);
-        }
+        let arguments = build_arguments(args, context, spec)?;
         let output = call_tool(&tools, tool_name, arguments)
             .map_err(|error| js_error(format!("{error:#}")))?;
         Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
@@ -1406,6 +1564,19 @@ mod tests {
         assert!(output.text().contains("found"));
     }
 
+    #[test]
+    fn search_tools_have_single_action_schemas() {
+        let grep = search_descriptor(SearchToolKind::Grep);
+        assert_eq!(grep.name, "grep");
+        assert!(grep.parameters["properties"].get("mode").is_none());
+        assert_eq!(grep.parameters["properties"]["limit"]["maximum"], 2000);
+
+        let semantic = search_descriptor(SearchToolKind::Semantic);
+        assert_eq!(semantic.name, "semantic_search");
+        assert!(semantic.parameters["properties"].get("mode").is_none());
+        assert_eq!(semantic.parameters["properties"]["limit"]["maximum"], 50);
+    }
+
     struct EchoTool;
 
     #[async_trait]
@@ -1426,6 +1597,50 @@ mod tests {
         async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
             Ok(format!("echo:{}", arguments["text"].as_str().unwrap_or_default()).into())
         }
+    }
+
+    struct NamedTool(&'static str);
+
+    #[async_trait]
+    impl ModelTool for NamedTool {
+        fn descriptor(&self) -> ModelToolDescriptor {
+            ModelToolDescriptor {
+                name: self.0.to_string(),
+                description: "Test tool.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
+            Ok(format!("{}:{arguments}", self.0).into())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_exec_exposes_split_tool_names() {
+        let mut registry = ModelToolRegistry::new();
+        registry.register(NamedTool("grep")).unwrap();
+        registry.register(NamedTool("semantic_search")).unwrap();
+        registry.register(NamedTool("notes_list")).unwrap();
+        registry.register(NamedTool("session_send")).unwrap();
+        let registry = Arc::new(registry);
+        let tool = CodeExecTool::new();
+        tool.bind(Arc::downgrade(&registry));
+        let result = tool
+            .execute(&json!({
+                "code": "text(grep(\"x\")); text(semantic_search(\"y\")); text(notes_list()); text(session_send(\"a\", \"b\"));"
+            }))
+            .await
+            .unwrap();
+        assert!(result.text().contains("grep:"));
+        assert!(result.text().contains("semantic_search:"));
+        assert!(result.text().contains("notes_list:{}"));
+        assert!(result.text().contains("session_send:"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -174,8 +174,9 @@ fn image_mime_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
 /// Run one non-interactive prompt turn and print the final reply to stdout, or
 /// every persisted event as JSON Lines when `jsonl` is set.
 ///
-/// The run uses the simple tool set (`read`, `write`, `edit`, `bash`,
-/// `search`, `notes`, `steer`, `code_exec`, `apply_patch`).
+/// The run uses the simple tool set (`read`, `write`, `edit`, `bash`, `grep`,
+/// `semantic_search`, the `notes_*` and `session_*` tools, `code_exec`, and
+/// `apply_patch`).
 pub async fn run(
     host: &AgentHost,
     config: &Config,
@@ -239,9 +240,16 @@ pub(crate) fn simple_spec(
         "write",
         "edit",
         "bash",
-        "search",
-        "notes",
-        "steer",
+        "grep",
+        "semantic_search",
+        "notes_list",
+        "notes_read",
+        "notes_add",
+        "notes_replace",
+        "notes_delete",
+        "session_list",
+        "session_set_name",
+        "session_send",
         "apply_patch",
         "code_exec",
         "tool_search",
@@ -563,9 +571,16 @@ mod tests {
                 "write",
                 "edit",
                 "bash",
-                "search",
-                "notes",
-                "steer",
+                "grep",
+                "semantic_search",
+                "notes_list",
+                "notes_read",
+                "notes_add",
+                "notes_replace",
+                "notes_delete",
+                "session_list",
+                "session_set_name",
+                "session_send",
                 "apply_patch",
                 "code_exec",
                 "tool_search"

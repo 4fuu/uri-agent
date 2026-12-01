@@ -40,19 +40,12 @@ const WRITE_BATCH: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchMode {
+    #[cfg_attr(not(test), allow(dead_code))]
     Semantic,
     Hybrid,
 }
 
 impl SearchMode {
-    pub(crate) fn parse(value: &str, mode_label: &str) -> Result<Self> {
-        match value {
-            "semantic" => Ok(Self::Semantic),
-            "hybrid" => Ok(Self::Hybrid),
-            _ => bail!("{mode_label} mode must be exact, semantic, or hybrid"),
-        }
-    }
-
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Semantic => "semantic",

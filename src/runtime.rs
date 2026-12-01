@@ -66,25 +66,25 @@ fn context_hint_message(
         ContextHint::Note15 => format!(
             "<context-note-hint>\n\
              Host reminder, not a user request. Window {window_id} is about {percent}% full ({remaining} tokens remaining).\n\
-             Finish the work in hand. When it pauses, add a short `notes` entry if durable decisions, paths, verified results, or unfinished work are not recorded yet.\n\
+             Finish the work in hand. When it pauses, use `notes_add` or `notes_replace` if durable decisions, paths, verified results, or unfinished work are not recorded yet.\n\
              </context-note-hint>"
         ),
         ContextHint::Note30 => format!(
             "<context-note-hint>\n\
              Host reminder, not a user request. Window {window_id} is about {percent}% full ({remaining} tokens remaining).\n\
-             Finish the work in hand, then update `notes` only if durable state changed since the last note.\n\
+             Finish the work in hand, then use `notes_add` or `notes_replace` only if durable state changed since the last note.\n\
              </context-note-hint>"
         ),
         ContextHint::Note50 => format!(
             "<context-note-hint>\n\
              Host reminder, not a user request. Window {window_id} is about {percent}% full ({remaining} tokens remaining).\n\
-             The host may summarize this conversation near the hard limit. Before that happens, make `notes` sufficient to resume: current goal, decisions, paths, verified results, and exact unfinished work.\n\
+             The host may summarize this conversation near the hard limit. Before that happens, use `notes_list`, `notes_add`, and `notes_replace` to record enough to resume: current goal, decisions, paths, verified results, and exact unfinished work.\n\
              </context-note-hint>"
         ),
         ContextHint::Final => format!(
             "<context-note-reminder>\n\
              Host reminder, not a user request. Window {window_id} has about {remaining} tokens remaining.\n\
-             Review and update `notes` now. The host will compact the transcript near the hard limit; after compaction, notes are the durable record.\n\
+             Review with `notes_list` and update with `notes_add` or `notes_replace` now. The host will compact the transcript near the hard limit; after compaction, notes are the durable record.\n\
              </context-note-reminder>"
         ),
     }

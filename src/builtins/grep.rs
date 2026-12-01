@@ -50,7 +50,7 @@ pub(crate) async fn exact_search(
     limit: Option<usize>,
 ) -> Result<String> {
     let resolved = resolve_path(cwd, root)?;
-    validate_root(&resolved, "search").await?;
+    validate_root(&resolved, "grep").await?;
     let input = ReadInput {
         glob: glob.map(str::to_string),
         literal: None,
@@ -58,13 +58,13 @@ pub(crate) async fn exact_search(
         context: None,
         limit,
     };
-    let options = GrepOptions::from_read_input(&input, "search")?;
+    let options = GrepOptions::from_read_input(&input, "grep")?;
     let rg = downloads.ensure(&ripgrep_download()?).await?;
     let root_argument = grep_root_argument(cwd, root, &resolved);
-    run_grep(&rg, cwd, &root_argument, query, &options, "search").await
+    run_grep(&rg, cwd, &root_argument, query, &options, "grep").await
 }
 
-/// Semantic or hybrid code search.
+/// Semantic or hybrid text search.
 pub(crate) async fn semantic_search(
     cwd: &Path,
     root: &str,
@@ -74,7 +74,7 @@ pub(crate) async fn semantic_search(
     limit: Option<usize>,
 ) -> Result<String> {
     let resolved = resolve_path(cwd, root)?;
-    validate_root(&resolved, "search").await?;
+    validate_root(&resolved, "semantic_search").await?;
     let limit = limit
         .unwrap_or(DEFAULT_SEMANTIC_LIMIT)
         .clamp(1, MAX_SEMANTIC_LIMIT);
@@ -144,7 +144,7 @@ fn format_semantic_results(hits: &[SearchHit], mode: SearchMode) -> String {
     if hits.is_empty() {
         return "No matches.\n".to_string();
     }
-    let mut output = format!("Code {} search · ranked results\n", mode.label());
+    let mut output = format!("Text {} search · ranked results\n", mode.label());
     for hit in hits {
         output.push_str(&format!("\n{}\n", hit.label));
         output.push_str(hit.text.trim_end());

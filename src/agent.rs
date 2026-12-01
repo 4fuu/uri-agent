@@ -627,9 +627,25 @@ impl AgentHost {
             self.inner.environment.clone(),
         ))?;
         if let Some(state) = &collaboration_state {
-            model_tools.register(crate::builtins::traditional::SteerTool::new(state.clone()))?;
+            model_tools.register(crate::builtins::traditional::SteerTool::list(state.clone()))?;
+            model_tools.register(crate::builtins::traditional::SteerTool::set_name(
+                state.clone(),
+            ))?;
+            model_tools.register(crate::builtins::traditional::SteerTool::send(state.clone()))?;
         }
-        model_tools.register(crate::builtins::traditional::NotesTool::new(
+        model_tools.register(crate::builtins::traditional::NotesTool::list(
+            context_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::NotesTool::read(
+            context_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::NotesTool::add(
+            context_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::NotesTool::replace(
+            context_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::NotesTool::delete(
             context_state.clone(),
         ))?;
         let code_exec = crate::builtins::traditional::CodeExecTool::new();

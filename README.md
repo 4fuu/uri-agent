@@ -9,9 +9,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-6ed2c2.svg)](LICENSE)
 
 UAT is a small, script-composable coding agent. It provides ordinary tools, a
-JavaScript code_exec for combining them, MCP access, durable notes, code search,
-and an HTTP ingress. Prompts accept text and inline images; replies are text.
-Callers own files and process composition.
+JavaScript code_exec for combining them, MCP access, durable notes, semantic
+search, and an HTTP ingress. Prompts accept text and inline images; replies are
+text. Callers own files and process composition.
 
 > [!NOTE]
 > The previous URI/protocol implementation is preserved on the
@@ -77,9 +77,16 @@ UAT exposes a deliberately small model-facing surface:
 | `write` | Write a file atomically |
 | `edit` | Replace one exact text occurrence |
 | `bash` | Run a shell command in the project; returns output and exit code |
-| `search` | Exact ripgrep search, or semantic/hybrid code search |
-| `notes` | List, read, add, replace, and delete durable session notes |
-| `steer` | List active sessions, name this session, or send another session a message |
+| `grep` | Search exact strings, symbols, or regular expressions |
+| `semantic_search` | Find ranked text fragments by concept |
+| `notes_list` | List durable session notes |
+| `notes_read` | Read one durable session note |
+| `notes_add` | Add a durable session note |
+| `notes_replace` | Replace a durable session note |
+| `notes_delete` | Delete a durable session note |
+| `session_list` | List active sessions |
+| `session_set_name` | Name the current session |
+| `session_send` | Send another active session a message |
 | `apply_patch` | Apply one transactional multi-file Codex-style patch |
 | `code_exec` | Run a JavaScript script that calls other tools and the script-only `mcp` object |
 | `tool_search` | Look up exact tool/MCP signatures, modules, or keywords on demand |
@@ -89,7 +96,7 @@ to `text(...)`, `print` output, and a returned value enter the model
 conversation.
 
 ```js
-const files = bash("rg -n 'TODO' src");
+const files = grep("TODO");
 const notes = notes_list();
 text(files);
 text(notes);
@@ -169,19 +176,20 @@ The adapter supports multiple sessions, text/image/resource-link prompts,
 cancellation, listing, resume/replay, close, and persistent idempotency keys.
 V1 also accepts stdio and Streamable HTTP MCP servers from the client. V2 does
 not advertise MCP session transports; configure MCP in `mcp.json`. HTTP and
-`steer` remain available unchanged.
+session collaboration tools remain available unchanged.
 
 ## Sessions and context
 
 Sessions are append-only SQLite records. A session freezes its system prompt
 and project instructions at creation, preserves pending input across restarts,
-and checkpoints the context with summaries near the model's limit. `notes` is
-the durable working record; `search` covers the live workspace.
+and checkpoints the context with summaries near the model's limit. The
+`notes_*` tools are the durable working record; `grep` and `semantic_search` cover
+the live workspace.
 
-`steer` coordinates already-running UAT processes. Use `delivery: "steer"` for
-the next model boundary or `delivery: "queue"` for a later turn. A successful
-send means the target accepted the message durably, not that it has finished
-the work.
+`session_list`, `session_set_name`, and `session_send` coordinate already-running
+UAT processes. Use `session_send` with `delivery: "steer"` for the next model
+boundary or `delivery: "queue"` for a later turn. A successful send means the
+target accepted the message durably, not that it has finished the work.
 
 ## MCP
 

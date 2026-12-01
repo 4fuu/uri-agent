@@ -56,53 +56,67 @@ Use `bash` to drive terminal programs and other models. For a persistent
 process, start it in `bash` and return its process or log path; UAT has no
 separate background-task UI.
 
-## `search`
+## `grep`
 
 ```json
-{"query": "ProtocolRegistry", "mode": "exact", "root": "src", "glob": "**/*.rs", "limit": 100}
+{"query": "ProtocolRegistry", "root": "src", "glob": "**/*.rs", "limit": 100}
 ```
 
-Modes:
+Searches file contents with ripgrep and returns `path:line:text` lines. Use it
+for known strings, symbols, and regular expressions. `root` defaults to the
+working directory; `glob` is an optional ripgrep-style filter. The default limit
+is 200 matching lines.
 
-- `exact` (default): ripgrep over the workspace, returning `path:line:text`.
-- `semantic`: local code index ranked by meaning.
-- `hybrid`: lexical plus semantic ranking.
-
-`root` defaults to the working directory; `glob` is an optional ripgrep-style
-filter. Exact search defaults to 200 matches; ranked search defaults to 7 and is
-capped at 50. The semantic index is created or refreshed on demand.
-
-## `notes`
+## `semantic_search`
 
 ```json
-{"op": "add", "title": "Working state", "content": "..."}
-{"op": "list"}
-{"op": "read", "id": "n001", "offset": 0, "limit": 7000}
-{"op": "replace", "id": "n001", "title": "Working state", "content": "..."}
-{"op": "delete", "id": "n001"}
+{"query": "where session model settings are frozen", "root": "src", "limit": 7}
 ```
 
-Notes are durable session events and survive restarts and context checkpoints.
-Titles are single-line and bounded. Reads accept a zero-based character offset and at most 7000 characters per
-page; pagination returns the next offset. The
-notes budget is derived from the model context window.
+Finds readable text files by concept when the exact symbol or wording is
+unknown. It covers code, documentation, configuration, and other UTF-8 files,
+using the local hybrid index and returning ranked fragments. Binary files,
+non-UTF-8 files, and files larger than 1 MiB are skipped. The query is natural
+language; `root` and `glob` use the same rules as `grep`. The default limit is 7
+fragments and the maximum is 50. The index is created or refreshed on demand.
 
-## `steer`
+## `notes_list`, `notes_read`, `notes_add`, `notes_replace`, `notes_delete`
 
 ```json
-{"op": "list"}
-{"op": "name", "name": "Crane"}
-{"op": "send", "target": "Crane", "message": "Review the parser.", "delivery": "queue"}
+{"title": "Working state", "content": "..."}
+{}
+{"id": "n001", "offset": 0, "limit": 7000}
+{"id": "n001", "title": "Working state", "content": "..."}
+{"id": "n001"}
 ```
 
-- `list` shows active sessions in this project by default; `scope: "all"`
+These examples correspond, in order, to `notes_add`, `notes_list`, `notes_read`,
+`notes_replace`, and `notes_delete`. Notes are durable session events and
+survive restarts and context checkpoints. Titles are single-line and bounded.
+`notes_read` accepts a zero-based character offset and at most 7000 characters
+per page; pagination returns the next offset. The notes budget is derived from
+the model context window.
+
+## `session_list`, `session_set_name`, `session_send`
+
+```json
+{}
+{"name": "Crane"}
+{"target": "Crane", "message": "Review the parser.", "delivery": "queue"}
+```
+
+These examples correspond, in order, to `session_list`, `session_set_name`, and
+`session_send`.
+
+- `session_list` shows active sessions in this project by default; `scope: "all"`
   includes other projects.
-- `name` assigns a stable human name to this session. Names are unique among
-  active sessions; conflicts are resolved with a numeric suffix.
-- `send` delivers to a live name or session ID. `delivery: "queue"` (default)
-  schedules a later turn; `delivery: "steer"` injects at the target's next model
-  boundary. `reply: "requested"` asks for a reply and includes a ready-to-use
-  `steer` call in the envelope. `in_reply_to` accepts a prior message ID.
+- `session_set_name` assigns a stable human name to this session. Names are
+  unique among active sessions; conflicts are resolved with a numeric suffix.
+- `session_send` delivers to a live name or session ID. `delivery: "queue"`
+  (default) schedules a later turn; `delivery: "steer"` injects at the target's
+  next model boundary. `reply: "requested"` asks for a reply and includes a
+  ready-to-use `session_send` call in the envelope. `in_reply_to` accepts a prior
+  message ID.
 - `scope: "project"` (default) limits lookup to the current working directory.
 
 Messages are limited to 32 KiB. Sending to self and broadcast are unsupported.
@@ -143,7 +157,7 @@ selection hides them. MCP server tools appear as script calls such as
 ## `code_exec`
 
 ```json
-{"code": "const result = search(\"TODO\"); text(result);"}
+{"code": "const result = grep(\"TODO\"); text(result);"}
 ```
 
 Runs a JavaScript script against the same tool registry. Available functions:
@@ -157,14 +171,16 @@ bash(command)
 read(path)
 write(path, content)
 edit(path, old_text, new_text)
-search(query)
-search_mode(query, mode)
+grep(query)
+semantic_search(query)
 notes_list()
 notes_read(id)
 notes_add(title, content)
 notes_replace(id, title, content)
 notes_delete(id)
-steer(target, message)
+session_list()
+session_set_name(name)
+session_send(target, message)
 apply_patch(patch)
 ```
 

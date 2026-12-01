@@ -1,6 +1,6 @@
 //! Durable working notes for a session. The state is fed by note events in
-//! the append-only session log; the model reaches it through the `notes`
-//! tool, and the runtime reads the same events when it injects context.
+//! the append-only session log; the model reaches it through the `notes_*`
+//! tools, and the runtime reads the same events when it injects context.
 
 use crate::compaction::{self, ContextAccuracy, ContextUsage};
 use crate::session::{EventKind, Session, SessionEvent};

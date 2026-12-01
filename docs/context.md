@@ -22,7 +22,9 @@ session.
 The model sees only selected tools. The simple spec selects:
 
 ```text
-read, write, edit, bash, search, notes, steer, apply_patch, code_exec, tool_search
+read, write, edit, bash, grep, semantic_search, notes_list, notes_read, notes_add,
+notes_replace, notes_delete, session_list, session_set_name, session_send,
+apply_patch, code_exec, tool_search
 ```
 
 Tool definitions are part of every request and therefore part of the measured
@@ -31,10 +33,10 @@ over adding another always-visible tool. MCP remains script-only.
 
 ## Notes
 
-`notes` is the durable working-state channel. Note events live in the session
-log independently of model history, so they remain readable after a summary
-checkpoint, a restart, or a connection from another session that reads the same
-session record.
+The `notes_*` tools are the durable working-state channel. Note events live in
+the session log independently of model history, so they remain readable after a
+summary checkpoint, a restart, or a connection from another session that reads
+the same session record.
 
 Use notes for:
 
@@ -53,8 +55,8 @@ the warning appears.
 
 ## Search and history
 
-`search` reads the live workspace. It does not depend on session history and
-does not index previous conversations.
+`grep` and `semantic_search` read the live workspace. They do not depend on session
+history and do not index previous conversations.
 
 For prior work, the earlier session's notes are the compact handoff; the caller
 can also pass relevant text into the prompt or write a file for the next session
