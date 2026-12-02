@@ -1501,12 +1501,8 @@ async fn load_or_create_server_key(
     expected_key_id: Option<&str>,
 ) -> Result<(String, String)> {
     let key_path = path.with_extension("key");
-    let existing = match tokio::fs::read_to_string(&key_path).await {
-        Ok(key) if !key.trim().is_empty() => Some(key.trim().to_string()),
-        Ok(_) => bail!("control key file is empty: {}", key_path.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("cannot read control key file"),
-    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let existing = read_nonempty_key(&key_path, deadline).await?;
     if let Some(key) = existing {
         let key_id = control_key_id(&key);
         if expected_key_id.is_some_and(|expected| expected != key_id) {
@@ -1529,13 +1525,9 @@ async fn load_or_create_server_key(
     if let Err(error) = &file
         && error.kind() == std::io::ErrorKind::AlreadyExists
     {
-        let key = tokio::fs::read_to_string(&key_path)
-            .await
-            .context("cannot read control key file")?;
-        if key.trim().is_empty() {
-            bail!("control key file is empty: {}", key_path.display());
-        }
-        let key = key.trim().to_string();
+        let key = read_nonempty_key(&key_path, deadline)
+            .await?
+            .ok_or_else(|| anyhow!("control key file disappeared while being created"))?;
         let key_id = control_key_id(&key);
         if expected_key_id.is_some_and(|expected| expected != key_id) {
             bail!("control key file does not match the database");
@@ -1552,6 +1544,21 @@ async fn load_or_create_server_key(
     file.write_all(key.as_bytes()).await?;
     file.flush().await?;
     Ok((key.clone(), control_key_id(&key)))
+}
+
+async fn read_nonempty_key(path: &Path, deadline: Instant) -> Result<Option<String>> {
+    loop {
+        match tokio::fs::read_to_string(path).await {
+            Ok(key) if !key.trim().is_empty() => return Ok(Some(key.trim().to_string())),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("cannot read control key file"),
+        }
+        if Instant::now() >= deadline {
+            bail!("control key file is empty: {}", path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn control_key_id(key: &str) -> String {
