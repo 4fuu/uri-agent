@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tokio_rusqlite::rusqlite::Error as SqliteError;
@@ -126,8 +126,33 @@ impl ControlPlane {
             .call(|db| {
                 db.busy_timeout(Duration::from_secs(5))?;
                 db.execute_batch("PRAGMA foreign_keys = ON;")?;
-                db.pragma_update(None, "journal_mode", "WAL")?;
-                db.execute_batch(SCHEMA)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let initialized = (|| {
+                        db.pragma_update(None, "journal_mode", "WAL")?;
+                        db.execute_batch(SCHEMA)?;
+                        Ok::<_, SqliteError>(())
+                    })();
+                    match initialized {
+                        Ok(()) => break,
+                        Err(error)
+                            if matches!(
+                                error,
+                                SqliteError::SqliteFailure(
+                                    tokio_rusqlite::rusqlite::ffi::Error {
+                                        code: tokio_rusqlite::rusqlite::ErrorCode::DatabaseBusy
+                                            | tokio_rusqlite::rusqlite::ErrorCode::DatabaseLocked,
+                                        ..
+                                    },
+                                    _
+                                )
+                            ) && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 db.query_row(
                     "SELECT value FROM control_meta WHERE key = 'key_id'",
                     [],
@@ -1645,6 +1670,21 @@ mod tests {
         assert!(created);
         assert!(!created_again);
         assert_eq!(first.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn concurrent_initializers_share_a_fresh_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("control.db");
+        let planes =
+            futures_util::future::join_all((0..8).map(|_| ControlPlane::open_at(&path))).await;
+        let planes = planes
+            .into_iter()
+            .map(|plane| plane.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(planes.len(), 8);
+        drop(planes);
+        drop(ControlPlane::open_at(&path).await.unwrap());
     }
 
     #[tokio::test]
