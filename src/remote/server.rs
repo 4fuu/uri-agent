@@ -299,6 +299,19 @@ async fn executor_socket(state: SocketState, socket: WebSocket) -> Result<()> {
         drop(mutation);
         bail!("executor workspace does not match its session binding");
     }
+    let ack = ExecutorServerMessage::HelloAck {
+        executor_id: executor.id.clone(),
+        session_id: binding.session_id.clone(),
+        workspace_id: binding.workspace_id.clone(),
+        binding_generation: binding.binding_generation,
+        version: PROTOCOL_VERSION,
+    };
+    if tx.send(serde_json::to_string(&ack)?).is_err() {
+        drop(mutation);
+        drop(tx);
+        let _ = forward.await;
+        bail!("executor connection closed during hello ack");
+    }
     if let Err(error) = state
         .control
         .hub
@@ -338,27 +351,6 @@ async fn executor_socket(state: SocketState, socket: WebSocket) -> Result<()> {
         return Err(error);
     }
     drop(mutation);
-    let ack = ExecutorServerMessage::HelloAck {
-        executor_id: executor.id.clone(),
-        session_id: binding.session_id.clone(),
-        workspace_id: binding.workspace_id.clone(),
-        binding_generation: binding.binding_generation,
-        version: PROTOCOL_VERSION,
-    };
-    if tx.send(serde_json::to_string(&ack)?).is_err() {
-        drop(tx);
-        state.control.hub.unregister_executor(&executor.id).await;
-        let _ = state
-            .control
-            .set_executor_state(&executor.id, "offline")
-            .await;
-        let _ = state
-            .control
-            .set_binding_state(&binding.session_id, "offline")
-            .await;
-        let _ = forward.await;
-        bail!("executor connection closed during hello ack");
-    }
 
     let result = executor_loop(
         &state,
