@@ -44,9 +44,6 @@ callers own file and process composition.
   executor over an outbound WSS connection. Direct executors run without a
   sandbox; allocated executors can be wrapped in one. Allocators manage
   `ensure`, `sleep`, `stop`, and `destroy` through a script adapter.
-- **Single-user control plane.** Model credentials, sessions, notes, configuration,
-  and executor state live in one UAT process with SQLite. Multi-user isolation,
-  Postgres, and hot-swapping a live executor are not included.
 
 ## Quick start
 
