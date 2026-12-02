@@ -9,6 +9,10 @@ const DOCUMENTS: &[(&str, &str)] = &[
     ),
     ("context.md", include_str!("../../docs/context.md")),
     ("development.md", include_str!("../../docs/development.md")),
+    (
+        "installation.md",
+        include_str!("../../docs/installation.md"),
+    ),
     ("executors.md", include_str!("../../docs/executors.md")),
     ("tools.md", include_str!("../../docs/tools.md")),
     ("release.md", include_str!("../../docs/release.md")),

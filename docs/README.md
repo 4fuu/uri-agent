@@ -5,6 +5,7 @@ working session. This directory owns the detailed behavior.
 
 | Topic | Document |
 | --- | --- |
+| Installation and first verification | [Installation](installation.md) |
 | Tools, code exec, search, notes, MCP, steering | [Tools](tools.md) |
 | Models, credentials, settings, environment variables, MCP config | [Configuration](configuration.md) |
 | Sessions, HTTP API, ACP, resume, compaction | [Sessions and HTTP](sessions.md) |
