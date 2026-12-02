@@ -18,6 +18,28 @@ JavaScript `code_exec`、持久笔记、语义搜索、MCP 模块，以及以文
 > [`legacy/uri-protocol`](https://github.com/4fuu/uri-agent/tree/legacy/uri-protocol)
 > 分支，最后版本为 `2026.1030.0`。
 
+## 核心功能
+
+- **可脚本编排的工具循环。** 传统文件、shell、`grep`、`semantic_search` 和笔记
+  工具保留平铺调用，`code_exec` 将它们与
+  `github.search_issues({ query: "crash" })` 这类原生模块组合起来。
+  `tool_search` 和脚本专用的 `tool_describe` 按需提供签名；只有 `text(...)`、
+  `print` 和返回值会进入模型上下文。
+- **持久会话状态。** SQLite 保存 transcript、笔记、待处理输入、归档状态和冻结的
+  项目上下文。上下文检查点会摘要旧历史，但不会丢弃原始事件记录。
+- **多会话与 steer。** 一个进程可以承载多个独立会话；脚本可以在线会话之间排队或
+  注入 steer 消息，也可以归档或恢复另一个仍打开的会话。
+- **MCP 原生模块。** 配置的服务器成为脚本模块，而不是直接模型工具。UAT 支持
+  资源、prompt、task、订阅、MRTR 输入请求、进度通知和远程服务器 OAuth。
+- **以文本为中心的接入。** CLI、HTTP 和 ACP 都接受文本和图片提示词；`--jsonl`、
+  HTTP 事件路由和 SSE 暴露完整持久化事件，方便 `grep`、`jq` 或其他 Agent 过滤。
+  经过认证的 HTTP 配置 API 还能修改设置、凭据、Agent Environment 和 MCP 服务器。
+- **本地或远程工作区。** 会话可以通过主动 WSS 连接把工作区工具绑定到一个执行器。
+  直接执行器不在沙盒中；分配执行器可以由外部包装进沙盒。分配器通过脚本适配器
+  管理 `ensure`、`sleep`、`stop` 和 `destroy`。
+- **单用户控制面。** 模型凭据、会话、笔记、配置和执行器状态都保存在一个 UAT 进程
+  及其 SQLite 中。暂不提供多用户隔离、Postgres 或在线执行器热替换。
+
 ## 快速开始
 
 1. 通过 [Homebrew、Scoop 或 Linux 安装脚本](docs/installation.md) 安装 UAT。

@@ -19,6 +19,35 @@ callers own file and process composition.
 > [`legacy/uri-protocol`](https://github.com/4fuu/uri-agent/tree/legacy/uri-protocol)
 > branch. Its last version is `2026.1030.0`.
 
+## Features
+
+- **Script-composable tool loop.** Traditional file, shell, `grep`,
+  `semantic_search`, and notes tools stay flat, while `code_exec` combines them
+  with native modules such as
+  `github.search_issues({ query: "crash" })`. `tool_search` and the script-only
+  `tool_describe` expose signatures on demand; only `text(...)`, `print`, and
+  returned values reach the model.
+- **Durable session state.** SQLite preserves transcripts, notes, pending
+  input, archive state, and frozen project context. Context checkpoints summarize
+  older history without discarding the raw event record.
+- **Multiple sessions and steering.** One process can host independent sessions.
+  Scripts can queue or steer messages between online sessions and archive or
+  restore another open session.
+- **MCP as native modules.** Configured servers become script modules instead of
+  direct model tools. UAT supports resources, prompts, tasks, subscriptions,
+  MRTR input requests, progress notifications, and OAuth for remote servers.
+- **Text-first integration.** CLI, HTTP, and ACP accept text and image prompts.
+  `--jsonl`, HTTP event routes, and SSE expose complete persisted events for
+  `grep`, `jq`, or another agent to filter; the authenticated HTTP configuration
+  API can update settings, credentials, Agent Environment, and MCP servers.
+- **Local or remote workspaces.** A session can bind its workspace tools to one
+  executor over an outbound WSS connection. Direct executors run without a
+  sandbox; allocated executors can be wrapped in one. Allocators manage
+  `ensure`, `sleep`, `stop`, and `destroy` through a script adapter.
+- **Single-user control plane.** Model credentials, sessions, notes, configuration,
+  and executor state live in one UAT process with SQLite. Multi-user isolation,
+  Postgres, and hot-swapping a live executor are not included.
+
 ## Quick start
 
 1. Install UAT with [Homebrew, Scoop, or the Linux installer](docs/installation.md).
