@@ -1017,6 +1017,7 @@ mod tests {
     use super::*;
     use crate::config::ConfigManager;
     use crate::model::{ModelBackend, ModelDelta, ModelRequest, ModelResponse};
+    use crate::plugin::ModelTool;
     use crate::session::{EventKind, SessionChoice};
     use async_trait::async_trait;
     use rig::completion::FinishReason;
@@ -1044,7 +1045,7 @@ mod tests {
                         ToolCallId::new("archive-call").unwrap(),
                         ToolFunction::new(
                             "code_exec".into(),
-                            json!({"code": "try { sessions.archive(); } finally { sessions.restore(); text(\"unreachable\"); }"}),
+                            json!({"code": "sessions.archive(); text(\"unreachable\");"}),
                         ),
                     )),
                     AssistantContent::ToolCall(ToolCall::new(
@@ -1492,6 +1493,20 @@ mod tests {
             first.services().runtime.session().clone(),
             state.host.clone(),
         );
+        let restore = crate::builtins::traditional::SessionTool::restore(source.clone());
+        let descriptor = restore.descriptor();
+        assert_eq!(descriptor.parameters["required"], json!(["target"]));
+        let missing_target = restore.execute(&json!({})).await.unwrap_err();
+        assert!(missing_target.to_string().contains("requires `target`"));
+        let self_target = restore
+            .execute(&json!({"target": first_id}))
+            .await
+            .unwrap_err();
+        assert!(
+            self_target
+                .to_string()
+                .contains("cannot restore the current session")
+        );
         let listing = crate::builtins::collaboration::list_participants(&source)
             .await
             .unwrap();
@@ -1525,7 +1540,7 @@ mod tests {
         assert!(state.host.find_active_session("Crane").await.is_err());
 
         let restored: Value = serde_json::from_str(
-            &crate::builtins::collaboration::restore_session(&source, Some(&second_id))
+            &crate::builtins::collaboration::restore_session(&source, &second_id)
                 .await
                 .unwrap(),
         )

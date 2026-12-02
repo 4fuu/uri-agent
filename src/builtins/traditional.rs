@@ -811,11 +811,11 @@ impl ModelTool for SessionTool {
                 json!([]),
             ),
             SessionOperation::Restore => (
-                "Restore an archived session only when the user explicitly asks. The target must be an open session in this process. Restoring preserves its data and resumes pending input.",
+                "Restore another archived session only when the user explicitly asks. The required target must name or identify an open session in this process; the current session cannot be restored. Restoring preserves its data and resumes pending input.",
                 json!({
-                    "target": {"type": "string", "description": "Optional session name or stable session ID. Defaults to the current session."}
+                    "target": {"type": "string", "description": "Required name or stable session ID of another open session in this process."}
                 }),
-                json!([]),
+                json!(["target"]),
             ),
         };
         ModelToolDescriptor {
@@ -876,7 +876,13 @@ impl ModelTool for SessionTool {
                 Ok(ModelToolOutput::new(output).stop_turn(stop_turn))
             }
             SessionOperation::Restore => {
-                collaboration::restore_session(&self.state, arguments.target.as_deref())
+                let target = arguments
+                    .target
+                    .ok_or_else(|| anyhow::anyhow!("sessions.restore requires `target`"))?;
+                if target.trim().is_empty() {
+                    bail!("sessions.restore target cannot be empty");
+                }
+                collaboration::restore_session(&self.state, &target)
                     .await
                     .map(Into::into)
             }

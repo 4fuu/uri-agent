@@ -133,11 +133,12 @@ returns one full signature.
   the script and ends the turn immediately after the tool call; later script
   statements do not run, UAT does not make another model request, and no final
   assistant answer is returned. Another target must be idle.
-- `sessions.restore({ target? })` restores an archived session in the same
-  process. Restoring preserves its transcript, notes, context, and pending
-  input, and resumes pending input. Restoring an already active session is
-  idempotent. Restore is rejected while the archive-terminating turn is still
-  running.
+- `sessions.restore({ target })` restores another archived session in the same
+  process. `target` is required and must be the name or stable ID of another
+  open session; the current session cannot be restored. Restoring preserves its
+  transcript, notes, context, and pending input, and resumes pending input.
+  Restoring an already active session is idempotent. Restore is rejected while
+  the archive-terminating turn is still running.
 
 Archive and restore return JSON values with `session_id`, `archived`, and, for
 restore, `changed`. Both operations append the ordinary `session_archived`
@@ -217,7 +218,7 @@ sessions.list()
 sessions.set_name(args)
 sessions.send(args)
 sessions.archive(args?)
-sessions.restore(args?)
+sessions.restore(args)
 ```
 
 `tool_describe(name)` is a script global only; it is not a direct model tool. It

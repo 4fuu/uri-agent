@@ -90,11 +90,11 @@ pub(crate) async fn archive_session(
     ))
 }
 
-pub(crate) async fn restore_session(
-    state: &CollaborationState,
-    target: Option<&str>,
-) -> Result<String> {
-    let handle = resolve_session_handle(state, target).await?;
+pub(crate) async fn restore_session(state: &CollaborationState, target: &str) -> Result<String> {
+    let handle = resolve_session_handle(state, Some(target)).await?;
+    if handle.session_id() == state.session.id() {
+        bail!("sessions.restore cannot restore the current session; target another session");
+    }
     let session_id = handle.session_id().to_string();
     let changed = handle.is_archived().await;
     if changed {

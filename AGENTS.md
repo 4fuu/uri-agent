@@ -29,7 +29,7 @@ tool_search(query)
 `print` output, and a returned value reach the model. Direct tools keep flat
 names. Script-only tools are native module members: `sessions.list()`,
 `sessions.set_name(args)`, `sessions.send(args)`, `sessions.archive(args?)`,
-`sessions.restore(args?)`, and one module per MCP server such as
+`sessions.restore(args)`, and one module per MCP server such as
 `github.search_issues({ query: "crash" })`. `tool_describe(name)` is available
 only inside `code_exec`; the `mcp` object keeps server and protocol management
 operations.
