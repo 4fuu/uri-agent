@@ -1,11 +1,12 @@
 # Tools
 
 UAT exposes traditional tools by name, `tool_search` for on-demand signatures,
-and a `code_exec` tool for composing them. MCP is available only inside
-`code_exec`. Tool schemas are registered by `src/builtins/` and are the exact
-argument contract.
+and a `code_exec` tool for composing them. Script-only tools are native module
+members called as `module.function(args)`. MCP server tools and the `sessions`
+module are available only inside `code_exec`. Tool schemas are registered by
+`src/builtins/` and are the exact argument contract.
 
-The seven workspace tools can run locally or through a bound remote executor. Routing happens below the model-facing schema, so `code_exec` and direct tool calls keep the same contract. The `session_*` tools are script-only. See [Allocators and executors](executors.md).
+The seven workspace tools can run locally or through a bound remote executor. Routing happens below the model-facing schema, so `code_exec` and direct tool calls keep the same contract. See [Allocators and executors](executors.md).
 
 ## Common rules
 
@@ -99,46 +100,49 @@ survive restarts and context checkpoints. Titles are single-line and bounded.
 per page; pagination returns the next offset. The notes budget is derived from
 the model context window.
 
-## Session tools (`code_exec` only)
+## Session module (`code_exec` only)
 
 ```javascript
-text(session_list());
-text(session_set_name("Crane"));
-text(session_send("Crane", "Review the parser.", "queue"));
-text(session_archive());
-text(session_archive("Crane"));
-text(session_restore("Crane"));
+text(sessions.list());
+text(sessions.set_name({ name: "Crane" }));
+text(sessions.send({ target: "Crane", message: "Review the parser.", delivery: "queue" }));
+text(sessions.archive());
+text(sessions.archive({ target: "Crane" }));
+text(sessions.restore({ target: "Crane" }));
 ```
 
-`session_list`, `session_set_name`, `session_send`, `session_archive`, and
-`session_restore` are registered tools callable only through `code_exec` in the
-standard tool surface. `tool_search` can still return their full schemas.
+The registered `session_*` tools are exposed to scripts as native members of the
+`sessions` module. They are not direct model tools in the standard surface.
+`tool_search("sessions")` lists the members, and `tool_describe("sessions.send")`
+returns one full signature.
 
-- `session_list` shows every online session in the process, including the
+- `sessions.list()` shows every online session in the process, including the
   current session. A session is online when the process holds an open handle for
   it and it is not archived.
-- `session_set_name` assigns a persistent human name to this session. Names are
-  unique among online sessions; conflicts are resolved with a numeric suffix.
-- `session_send` delivers to an online session by name or session ID.
-  `delivery: "queue"` (default) schedules a later turn; `delivery: "steer"`
-  injects at the target's next model boundary. `reply: "requested"` asks for a
-  reply and includes a ready-to-use `session_send` call in the envelope.
-  `in_reply_to` accepts a prior message ID.
-- `session_archive(target?)` archives the current session when `target` is
+- `sessions.set_name({ name })` assigns a persistent human name to this session.
+  Names are unique among online sessions; conflicts are resolved with a numeric
+  suffix.
+- `sessions.send({ target, message, delivery?, reply?, in_reply_to? })` delivers
+  to an online session by name or session ID. `delivery: "queue"` (default)
+  schedules a later turn; `delivery: "steer"` injects at the target's next model
+  boundary. `reply: "requested"` asks for a reply and includes a ready-to-use
+  `sessions.send` call in the envelope. `in_reply_to` accepts a prior message ID.
+- `sessions.archive({ target? })` archives the current session when `target` is
   omitted, or another open session in the same process by name or stable ID.
   Use it only when the user explicitly asks. Archiving the current session stops
   the script and ends the turn immediately after the tool call; later script
   statements do not run, UAT does not make another model request, and no final
   assistant answer is returned. Another target must be idle.
-- `session_restore(target?)` restores an archived session in the same process.
-  Restoring preserves its transcript, notes, context, and pending input, and
-  resumes pending input. Restoring an already active session is idempotent.
-  Restore is rejected while the archive-terminating turn is still running.
+- `sessions.restore({ target? })` restores an archived session in the same
+  process. Restoring preserves its transcript, notes, context, and pending
+  input, and resumes pending input. Restoring an already active session is
+  idempotent. Restore is rejected while the archive-terminating turn is still
+  running.
 
-Archive and restore return JSON text with `session_id`, `archived`, and, for
+Archive and restore return JSON values with `session_id`, `archived`, and, for
 restore, `changed`. Both operations append the ordinary `session_archived`
-event. Archived sessions remain available to `session_restore` while their
-process handle is open, but disappear from `session_list` and reject new
+event. Archived sessions remain available to `sessions.restore` while their
+process handle is open, but disappear from `sessions.list()` and reject new
 messages.
 
 Messages are limited to 32 KiB. Sending to self, archived sessions, and
@@ -161,20 +165,26 @@ use `edit` for one exact replacement.
 
 ```json
 {"query": "read"}
-{"query": "mcp"}
-{"query": "mcp.github.search_issues"}
+{"query": "sessions"}
+{"query": "github.search_issues"}
 {"query": ""}
 ```
 
-An exact name returns its description, call form, and JSON schema. A module
-name lists its functions. Keywords match tool names first and descriptions
-second, returning at most ten signatures. An empty string lists every module.
-Unknown names return the available names for that module, or the module index.
+An exact tool or `module.function` name returns its description, TypeScript-style
+signature, declared output schema inside the MCP result envelope when available,
+and examples. A module name lists its functions. Keywords match call names first
+and descriptions second, returning at most ten compact signatures. An empty
+string lists every script module and its members. Unknown names return the
+available names for that module, or the module index.
 
-The catalog contains registered tools even when the session's direct-tool
-selection hides them. MCP server tools appear as script calls such as
-`mcp.call_tool("github", "search_issues", arguments)`. Direct calls and the
-`code_exec` global `tool_search(query)` return the same text.
+The catalog is frozen when the session opens. It contains registered tools even
+when the session's direct-tool selection hides them, so the system prompt,
+`tool_search`, `tool_describe`, and generated script functions all describe the
+same callable surface. MCP server tools appear as native calls such as
+`github.search_issues({ query: "crash" })`; original MCP names remain accepted
+by lookup even when punctuation is normalized to underscores in JavaScript.
+Direct calls and the `code_exec` global `tool_search(query)` return the same
+text.
 
 ## `code_exec`
 
@@ -182,38 +192,55 @@ selection hides them. MCP server tools appear as script calls such as
 {"code": "const result = grep(\"TODO\"); text(result);"}
 ```
 
-Runs a JavaScript script against the same tool registry. Available functions:
+Runs a JavaScript script against the same tool registry. Direct tools keep their
+flat names and positional arguments. Script-only tools are native module members
+that take one argument object. Available functions:
 
 ```text
 text(value)
 print(value)
 tool_search(query)
-tool(name, arguments)
-bash(command)
-read(path)
+tool_describe(name)
+bash(command, cwd?, timeout_ms?)
+read(path, offset?, limit?)
 write(path, content)
 edit(path, old_text, new_text)
-grep(query)
-semantic_search(query)
+grep(query, root?, glob?, limit?)
+semantic_search(query, root?, glob?, limit?)
 notes_list()
-notes_read(id)
+notes_read(id, offset?, limit?)
 notes_add(title, content)
 notes_replace(id, title, content)
 notes_delete(id)
-session_list()
-session_set_name(name)
-session_send(target, message, delivery?, reply?, in_reply_to?)
-session_archive(target?)
-session_restore(target?)
 apply_patch(patch)
+sessions.list()
+sessions.set_name(args)
+sessions.send(args)
+sessions.archive(args?)
+sessions.restore(args?)
 ```
 
-Inside `code_exec`, the `mcp` object exposes:
+`tool_describe(name)` is a script global only; it is not a direct model tool. It
+returns the same full signature as an exact `tool_search(name)` lookup.
+
+Each configured MCP server becomes a module named after the server. Use
+`tool_search("github")` to list its functions and `tool_describe` for one
+signature. Server and tool names that are not valid JavaScript identifiers are
+normalized to underscores; lookup still accepts the original MCP names.
+
+```js
+const servers = mcp.list_servers();
+const signature = tool_describe("github.search_issues");
+const result = github.search_issues({ query: "crash" });
+text(signature);
+text(JSON.stringify(result));
+```
+
+The `mcp` object retains management and protocol operations:
 
 ```text
 mcp.list_servers()
 mcp.list_tools(server)
-mcp.call_tool(server, tool, arguments)
 mcp.retry_tool(server, tool, arguments, inputResponses, requestState)
 mcp.list_resources(server)
 mcp.list_resource_templates(server)
@@ -233,16 +260,10 @@ mcp.notifications(server)
 mcp.describe_server(server)
 ```
 
-```js
-const servers = mcp.list_servers();
-const tools = mcp.list_tools("github");
-const result = mcp.call_tool("github", "search_issues", {query:"crash"});
-text(JSON.stringify(result));
-```
-
-`text(result)` prints JavaScript's default object string. Call
-`text(JSON.stringify(result))` when another script or `grep` must read the output
-as JSON. `JSON.stringify` keeps nested objects and arrays.
+There is no generic `mcp.call_tool`; call the server's native module function.
+`text(value)` renders objects and arrays as JSON text, so another script or
+`grep` can read the output directly. Use `JSON.stringify(value)` when the script
+needs a JSON string value for further processing.
 
 MCP calls return structured JSON values with `untrusted: true`. Tool, resource,
 and prompt calls preserve the server's raw `complete`, `input_required`, or

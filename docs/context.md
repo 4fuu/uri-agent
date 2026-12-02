@@ -28,8 +28,11 @@ notes_replace, notes_delete, apply_patch, code_exec, tool_search
 
 Tool definitions are part of every request and therefore part of the measured
 context. Adding tools is not free. Prefer extending `code_exec` or an MCP server
-over adding another always-visible tool. MCP and the `session_*` tools remain
-script-only.
+over adding another always-visible tool. MCP server tools and the `sessions`
+module remain script-only and appear as native `module.function(args)` calls.
+The system prompt lists script modules without their members; `tool_search` and
+the script-only `tool_describe` global read the same frozen catalog used to
+generate those functions.
 
 ## Notes
 

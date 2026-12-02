@@ -97,12 +97,76 @@ pub trait ModelTool: Send + Sync {
 }
 
 #[derive(Clone, Debug)]
+pub enum ToolCatalogCall {
+    Builtin {
+        tool: String,
+        call: String,
+    },
+    McpTool {
+        server: String,
+        tool: String,
+        call: String,
+    },
+    McpOperation {
+        call: String,
+    },
+}
+
+impl ToolCatalogCall {
+    pub fn call(&self) -> &str {
+        match self {
+            Self::Builtin { call, .. }
+            | Self::McpTool { call, .. }
+            | Self::McpOperation { call } => call,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ToolCatalogEntry {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    pub output_schema: Option<Value>,
     pub module: String,
-    pub invocation: Option<String>,
+    pub module_description: String,
+    pub examples: Vec<String>,
+    pub script_only: bool,
+    pub call: ToolCatalogCall,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolCatalogModule {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToolCatalog {
+    pub entries: Vec<ToolCatalogEntry>,
+}
+
+impl ToolCatalog {
+    pub fn new(mut entries: Vec<ToolCatalogEntry>) -> Self {
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries.dedup_by(|left, right| left.name == right.name);
+        Self { entries }
+    }
+
+    pub fn script_modules(&self) -> Vec<ToolCatalogModule> {
+        let mut modules = BTreeMap::<String, String>::new();
+        for entry in &self.entries {
+            if entry.script_only {
+                modules
+                    .entry(entry.module.clone())
+                    .or_insert_with(|| entry.module_description.clone());
+            }
+        }
+        modules
+            .into_iter()
+            .map(|(name, description)| ToolCatalogModule { name, description })
+            .collect()
+    }
 }
 
 #[async_trait]
@@ -166,13 +230,7 @@ impl ModelToolRegistry {
             })
             .map(|tool| {
                 let descriptor = tool.descriptor();
-                ToolCatalogEntry {
-                    name: descriptor.name,
-                    description: descriptor.description,
-                    parameters: descriptor.parameters,
-                    module: "tools".to_string(),
-                    invocation: None,
-                }
+                builtin_catalog_entry(descriptor)
             })
             .collect::<Vec<_>>();
         for source in &self.catalog_sources {
@@ -181,6 +239,10 @@ impl ModelToolRegistry {
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         entries.dedup_by(|left, right| left.name == right.name);
         Ok(entries)
+    }
+
+    pub async fn catalog(&self) -> Result<ToolCatalog> {
+        Ok(ToolCatalog::new(self.catalog_entries().await?))
     }
 
     pub fn select(&self, names: Option<&[String]>) -> Result<()> {
@@ -315,6 +377,71 @@ impl ModelToolRegistry {
             .try_with(Clone::clone)
             .unwrap_or_else(|_| CancellationToken::new());
         tool.execute_cancellable(arguments, &cancel).await
+    }
+}
+
+fn builtin_catalog_entry(descriptor: ModelToolDescriptor) -> ToolCatalogEntry {
+    let session = match descriptor.name.as_str() {
+        "session_list" => Some(("list", vec!["sessions.list()".to_string()])),
+        "session_set_name" => Some((
+            "set_name",
+            vec!["sessions.set_name({ name: \"Crane\" })".to_string()],
+        )),
+        "session_send" => Some((
+            "send",
+            vec![
+                "sessions.send({ target: \"Crane\", message: \"Review the parser.\", delivery: \"queue\" })"
+                    .to_string(),
+            ],
+        )),
+        "session_archive" => Some((
+            "archive",
+            vec![
+                "sessions.archive()".to_string(),
+                "sessions.archive({ target: \"Crane\" })".to_string(),
+            ],
+        )),
+        "session_restore" => Some((
+            "restore",
+            vec!["sessions.restore({ target: \"Crane\" })".to_string()],
+        )),
+        _ => None,
+    };
+    let (module, module_description, script_only, call, examples) =
+        if let Some((member, examples)) = session {
+            let call = format!("sessions.{member}");
+            (
+                "sessions".to_string(),
+                "List, name, message, archive, and restore sessions in this process.".to_string(),
+                true,
+                ToolCatalogCall::Builtin {
+                    tool: descriptor.name.clone(),
+                    call: call.clone(),
+                },
+                examples,
+            )
+        } else {
+            (
+                "tools".to_string(),
+                String::new(),
+                false,
+                ToolCatalogCall::Builtin {
+                    tool: descriptor.name.clone(),
+                    call: descriptor.name.clone(),
+                },
+                Vec::new(),
+            )
+        };
+    ToolCatalogEntry {
+        name: call.call().to_string(),
+        description: descriptor.description,
+        parameters: descriptor.parameters,
+        output_schema: None,
+        module,
+        module_description,
+        examples,
+        script_only,
+        call,
     }
 }
 

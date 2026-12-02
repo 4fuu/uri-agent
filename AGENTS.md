@@ -20,17 +20,19 @@ notes_read(id, offset?, limit?)
 notes_add(title, content)
 notes_replace(id, title, content)
 notes_delete(id)
-session_list()
-session_set_name(name)
-session_send(target, message, delivery?, reply?, in_reply_to?)
 apply_patch(patch)
 code_exec(code)
 tool_search(query)
 ```
 
 `code_exec` runs JavaScript against the same tool registry; only `text(...)`,
-`print` output, and a returned value reach the model. MCP is available inside
-`code_exec` through the `mcp` object.
+`print` output, and a returned value reach the model. Direct tools keep flat
+names. Script-only tools are native module members: `sessions.list()`,
+`sessions.set_name(args)`, `sessions.send(args)`, `sessions.archive(args?)`,
+`sessions.restore(args?)`, and one module per MCP server such as
+`github.search_issues({ query: "crash" })`. `tool_describe(name)` is available
+only inside `code_exec`; the `mcp` object keeps server and protocol management
+operations.
 
 UAT exposes these entry modes:
 

@@ -1044,7 +1044,7 @@ mod tests {
                         ToolCallId::new("archive-call").unwrap(),
                         ToolFunction::new(
                             "code_exec".into(),
-                            json!({"code": "try { session_archive(); } finally { session_restore(); text(\"unreachable\"); }"}),
+                            json!({"code": "try { sessions.archive(); } finally { sessions.restore(); text(\"unreachable\"); }"}),
                         ),
                     )),
                     AssistantContent::ToolCall(ToolCall::new(

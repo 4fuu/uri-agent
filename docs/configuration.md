@@ -169,8 +169,10 @@ For Streamable HTTP servers, headers may reference Agent Environment with
 in MCP config are rejected.
 
 Edit these files directly or use the HTTP configuration API below. MCP is
-script-only inside `code_exec`; its `mcp` object lists and calls configured
-servers. Change server configuration in these files or through the HTTP API.
+script-only inside `code_exec`; each configured server becomes a native module
+such as `github.search_issues({ query: "crash" })`, while the `mcp` object keeps
+server and protocol management operations. Change server configuration in these
+files or through the HTTP API.
 
 ### OAuth for remote MCP servers
 

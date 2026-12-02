@@ -108,14 +108,14 @@ UAT 只向模型暴露少量工具：
 | `notes_replace` | 替换持久会话笔记 |
 | `notes_delete` | 删除持久会话笔记 |
 | `apply_patch` | 应用一个事务性的多文件 Codex 风格 patch |
-| `code_exec` | 运行 JavaScript 脚本，在脚本内调用其他工具和脚本专用的 `mcp` 对象 |
-| `tool_search` | 按名称、模块或关键词查询工具与 MCP 的完整签名 |
+| `code_exec` | 运行 JavaScript 脚本，在脚本内调用直接工具和原生脚本模块 |
+| `tool_search` | 按名称、模块或关键词查询工具与模块的完整签名 |
 
 `code_exec` 的中间工具输出留在脚本内。只有传给 `text(...)`、`print` 的值或
-非空返回值进入模型上下文。`session_*` 工具同样只在脚本内可用：
-`session_list()`、`session_set_name(name)`、
-`session_send(target, message, delivery?, reply?, in_reply_to?)`、
-`session_archive(target?)` 和 `session_restore(target?)`。
+非空返回值进入模型上下文。直接工具保留平铺名称，例如 `read("src/main.rs")`；
+脚本专用工具使用原生模块调用，例如 `sessions.list()` 或
+`github.search_issues({ query: "crash" })`。用 `tool_search(query)` 查签名，在
+脚本内用 `tool_describe("module.function")` 查看单个完整签名。
 
 ```js
 const files = grep("TODO");
@@ -210,18 +210,19 @@ uat --cwd /path/to/project acp
 后可以恢复待处理输入；接近模型上限时用摘要做上下文检查点。`notes_*` 工具是
 持久工作记录，`grep` 和 `semantic_search` 面向当前工作区。
 
-`session_list`、`session_set_name` 和 `session_send` 在 `code_exec` 内协调
-同一进程的在线会话。`session_send` 使用 `delivery: "steer"` 在目标的下一个
+`sessions.list`、`sessions.set_name` 和 `sessions.send` 在 `code_exec` 内协调
+同一进程的在线会话。`sessions.send` 使用 `delivery: "steer"` 在目标的下一个
 模型边界注入，使用 `delivery: "queue"` 安排到后续 turn。发送成功只代表目标
 持久接收了消息，不代表任务已经完成。
 
-只有用户明确要求时才使用 `session_archive(target?)`。它可以归档当前会话，
-或同一进程内的另一个空闲会话。归档当前会话后，脚本立即停止，UAT 在工具
-调用结束时结束 turn，不再请求模型，也不返回最终答案。`session_restore(target?)`
-恢复当前进程内仍打开的已归档会话，并继续处理其待处理输入。
+只有用户明确要求时才使用 `sessions.archive({ target? })`。它可以归档当前
+会话，或同一进程内的另一个空闲会话。归档当前会话后，脚本立即停止，UAT 在
+工具调用结束时结束 turn，不再请求模型，也不返回最终答案。
+`sessions.restore({ target? })` 恢复当前进程内仍打开的已归档会话，并继续处理
+其待处理输入。
 
 已归档会话保留上下文、笔记、事件和待处理输入，但不会出现在会话工具中，也
-拒绝 HTTP 消息。归档状态跨重启保留，通过 HTTP 归档接口或 `session_restore`
+拒绝 HTTP 消息。归档状态跨重启保留，通过 HTTP 归档接口或 `sessions.restore`
 修改。
 
 ## MCP
@@ -242,19 +243,23 @@ uat --cwd /path/to/project acp
 }
 ```
 
-MCP 只能在 `code_exec` 内通过 `mcp` 对象调用：
+每个 MCP 服务器在 `code_exec` 内成为一个原生模块：
 
 ```js
-const servers = mcp.list_servers();
-const tools = mcp.list_tools("github");
-const result = mcp.call_tool("github", "search_issues", {query:"crash"});
+const signature = tool_describe("github.search_issues");
+const result = github.search_issues({ query: "crash" });
+text(signature);
 text(JSON.stringify(result));
 ```
 
+用 `tool_search("github")` 列出该服务器的函数。`mcp` 对象保留服务器和协议
+管理操作，例如 `mcp.list_servers()`、`mcp.list_tools("github")`、任务处理、
+订阅和 MRTR 重试；不再提供通用的 `mcp.call_tool`。
+
 MCP 结果是带有 `untrusted: true` 的结构化 JSON 值。工具、资源和 prompt 调用
 保留原始的 `complete`、`input_required` 或 `task` 响应；MRTR 重试、任务轮询/
-取消、订阅和通知消费都由脚本控制。`tool_search("mcp")` 会列出可用操作。需要
-给其他脚本或 `grep` 读取 JSON 时，使用 `JSON.stringify(result)`。
+取消、订阅和通知消费都由脚本控制。需要给其他脚本或 `grep` 读取 JSON 时，
+使用 `JSON.stringify(result)`。
 
 远程 Streamable HTTP 服务器可添加 `"oauth": {}` 启用 OAuth 2.1。运行
 `uat mcp auth <server>` 完成 PKCE 浏览器授权；凭据以仅所有者可读的权限保存在

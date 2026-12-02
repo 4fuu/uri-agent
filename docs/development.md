@@ -74,6 +74,12 @@ enters model history only if the script returns it. `code_exec` calls the same
 registry through internal dispatch, so a tool cannot behave differently in a
 script. MCP is registered but excluded from the direct model tool selection.
 
+Each session freezes one `ToolCatalog` before registering `code_exec` and
+`tool_search`. The prompt's module index, signature lookups, generated JavaScript
+wrappers, and MCP dispatch all read that snapshot. Direct tools keep flat
+positional functions; script-only tools become native `module.function(args)`
+members. `tool_describe` is a script global, not a registry tool.
+
 A user prompt is an ordered `AgentPrompt` of `PromptContent::Text` and
 `PromptContent::Image`. CLI `--image`, HTTP `content`, and ACP image blocks all
 convert to the same model-level `UserContent::Image`; callers send inline base64
@@ -82,8 +88,8 @@ the active model does not advertise image input.
 
 ## Invariants
 
-- `notes_*`, `session_*`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools. Each direct tool has one action; `code_exec` exposes the same names as JavaScript functions.
-- `tool_search` reads the registry catalog independently of direct-tool selection; MCP and `session_*` stay script-only in the standard surface.
+- `notes_*`, `session_*`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools. Each direct tool has one action; `code_exec` exposes direct tools as flat JavaScript functions and script-only tools as native module members.
+- `tool_search` and `tool_describe` read the session's frozen catalog independently of direct-tool selection; MCP server tools and `session_*` stay script-only in the standard surface.
 - The model returns text; answer files and process composition belong to callers.
 - Event APIs expose complete persisted events and live updates. Field selection
   and filtering belong to callers, not the runtime.
@@ -149,8 +155,8 @@ see extra runnable providers.
 - Put behavior in its owning module; do not add a wrapper when the existing
   source of truth can change.
 - Keep the tool surface small. Prefer `code_exec` composition or an MCP server
-  over a new always-visible tool. MCP and `session_*` must remain script-only in
-  the standard surface.
+  over a new always-visible tool. MCP server tools and `session_*` must remain
+  script-only in the standard surface and use native module calls.
 - Update the owning document for domain behavior and both root READMEs for
   public setup or top-level behavior.
 - Do not commit credentials, session databases, generated run files, `.uat/`,

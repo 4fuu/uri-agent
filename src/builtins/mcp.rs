@@ -8,8 +8,8 @@ pub(crate) use config::{GLOBAL_CONFIG, McpConfigStore, PROJECT_CONFIG};
 pub use oauth::authorize as authorize_oauth;
 
 use crate::plugin::{
-    ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost, ToolCatalogEntry,
-    ToolCatalogSource,
+    ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost, ToolCatalogCall,
+    ToolCatalogEntry, ToolCatalogSource,
 };
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -451,9 +451,14 @@ fn catalog_entry(
     ToolCatalogEntry {
         name: name.to_string(),
         module: module.to_string(),
+        module_description:
+            "Manage MCP resources, prompts, tasks, subscriptions, and server metadata.".to_string(),
         description: description.to_string(),
         parameters,
-        invocation: Some(invocation),
+        output_schema: None,
+        examples: Vec::new(),
+        script_only: true,
+        call: ToolCatalogCall::McpOperation { call: invocation },
     }
 }
 
@@ -476,13 +481,6 @@ fn generic_catalog_entries() -> Vec<ToolCatalogEntry> {
             "List the tools exposed by one MCP server.",
             json!({"type": "object", "properties": {"server": {"type": "string"}}, "required": ["server"], "additionalProperties": false}),
             "mcp.list_tools(server)".to_string(),
-        ),
-        catalog_entry(
-            "mcp.call_tool",
-            "mcp",
-            "Call one MCP tool and return its complete JSON result, including task or input-required responses.",
-            json!({"type": "object", "properties": {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object", "additionalProperties": true}}, "required": ["server", "tool", "arguments"], "additionalProperties": false}),
-            "mcp.call_tool(server, tool, arguments)".to_string(),
         ),
         catalog_entry(
             "mcp.list_resources",
@@ -617,22 +615,40 @@ impl ToolCatalogSource for McpRuntime {
             .into_values()
             .filter(|server| server.parse().is_ok_and(|config| config.enabled))
             .collect::<Vec<_>>();
-        let discovered =
-            futures_util::future::join_all(servers.iter().map(|server| async move {
-                (server.name.clone(), self.server_catalog(server).await)
-            }))
-            .await;
+        let discovered = futures_util::future::join_all(servers.iter().map(|server| async move {
+            let description = server
+                .parse()
+                .map(|config| config.description)
+                .unwrap_or_default();
+            (
+                server.name.clone(),
+                description,
+                self.server_catalog(server).await,
+            )
+        }))
+        .await;
         let mut entries = generic_catalog_entries();
-        for (name, result) in discovered {
+        for (name, description, result) in discovered {
             match result {
                 Ok(mut server_entries) => entries.append(&mut server_entries),
-                Err(error) => entries.push(catalog_entry(
-                    &format!("mcp.{name}"),
-                    &format!("mcp.{name}"),
-                    &format!("MCP server is unavailable: {error:#}. Use mcp.list_tools({name:?}) to retry discovery."),
-                    empty_schema(),
-                    format!("mcp.list_tools({name:?})"),
-                )),
+                Err(error) => {
+                    let module = codemode_identifier(&name);
+                    entries.push(ToolCatalogEntry {
+                        name: module.clone(),
+                        module: module.clone(),
+                        module_description: description,
+                        description: format!(
+                            "MCP server is unavailable: {error:#}. Use mcp.list_tools({name:?}) to retry discovery."
+                        ),
+                        parameters: empty_schema(),
+                        output_schema: None,
+                        examples: Vec::new(),
+                        script_only: true,
+                        call: ToolCatalogCall::McpOperation {
+                            call: format!("mcp.list_tools({name:?})"),
+                        },
+                    });
+                }
             }
         }
         Ok(entries)
@@ -641,25 +657,101 @@ impl ToolCatalogSource for McpRuntime {
 
 impl McpRuntime {
     async fn server_catalog(&self, server: &EffectiveServer) -> Result<Vec<ToolCatalogEntry>> {
-        server.parse()?;
+        let config = server.parse()?;
         let connection = self.connection(&server.name).await?;
         let tools = connection.peer.list_all_tools().await?;
-        Ok(tools
-            .into_iter()
-            .map(|tool| {
-                let schema = Value::Object(tool.input_schema.as_ref().clone());
-                catalog_entry(
-                    &format!("mcp.{}.{}", server.name, tool.name),
-                    &format!("mcp.{}", server.name),
-                    tool.description.as_deref().unwrap_or("MCP tool."),
-                    schema,
-                    format!(
-                        "mcp.call_tool({:?}, {:?}, arguments)",
-                        server.name, tool.name
-                    ),
-                )
-            })
-            .collect())
+        let module = codemode_identifier(&server.name);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut entries = Vec::new();
+        for tool in tools {
+            let member = codemode_identifier(&tool.name);
+            if !seen.insert(member.clone()) {
+                continue;
+            }
+            let call = format!("{module}.{member}");
+            let schema = Value::Object(tool.input_schema.as_ref().clone());
+            entries.push(ToolCatalogEntry {
+                name: call.clone(),
+                description: tool
+                    .description
+                    .map(String::from)
+                    .unwrap_or_else(|| "MCP tool.".to_string()),
+                parameters: schema.clone(),
+                output_schema: tool
+                    .output_schema
+                    .as_ref()
+                    .map(|schema| Value::Object(schema.as_ref().clone())),
+                module: module.clone(),
+                module_description: config.description.clone(),
+                examples: vec![format!("{call}({})", example_arguments(&schema))],
+                script_only: true,
+                call: ToolCatalogCall::McpTool {
+                    server: server.name.clone(),
+                    tool: tool.name.to_string(),
+                    call,
+                },
+            });
+        }
+        Ok(entries)
+    }
+}
+
+fn codemode_identifier(value: &str) -> String {
+    let mut identifier = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if identifier.is_empty() {
+        identifier.push_str("tool");
+    } else if identifier
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        identifier.insert(0, '_');
+    }
+    identifier
+}
+
+fn example_arguments(schema: &Value) -> String {
+    let required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let mut example = serde_json::Map::new();
+    for name in required.iter().filter_map(Value::as_str) {
+        let property = properties.and_then(|properties| properties.get(name));
+        example.insert(name.to_string(), example_value(property));
+    }
+    serde_json::to_string(&Value::Object(example)).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn example_value(schema: Option<&Value>) -> Value {
+    let Some(schema) = schema else {
+        return Value::Null;
+    };
+    if let Some(value) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+    {
+        return value.clone();
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") => Value::String("...".to_string()),
+        Some("number") | Some("integer") => Value::from(0),
+        Some("boolean") => Value::Bool(false),
+        Some("array") => Value::Array(Vec::new()),
+        Some("object") => Value::Object(serde_json::Map::new()),
+        _ => Value::Null,
     }
 }
 

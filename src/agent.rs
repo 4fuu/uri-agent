@@ -7,8 +7,8 @@ use crate::catalog::ThinkingLevel;
 use crate::config::AgentEnvironment;
 use crate::config::ConfigManager;
 use crate::model::configured_backend;
-use crate::plugin::{ModelToolRegistry, PluginHost, PluginRegistry};
-use crate::prompts::PromptEntry;
+use crate::plugin::{ModelToolRegistry, PluginHost, PluginRegistry, ToolCatalog};
+use crate::prompts::{PromptEntry, PromptModule};
 use crate::remote::ControlPlane;
 use crate::remote::tools::{RemoteTool, WORKSPACE_TOOLS};
 use crate::runtime::{AgentRuntime, RuntimeInitializer};
@@ -883,13 +883,13 @@ impl AgentHost {
         model_tools.register(crate::builtins::traditional::NotesTool::delete(
             context_state.clone(),
         ))?;
-        let code_exec = crate::builtins::traditional::CodeExecTool::new();
+        let catalog = Arc::new(model_tools.catalog().await?);
+        let code_exec = crate::builtins::traditional::CodeExecTool::new(catalog.clone());
         model_tools.register(code_exec.clone())?;
-        let tool_search = crate::builtins::tool_search::ToolSearchTool::new();
+        let tool_search = crate::builtins::tool_search::ToolSearchTool::new(catalog.clone());
         model_tools.register(tool_search.clone())?;
         let model_tools = Arc::new(model_tools);
         code_exec.bind(Arc::downgrade(&model_tools));
-        tool_search.bind(Arc::downgrade(&model_tools));
         let plugins = Arc::new(plugins);
 
         let mut startup_notices = startup_notices;
@@ -910,6 +910,7 @@ impl AgentHost {
             session: session.clone(),
             plugins: plugins.clone(),
             model_tools: model_tools.clone(),
+            catalog,
             startup_notices,
         });
         let runtime = Arc::new(AgentRuntime::new_deferred_with_context(
@@ -943,6 +944,7 @@ struct AgentInitializer {
     session: Session,
     plugins: Arc<PluginRegistry>,
     model_tools: Arc<ModelToolRegistry>,
+    catalog: Arc<ToolCatalog>,
     startup_notices: Vec<String>,
 }
 
@@ -957,8 +959,17 @@ impl AgentInitializer {
                 description: descriptor.description,
             })
             .collect::<Vec<_>>();
+        let modules = self
+            .catalog
+            .script_modules()
+            .into_iter()
+            .map(|module| PromptModule {
+                name: module.name,
+                description: module.description,
+            })
+            .collect::<Vec<_>>();
         let fragments = self.plugins.system_prompt_fragments()?;
-        let generated = crate::prompts::simple_system_prompt(&tools, &fragments);
+        let generated = crate::prompts::simple_system_prompt(&tools, &modules, &fragments);
         match &spec.system_prompt {
             SystemPromptSelection::Inherit => Ok(generated),
             SystemPromptSelection::Append(fragment) => {

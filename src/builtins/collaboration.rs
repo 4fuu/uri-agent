@@ -367,12 +367,16 @@ fn collaboration_envelope(
             "in_reply_to".to_string(),
             serde_json::Value::from(message_id),
         );
-        let step = serde_json::json!({"name": "session_send", "arguments": arguments});
+        let call = format!(
+            "sessions.send({})",
+            serde_json::to_string(&serde_json::Value::Object(arguments))
+                .unwrap_or_else(|_| "{}".to_string())
+        );
         output.push_str("  <reply requested=\"true\">\n");
         let _ = writeln!(
             output,
             "    <tool_call>{}</tool_call>",
-            xml_escape_text(&step.to_string())
+            xml_escape_text(&call)
         );
         output.push_str("  </reply>\n");
     }
@@ -397,4 +401,25 @@ fn xml_escape(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_envelope_uses_the_native_session_module() {
+        let envelope = collaboration_envelope(
+            "session-source",
+            Some("Crane"),
+            "message-1",
+            Delivery::Queue,
+            true,
+            None,
+            "Review the parser.",
+        );
+        assert!(envelope.contains("<tool_call>sessions.send({"));
+        assert!(envelope.contains("\"target\":\"session-source\""));
+        assert!(!envelope.contains("\"name\":\"session_send\""));
+    }
 }

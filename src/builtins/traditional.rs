@@ -1,11 +1,12 @@
 use super::collaboration::{self, CollaborationState};
 use super::context::{self, ContextState};
 use super::grep;
+use super::tool_search::describe_catalog;
 use super::{EditableText, atomic_write, normalize_line_endings, resolve_path};
 use crate::config::display_path;
 use crate::plugin::{
     ModelTool, ModelToolDescriptor, ModelToolOutput, ModelToolRegistry, Plugin, PluginDownloads,
-    PluginHost,
+    PluginHost, ToolCatalog, ToolCatalogCall,
 };
 use crate::process::ProcessTree;
 use crate::retrieval::SearchMode;
@@ -709,6 +710,16 @@ impl SessionOperation {
             Self::Restore => "session_restore",
         }
     }
+
+    fn module_call(self) -> &'static str {
+        match self {
+            Self::Send => "sessions.send",
+            Self::List => "sessions.list",
+            Self::Name => "sessions.set_name",
+            Self::Archive => "sessions.archive",
+            Self::Restore => "sessions.restore",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -821,7 +832,7 @@ impl ModelTool for SessionTool {
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
         let arguments: SessionArguments = serde_json::from_value(arguments.clone())
-            .with_context(|| format!("invalid {} tool arguments", self.op.name()))?;
+            .with_context(|| format!("invalid {} arguments", self.op.module_call()))?;
         match self.op {
             SessionOperation::List => collaboration::list_participants(&self.state)
                 .await
@@ -829,7 +840,7 @@ impl ModelTool for SessionTool {
             SessionOperation::Name => {
                 let name = arguments
                     .name
-                    .ok_or_else(|| anyhow::anyhow!("session_set_name requires `name`"))?;
+                    .ok_or_else(|| anyhow::anyhow!("sessions.set_name requires `name`"))?;
                 if name.trim().is_empty() {
                     bail!("session name cannot be empty");
                 }
@@ -840,12 +851,12 @@ impl ModelTool for SessionTool {
             SessionOperation::Send => {
                 let target = arguments
                     .target
-                    .ok_or_else(|| anyhow::anyhow!("session_send requires `target`"))?;
+                    .ok_or_else(|| anyhow::anyhow!("sessions.send requires `target`"))?;
                 let message = arguments
                     .message
-                    .ok_or_else(|| anyhow::anyhow!("session_send requires `message`"))?;
+                    .ok_or_else(|| anyhow::anyhow!("sessions.send requires `message`"))?;
                 if target.trim().is_empty() {
-                    bail!("session_send target cannot be empty");
+                    bail!("sessions.send target cannot be empty");
                 }
                 collaboration::send_tool_message(
                     &self.state,
@@ -879,12 +890,14 @@ impl ModelTool for SessionTool {
 #[derive(Clone)]
 pub(crate) struct CodeExecTool {
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    catalog: Arc<ToolCatalog>,
 }
 
 impl CodeExecTool {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(catalog: Arc<ToolCatalog>) -> Self {
         Self {
             tools: Arc::new(OnceLock::new()),
+            catalog,
         }
     }
 
@@ -904,7 +917,7 @@ impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "code_exec".to_string(),
-            description: "Run a JavaScript script that calls the other tools. Use `tool_search(query)` to look up signatures, `bash(\"command\")`, `read(\"path\")`, `write(path, content)`, `edit(path, old, new)`, `grep(\"query\")`, `semantic_search(\"query\")`, `notes_list()`, `notes_read(id)`, `notes_add(title, content)`, `notes_replace(id, title, content)`, `notes_delete(id)`, `session_list()`, `session_set_name(name)`, `session_send(target, message, delivery?, reply?, in_reply_to?)`, `session_archive(target?)`, `session_restore(target?)`, `apply_patch(patch)`, or `tool(name, arguments)`. MCP is script-only through the `mcp` object; use `tool_search(\"mcp\")` to discover operations. Calls return raw `complete`, `input_required`, or `task` responses; scripts control MRTR retries, task polling/cancellation, subscriptions, and notification draining. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
+            description: "Run a JavaScript script that composes tool calls. Direct tools are called by name, such as `read(\"path\")` or `bash(\"command\")`. Script-only functions are native module members, such as `github.search_issues({ query: \"crash\" })` or `sessions.list()`. Use `tool_search(query)` before calling a function you do not know; use `tool_describe(\"module.function\")` inside the script for one exact signature. MCP management operations remain under the `mcp` object. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -932,6 +945,7 @@ impl ModelTool for CodeExecTool {
         register_code_exec_functions(
             &mut context,
             self.tools.clone(),
+            self.catalog.clone(),
             sink.clone(),
             stop_output.clone(),
         )
@@ -979,6 +993,7 @@ impl ModelTool for CodeExecTool {
 enum JsArgKind {
     String,
     OptionalString,
+    OptionalNumber,
     Json,
 }
 
@@ -1003,12 +1018,20 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     DirectFunction {
         js_name: "bash",
         tool_name: "bash",
-        args: &[("command", JsArgKind::String)],
+        args: &[
+            ("command", JsArgKind::String),
+            ("cwd", JsArgKind::OptionalString),
+            ("timeout_ms", JsArgKind::OptionalNumber),
+        ],
     },
     DirectFunction {
         js_name: "read",
         tool_name: "read",
-        args: &[("path", JsArgKind::String)],
+        args: &[
+            ("path", JsArgKind::String),
+            ("offset", JsArgKind::OptionalNumber),
+            ("limit", JsArgKind::OptionalNumber),
+        ],
     },
     DirectFunction {
         js_name: "write",
@@ -1027,12 +1050,22 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     DirectFunction {
         js_name: "grep",
         tool_name: "grep",
-        args: &[("query", JsArgKind::String)],
+        args: &[
+            ("query", JsArgKind::String),
+            ("root", JsArgKind::OptionalString),
+            ("glob", JsArgKind::OptionalString),
+            ("limit", JsArgKind::OptionalNumber),
+        ],
     },
     DirectFunction {
         js_name: "semantic_search",
         tool_name: "semantic_search",
-        args: &[("query", JsArgKind::String)],
+        args: &[
+            ("query", JsArgKind::String),
+            ("root", JsArgKind::OptionalString),
+            ("glob", JsArgKind::OptionalString),
+            ("limit", JsArgKind::OptionalNumber),
+        ],
     },
     DirectFunction {
         js_name: "notes_list",
@@ -1042,7 +1075,11 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     DirectFunction {
         js_name: "notes_read",
         tool_name: "notes_read",
-        args: &[("id", JsArgKind::String)],
+        args: &[
+            ("id", JsArgKind::String),
+            ("offset", JsArgKind::OptionalNumber),
+            ("limit", JsArgKind::OptionalNumber),
+        ],
     },
     DirectFunction {
         js_name: "notes_add",
@@ -1064,37 +1101,6 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
         args: &[("id", JsArgKind::String)],
     },
     DirectFunction {
-        js_name: "session_list",
-        tool_name: "session_list",
-        args: &[],
-    },
-    DirectFunction {
-        js_name: "session_set_name",
-        tool_name: "session_set_name",
-        args: &[("name", JsArgKind::String)],
-    },
-    DirectFunction {
-        js_name: "session_send",
-        tool_name: "session_send",
-        args: &[
-            ("target", JsArgKind::String),
-            ("message", JsArgKind::String),
-            ("delivery", JsArgKind::OptionalString),
-            ("reply", JsArgKind::OptionalString),
-            ("in_reply_to", JsArgKind::OptionalString),
-        ],
-    },
-    DirectFunction {
-        js_name: "session_archive",
-        tool_name: "session_archive",
-        args: &[("target", JsArgKind::OptionalString)],
-    },
-    DirectFunction {
-        js_name: "session_restore",
-        tool_name: "session_restore",
-        args: &[("target", JsArgKind::OptionalString)],
-    },
-    DirectFunction {
         js_name: "apply_patch",
         tool_name: "apply_patch",
         args: &[("patch", JsArgKind::String)],
@@ -1111,15 +1117,6 @@ const MCP_FUNCTIONS: &[McpFunction] = &[
         js_name: "list_tools",
         op: "list_tools",
         args: &[("server", JsArgKind::String)],
-    },
-    McpFunction {
-        js_name: "call_tool",
-        op: "call",
-        args: &[
-            ("server", JsArgKind::String),
-            ("tool", JsArgKind::String),
-            ("arguments", JsArgKind::Json),
-        ],
     },
     McpFunction {
         js_name: "retry_tool",
@@ -1253,18 +1250,19 @@ macro_rules! native_function {
 fn register_code_exec_functions(
     context: &mut boa_engine::Context,
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    catalog: Arc<ToolCatalog>,
     sink: Arc<Mutex<String>>,
     stop_output: Arc<Mutex<Option<String>>>,
 ) -> boa_engine::JsResult<()> {
     register_output_function(context, "text", sink.clone())?;
     register_output_function(context, "print", sink)?;
-    register_tool_function(context, tools.clone(), stop_output.clone())?;
     for function in DIRECT_FUNCTIONS {
         register_direct_function(context, function, tools.clone(), stop_output.clone())?;
     }
     for function in MCP_FUNCTIONS {
         register_mcp_function(context, function, tools.clone())?;
     }
+    register_module_functions(context, tools, catalog, stop_output)?;
     let prelude = mcp_prelude();
     context.eval(boa_engine::Source::from_bytes(prelude.as_bytes()))?;
     Ok(())
@@ -1286,27 +1284,6 @@ fn register_output_function(
         Ok(boa_engine::JsValue::undefined())
     });
     context.register_global_builtin_callable(boa_engine::JsString::from(name), 1, function)
-}
-
-fn register_tool_function(
-    context: &mut boa_engine::Context,
-    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
-    stop_output: Arc<Mutex<Option<String>>>,
-) -> boa_engine::JsResult<()> {
-    let function = native_function!(move |_this, args, context| {
-        let name_value = args
-            .first()
-            .ok_or_else(|| js_error("tool requires a name"))?;
-        let name = js_string(name_value, context)?;
-        let arguments_value = args
-            .get(1)
-            .ok_or_else(|| js_error("tool requires a JSON argument object"))?;
-        let arguments = js_json_argument(arguments_value, context, "tool arguments")?;
-        let output =
-            call_tool(&tools, &name, arguments).map_err(|error| js_error(format!("{error:#}")))?;
-        tool_output_to_js(output, &stop_output)
-    });
-    context.register_global_builtin_callable(boa_engine::JsString::from("tool"), 2, function)
 }
 
 fn register_direct_function(
@@ -1331,6 +1308,128 @@ fn register_direct_function(
     )
 }
 
+fn register_module_functions(
+    context: &mut boa_engine::Context,
+    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    catalog: Arc<ToolCatalog>,
+    stop_output: Arc<Mutex<Option<String>>>,
+) -> boa_engine::JsResult<()> {
+    let builtin_tools = tools.clone();
+    let builtin_stop = stop_output.clone();
+    let builtin = native_function!(move |_this, args, context| {
+        let name = js_string(
+            args.first()
+                .ok_or_else(|| js_error("tool name is required"))?,
+            context,
+        )?;
+        let arguments = optional_json_argument(&args[1..], context)?;
+        let output = call_tool(&builtin_tools, &name, arguments)
+            .map_err(|error| js_error(format!("{error:#}")))?;
+        tool_output_to_js_value(output, &builtin_stop, context)
+    });
+    context.register_global_builtin_callable(
+        boa_engine::JsString::from("__uat_tool_value"),
+        2,
+        builtin,
+    )?;
+
+    let mcp_tools = tools.clone();
+    let mcp_stop = stop_output.clone();
+    let mcp = native_function!(move |_this, args, context| {
+        let server = js_string(
+            args.first()
+                .ok_or_else(|| js_error("MCP server is required"))?,
+            context,
+        )?;
+        let tool = js_string(
+            args.get(1)
+                .ok_or_else(|| js_error("MCP tool is required"))?,
+            context,
+        )?;
+        let arguments = optional_json_argument(&args[2..], context)?;
+        let output = call_tool(
+            &mcp_tools,
+            "mcp",
+            json!({"op": "call", "server": server, "tool": tool, "arguments": arguments}),
+        )
+        .map_err(|error| js_error(format!("{error:#}")))?;
+        tool_output_to_js_value(output, &mcp_stop, context)
+    });
+    context.register_global_builtin_callable(
+        boa_engine::JsString::from("__uat_mcp_tool"),
+        3,
+        mcp,
+    )?;
+
+    let describe_tools = catalog.clone();
+    let describe = native_function!(move |_this, args, context| {
+        let name = js_string(
+            args.first()
+                .ok_or_else(|| js_error("tool_describe requires a name"))?,
+            context,
+        )?;
+        let text = describe_catalog(&describe_tools, &name)
+            .map_err(|error| js_error(format!("{error:#}")))?;
+        Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
+            text.as_str(),
+        )))
+    });
+    context.register_global_builtin_callable(
+        boa_engine::JsString::from("tool_describe"),
+        1,
+        describe,
+    )?;
+
+    let prelude = module_prelude(&catalog);
+    context.eval(boa_engine::Source::from_bytes(prelude.as_bytes()))?;
+    Ok(())
+}
+
+fn optional_json_argument(
+    args: &[boa_engine::JsValue],
+    context: &mut boa_engine::Context,
+) -> boa_engine::JsResult<Value> {
+    match args.first() {
+        None => Ok(json!({})),
+        Some(value) if value.is_undefined() || value.is_null() => Ok(json!({})),
+        Some(value) => js_json_argument(value, context, "arguments"),
+    }
+}
+
+fn module_prelude(catalog: &ToolCatalog) -> String {
+    let mut prelude = String::new();
+    for entry in catalog
+        .entries
+        .iter()
+        .filter(|entry| entry.script_only && entry.module != "mcp" && entry.module != "tools")
+    {
+        let Some((module, member)) = entry.call.call().split_once('.') else {
+            continue;
+        };
+        let module = serde_json::to_string(module).unwrap_or_else(|_| "\"\"".to_string());
+        let member = serde_json::to_string(member).unwrap_or_else(|_| "\"\"".to_string());
+        prelude.push_str(&format!(
+            "globalThis[{module}] = globalThis[{module}] || {{}};\n"
+        ));
+        let body = match &entry.call {
+            ToolCatalogCall::Builtin { tool, .. } => format!(
+                "return __uat_tool_value({}, args || {{}});",
+                serde_json::to_string(tool).unwrap_or_else(|_| "\"\"".to_string())
+            ),
+            ToolCatalogCall::McpTool { server, tool, .. } => format!(
+                "return __uat_mcp_tool({}, {}, args || {{}});",
+                serde_json::to_string(server).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(tool).unwrap_or_else(|_| "\"\"".to_string())
+            ),
+            ToolCatalogCall::McpOperation { .. } => continue,
+        };
+        prelude.push_str(&format!(
+            "globalThis[{module}][{member}] = function(args) {{ {body} }};\n"
+        ));
+    }
+    prelude
+}
+
 fn tool_output_to_js(
     output: ModelToolOutput,
     stop_output: &Arc<Mutex<Option<String>>>,
@@ -1341,6 +1440,26 @@ fn tool_output_to_js(
             .expect("code_exec stop-output lock poisoned")
             .replace(output.into_text());
         return Err(boa_engine::error::PanicError::new("turn stopped by tool request").into());
+    }
+    Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
+        output.text(),
+    )))
+}
+
+fn tool_output_to_js_value(
+    output: ModelToolOutput,
+    stop_output: &Arc<Mutex<Option<String>>>,
+    context: &mut boa_engine::Context,
+) -> boa_engine::JsResult<boa_engine::JsValue> {
+    if output.stops_turn() {
+        stop_output
+            .lock()
+            .expect("code_exec stop-output lock poisoned")
+            .replace(output.into_text());
+        return Err(boa_engine::error::PanicError::new("turn stopped by tool request").into());
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(output.text()) {
+        return boa_engine::JsValue::from_json(&value, context);
     }
     Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
         output.text(),
@@ -1393,18 +1512,21 @@ fn build_arguments(
     let mut object = serde_json::Map::new();
     for (index, (name, kind)) in spec.iter().enumerate() {
         let Some(value) = args.get(index) else {
-            if matches!(kind, JsArgKind::OptionalString) {
+            if matches!(kind, JsArgKind::OptionalString | JsArgKind::OptionalNumber) {
                 continue;
             }
             return Err(js_error(format!("missing argument `{name}`")));
         };
-        if matches!(kind, JsArgKind::OptionalString) && (value.is_undefined() || value.is_null()) {
+        if matches!(kind, JsArgKind::OptionalString | JsArgKind::OptionalNumber)
+            && (value.is_undefined() || value.is_null())
+        {
             continue;
         }
         let value = match kind {
             JsArgKind::String | JsArgKind::OptionalString => {
                 Value::String(js_string(value, context)?)
             }
+            JsArgKind::OptionalNumber => js_number_argument(value, context, name)?,
             JsArgKind::Json => js_json_argument(value, context, name)?,
         };
         object.insert((*name).to_string(), value);
@@ -1435,6 +1557,20 @@ fn js_json_argument(
     };
     if !value.is_object() {
         return Err(js_error(format!("{label} must be a JSON object")));
+    }
+    Ok(value)
+}
+
+fn js_number_argument(
+    value: &boa_engine::JsValue,
+    context: &mut boa_engine::Context,
+    label: &str,
+) -> boa_engine::JsResult<Value> {
+    let value = value
+        .to_json(context)?
+        .ok_or_else(|| js_error(format!("{label} must be a number")))?;
+    if !value.is_number() {
+        return Err(js_error(format!("{label} must be a number")));
     }
     Ok(value)
 }
@@ -1493,7 +1629,7 @@ fn call_tool(
         .ok_or_else(|| anyhow::anyhow!("tool registry is not ready"))?;
     let result = tokio::runtime::Handle::current()
         .block_on(async { registry.dispatch_internal(name, &args).await });
-    result.map_err(|error| anyhow::anyhow!("tool {name} failed: {error:#}"))
+    result.map_err(|error| anyhow::anyhow!("{error:#}"))
 }
 
 async fn run_command(
@@ -1605,6 +1741,7 @@ fn truncate_output(mut output: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::ToolCatalogEntry;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -1722,8 +1859,12 @@ mod tests {
         }
     }
 
+    async fn catalog(registry: &ModelToolRegistry) -> Arc<ToolCatalog> {
+        Arc::new(registry.catalog().await.unwrap())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn code_exec_exposes_split_tool_names() {
+    async fn code_exec_exposes_direct_tools_and_native_session_modules() {
         let mut registry = ModelToolRegistry::new();
         registry.register(NamedTool("grep")).unwrap();
         registry.register(NamedTool("semantic_search")).unwrap();
@@ -1731,12 +1872,13 @@ mod tests {
         registry.register(NamedTool("session_send")).unwrap();
         registry.register(NamedTool("session_archive")).unwrap();
         registry.register(NamedTool("session_restore")).unwrap();
+        let catalog = catalog(&registry).await;
         let registry = Arc::new(registry);
-        let tool = CodeExecTool::new();
+        let tool = CodeExecTool::new(catalog);
         tool.bind(Arc::downgrade(&registry));
         let result = tool
             .execute(&json!({
-                "code": "text(grep(\"x\")); text(semantic_search(\"y\")); text(notes_list()); text(session_send(\"a\", \"b\", \"steer\", \"requested\", \"m1\")); text(session_archive()); text(session_restore(\"Crane\"));"
+                "code": "text(grep(\"x\")); text(semantic_search(\"y\")); text(notes_list()); text(sessions.send({target: \"a\", message: \"b\", delivery: \"steer\", reply: \"requested\", in_reply_to: \"m1\"})); text(sessions.archive()); text(sessions.restore({target: \"Crane\"})); text(typeof session_send);"
             }))
             .await
             .unwrap();
@@ -1746,30 +1888,36 @@ mod tests {
         assert!(result.text().contains("session_send:"));
         assert!(result.text().contains("session_archive:{}"));
         assert!(result.text().contains("session_restore:"));
+        assert!(result.text().ends_with("undefined"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_runs_a_script_and_returns_only_script_output() {
         let mut registry = ModelToolRegistry::new();
-        registry.register(EchoTool).unwrap();
+        registry.register(NamedTool("read")).unwrap();
+        let catalog = catalog(&registry).await;
         let registry = Arc::new(registry);
-        let tool = CodeExecTool::new();
+        let tool = CodeExecTool::new(catalog);
         tool.bind(Arc::downgrade(&registry));
         let result = tool
             .execute(&json!({
-                "code": r#"const out = tool("echo", {"text":"hi"}); text(out);"#
+                "code": r#"const out = read("notes/todo.txt", 2, 40); text(out);"#
             }))
             .await
             .unwrap();
-        assert!(result.text().contains("echo:hi"));
+        assert!(result.text().contains("read:"));
+        assert!(result.text().contains("notes/todo.txt"));
+        assert!(result.text().contains("\"offset\":2"));
+        assert!(result.text().contains("\"limit\":40"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_renders_nested_maps_as_json() {
         let mut registry = ModelToolRegistry::new();
         registry.register(EchoTool).unwrap();
+        let catalog = catalog(&registry).await;
         let registry = Arc::new(registry);
-        let tool = CodeExecTool::new();
+        let tool = CodeExecTool::new(catalog);
         tool.bind(Arc::downgrade(&registry));
         let result = tool
             .execute(&json!({
@@ -1784,8 +1932,9 @@ mod tests {
     async fn code_exec_supports_javascript_return_and_print() {
         let mut registry = ModelToolRegistry::new();
         registry.register(EchoTool).unwrap();
+        let catalog = catalog(&registry).await;
         let registry = Arc::new(registry);
-        let tool = CodeExecTool::new();
+        let tool = CodeExecTool::new(catalog);
         tool.bind(Arc::downgrade(&registry));
         let result = tool
             .execute(&json!({
@@ -1797,33 +1946,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn tool_search_is_shared_by_direct_calls_and_scripts() {
+    async fn tool_search_and_describe_share_the_frozen_catalog() {
         let mut registry = ModelToolRegistry::new();
         registry.register(EchoTool).unwrap();
         registry.register(McpStubTool).unwrap();
         registry.register(NamedTool("session_archive")).unwrap();
-        let search = super::super::tool_search::ToolSearchTool::new();
+        let catalog = catalog(&registry).await;
+        let search = super::super::tool_search::ToolSearchTool::new(catalog.clone());
         registry.register(search.clone()).unwrap();
         let registry = Arc::new(registry);
-        search.bind(Arc::downgrade(&registry));
         registry.select(Some(&["echo".to_string()])).unwrap();
 
         let direct = search.execute(&json!({"query": "echo"})).await.unwrap();
-        assert!(direct.text().contains("text: string"));
+        assert!(direct.text().contains("echo(text: string): string"));
         assert!(!direct.text().contains("Stub MCP"));
         let hidden = search
-            .execute(&json!({"query": "session_archive"}))
+            .execute(&json!({"query": "sessions.archive"}))
             .await
             .unwrap();
-        assert!(hidden.text().contains("session_archive"));
+        assert!(hidden.text().contains("sessions.archive(): unknown"));
+        assert!(registry.tool("tool_describe").is_none());
 
-        let code = CodeExecTool::new();
+        let code = CodeExecTool::new(catalog);
         code.bind(Arc::downgrade(&registry));
         let scripted = code
-            .execute(&json!({"code": "text(tool_search(\"echo\"));"}))
+            .execute(
+                &json!({"code": "text(tool_search(\"echo\")); text(tool_describe(\"sessions.archive\"));"}),
+            )
             .await
             .unwrap();
-        assert_eq!(scripted.text(), direct.text());
+        assert_eq!(
+            scripted.text(),
+            format!("{}\n{}", direct.text(), hidden.text())
+        );
     }
 
     struct McpStubTool;
@@ -1862,10 +2017,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn code_exec_can_call_script_only_mcp_tools() {
+    async fn code_exec_calls_native_mcp_module_functions() {
         let mut registry = ModelToolRegistry::new();
         registry.register(McpStubTool).unwrap();
-        let tool = CodeExecTool::new();
+        let catalog = Arc::new(ToolCatalog::new(vec![ToolCatalogEntry {
+            name: "docs.search".to_string(),
+            description: "Search documentation.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            module: "docs".to_string(),
+            module_description: "Documentation tools.".to_string(),
+            examples: vec!["docs.search({ query: \"crash\" })".to_string()],
+            script_only: true,
+            call: ToolCatalogCall::McpTool {
+                server: "docs".to_string(),
+                tool: "search".to_string(),
+                call: "docs.search".to_string(),
+            },
+        }]));
+        let tool = CodeExecTool::new(catalog);
         registry.register(tool.clone()).unwrap();
         let registry = Arc::new(registry);
         tool.bind(Arc::downgrade(&registry));
@@ -1879,11 +2054,12 @@ mod tests {
         );
         let result = tool
             .execute(
-                &json!({"code": "const servers = mcp.list_servers(); const called = mcp.call_tool(\"docs\", \"search\", {}); text(servers.servers[0].name); text(called.result.content[0].text);"}),
+                &json!({"code": "const servers = mcp.list_servers(); const called = docs.search({query: \"crash\"}); text(servers.servers[0].name); text(called.result.content[0].text); text(typeof mcp.call_tool); text(tool_describe(\"docs.search\"));"}),
             )
             .await
             .unwrap();
-        assert!(result.text().contains("docs"));
-        assert!(result.text().contains("mcp-result"));
+        assert!(result.text().starts_with("docs\nmcp-result\nundefined\n"));
+        assert!(result.text().contains("docs.search(args: {"));
+        assert!(result.text().contains("Search documentation."));
     }
 }

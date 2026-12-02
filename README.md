@@ -113,14 +113,16 @@ UAT exposes a deliberately small model-facing surface:
 | `notes_replace` | Replace a durable session note |
 | `notes_delete` | Delete a durable session note |
 | `apply_patch` | Apply one transactional multi-file Codex-style patch |
-| `code_exec` | Run a JavaScript script that calls other tools and the script-only `mcp` object |
-| `tool_search` | Look up exact tool/MCP signatures, modules, or keywords on demand |
+| `code_exec` | Run a JavaScript script that calls direct tools and native script modules |
+| `tool_search` | Look up exact tool/module signatures, modules, or keywords on demand |
 
 `code_exec` keeps intermediate tool output inside the script. Only values passed
 to `text(...)`, `print` output, and a returned value enter the model
-conversation. The `session_*` tools are script-only too: `session_list()`,
-`session_set_name(name)`, `session_send(target, message, delivery?, reply?,
-in_reply_to?)`, `session_archive(target?)`, and `session_restore(target?)`.
+conversation. Direct tools keep flat names such as `read("src/main.rs")`.
+Script-only tools use native module calls such as `sessions.list()` or
+`github.search_issues({ query: "crash" })`. Use `tool_search(query)` for
+signatures and `tool_describe("module.function")` inside a script for one full
+signature.
 
 ```js
 const files = grep("TODO");
@@ -221,22 +223,22 @@ and checkpoints the context with summaries near the model's limit. The
 `notes_*` tools are the durable working record; `grep` and `semantic_search` cover
 the live workspace.
 
-`session_list`, `session_set_name`, and `session_send` coordinate online
-sessions in the same process from inside `code_exec`. Use `session_send` with
+`sessions.list`, `sessions.set_name`, and `sessions.send` coordinate online
+sessions in the same process from inside `code_exec`. Use `sessions.send` with
 `delivery: "steer"` for the next model boundary or `delivery: "queue"` for a
 later turn. A successful send means the target accepted the message durably,
 not that it has finished the work.
 
-Use `session_archive(target?)` only when the user explicitly asks. It can
+Use `sessions.archive({ target? })` only when the user explicitly asks. It can
 archive the current session or another idle session in the same process.
 Archiving the current session stops the script and ends the turn immediately
 after the tool call, without another model request or a final answer.
-`session_restore(target?)` restores an open archived session and resumes its
+`sessions.restore({ target? })` restores an open archived session and resumes its
 pending input.
 
 Archived sessions keep their context, notes, events, and pending input but are
 offline for session tools and HTTP messages. The archive flag persists across
-restarts; use the HTTP archive endpoints or `session_restore` to change it.
+restarts; use the HTTP archive endpoints or `sessions.restore` to change it.
 
 ## MCP
 
@@ -257,21 +259,25 @@ project. The file shape is:
 }
 ```
 
-MCP runs inside `code_exec` through the `mcp` object:
+Each MCP server becomes a native module inside `code_exec`:
 
 ```js
-const servers = mcp.list_servers();
-const tools = mcp.list_tools("github");
-const result = mcp.call_tool("github", "search_issues", {query:"crash"});
+const signature = tool_describe("github.search_issues");
+const result = github.search_issues({ query: "crash" });
+text(signature);
 text(JSON.stringify(result));
 ```
+
+Use `tool_search("github")` to list the server's functions. The `mcp` object
+keeps management and protocol operations such as `mcp.list_servers()`,
+`mcp.list_tools("github")`, task handling, subscriptions, and MRTR retries; there
+is no generic `mcp.call_tool`.
 
 MCP results are structured JSON values marked `untrusted: true`. Tool, resource,
 and prompt calls preserve raw `complete`, `input_required`, or `task` responses;
 scripts control MRTR retries, task polling/cancellation, subscriptions, and
-notification draining. `tool_search("mcp")` lists the available operations. Use
-`JSON.stringify(result)` when the output must be JSON text for another script or
-`grep`.
+notification draining. Use `JSON.stringify(result)` when the output must be JSON
+text for another script or `grep`.
 
 Remote Streamable HTTP servers can enable OAuth 2.1 with `"oauth": {}`. Run
 `uat mcp auth <server>` to complete the PKCE browser flow; credentials are
