@@ -40,11 +40,24 @@ impl ModelToolDescriptor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelToolOutput {
     output: String,
+    stop_turn: bool,
 }
 
 impl ModelToolOutput {
     pub fn new(output: String) -> Self {
-        Self { output }
+        Self {
+            output,
+            stop_turn: false,
+        }
+    }
+
+    pub fn stop_turn(mut self, stop_turn: bool) -> Self {
+        self.stop_turn = stop_turn;
+        self
+    }
+
+    pub fn stops_turn(&self) -> bool {
+        self.stop_turn
     }
 
     pub fn text(&self) -> &str {
@@ -120,6 +133,20 @@ impl ModelToolRegistry {
             bail!("model tool name is already registered: {}", descriptor.name);
         }
         self.tools.insert(descriptor.name, tool);
+        Ok(())
+    }
+
+    pub fn tool(&self, name: &str) -> Option<Arc<dyn ModelTool>> {
+        self.tools.get(name).cloned()
+    }
+
+    pub fn replace(&mut self, tool: impl ModelTool + 'static) -> Result<()> {
+        let descriptor = tool.descriptor();
+        validate_model_tool_descriptor(&descriptor)?;
+        if !self.tools.contains_key(&descriptor.name) {
+            bail!("cannot replace unknown model tool: {}", descriptor.name);
+        }
+        self.tools.insert(descriptor.name, Arc::new(tool));
         Ok(())
     }
 

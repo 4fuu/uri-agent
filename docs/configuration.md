@@ -77,6 +77,10 @@ Unknown fields are preserved when UAT rewrites a settings file.
 | `UAT_CONFIG_DIR` | Override the configuration directory |
 | `UAT_OFFLINE` | Disable catalog networking |
 | `UAT_HTTP_TOKEN` | Bearer token required by `uat serve` |
+| `UAT_CONTROL_URL` | Control-plane base URL for `uat allocator`, `uat executor`, and `uat workspace` |
+| `UAT_CONTROL_TOKEN` | Control-plane bearer token for allocator, executor, and workspace commands |
+| `UAT_ALLOCATOR_TOKEN` | Allocator token for `uat allocator connect` |
+| `UAT_EXECUTOR_TOKEN` | Executor token for `uat executor run` |
 | `PI_OFFLINE` | Compatibility alias for offline mode |
 
 Provider-specific credentials are read from conventional variables, such as

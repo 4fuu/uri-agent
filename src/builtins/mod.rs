@@ -111,6 +111,13 @@ pub fn plugins_with_mcp(
     plugins
 }
 
+pub(crate) fn workspace_plugins(cwd: &Path) -> PluginRegistry {
+    let mut plugins = PluginRegistry::new();
+    plugins.add(apply_patch::ApplyPatchTool::new(cwd));
+    plugins.add(traditional::TraditionalToolsPlugin::new_sanitized(cwd));
+    plugins
+}
+
 pub(super) fn resolve_path(cwd: &Path, target: &str) -> Result<std::path::PathBuf> {
     #[cfg(unix)]
     if target == "~" || target.starts_with("~/") {

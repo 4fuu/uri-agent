@@ -1,9 +1,10 @@
 //! Messaging between online sessions in the current process.
 
-use crate::agent::{AgentHost, AgentPrompt, SubmitKind};
+use crate::agent::{AgentHandle, AgentHost, AgentPrompt, SubmitKind};
 use crate::config::display_path;
 use crate::session::{CollaborationParticipant, CollaborationStatus, Session};
 use anyhow::{Result, anyhow, bail};
+use serde_json::json;
 use std::fmt::Write as _;
 use uuid::Uuid;
 
@@ -69,6 +70,63 @@ pub(crate) async fn name_session(state: &CollaborationState, name: &str) -> Resu
         "Session name: {name}\nSession ID: {}",
         state.session.id()
     ))
+}
+
+pub(crate) async fn archive_session(
+    state: &CollaborationState,
+    target: Option<&str>,
+) -> Result<(String, bool)> {
+    let handle = resolve_session_handle(state, target).await?;
+    let session_id = handle.session_id().to_string();
+    let current = session_id == state.session.id();
+    if current {
+        handle.archive_current_turn().await?;
+    } else {
+        handle.set_archived(true).await?;
+    }
+    Ok((
+        json!({"session_id": session_id, "archived": true}).to_string(),
+        current,
+    ))
+}
+
+pub(crate) async fn restore_session(
+    state: &CollaborationState,
+    target: Option<&str>,
+) -> Result<String> {
+    let handle = resolve_session_handle(state, target).await?;
+    let session_id = handle.session_id().to_string();
+    let changed = handle.is_archived().await;
+    if changed {
+        handle.set_archived(false).await?;
+    }
+    Ok(json!({
+        "session_id": session_id,
+        "archived": false,
+        "changed": changed
+    })
+    .to_string())
+}
+
+async fn resolve_session_handle(
+    state: &CollaborationState,
+    target: Option<&str>,
+) -> Result<AgentHandle> {
+    match target {
+        None => state
+            .host
+            .active_session(state.session.id())
+            .await
+            .ok_or_else(|| anyhow!("current session is not active")),
+        Some(target) if target.trim().is_empty() => {
+            bail!("session target cannot be empty")
+        }
+        Some(target) => state
+            .host
+            .find_active_session(target)
+            .await?
+            .ok_or_else(|| anyhow!("session not found in this process: {target}")),
+    }
 }
 
 pub(crate) async fn send_tool_message(

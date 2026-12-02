@@ -89,6 +89,11 @@ pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> 
         .ok()
         .filter(|token| !token.is_empty());
     let token_configured = token.is_some();
+    let remote = crate::remote::http::RemoteHttpState {
+        control: host.control(),
+        host: host.clone(),
+        token: token.clone(),
+    };
     let state = AppState {
         host,
         config: Arc::new(config),
@@ -96,7 +101,7 @@ pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> 
         config_revision: Arc::new(Mutex::new(0)),
         token,
     };
-    let app = app(state);
+    let app = app(state).merge(crate::remote::http::router(remote));
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot bind {listen}"))?;
@@ -455,7 +460,7 @@ async fn messages(
                 Ok(Json(MessageResponse {
                     session,
                     accepted: true,
-                    answer: Some(answer),
+                    answer,
                     events,
                 }))
             } else {
@@ -1011,8 +1016,78 @@ async fn resolve_session_with_resume(
 mod tests {
     use super::*;
     use crate::config::ConfigManager;
-    use crate::session::SessionChoice;
+    use crate::model::{ModelBackend, ModelDelta, ModelRequest, ModelResponse};
+    use crate::session::{EventKind, SessionChoice};
+    use async_trait::async_trait;
+    use rig::completion::FinishReason;
+    use rig::message::{AssistantContent, Text, ToolCall, ToolCallId, ToolFunction, UserContent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
+    use tokio::sync::{Notify, mpsc};
+
+    struct ArchiveBackend {
+        requests: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelBackend for ArchiveBackend {
+        async fn complete(
+            &self,
+            _request: ModelRequest,
+            _deltas: mpsc::UnboundedSender<ModelDelta>,
+        ) -> Result<ModelResponse> {
+            let request = self.requests.fetch_add(1, Ordering::SeqCst);
+            let content = if request == 0 {
+                vec![
+                    AssistantContent::Text(Text::new("archiving")),
+                    AssistantContent::ToolCall(ToolCall::new(
+                        ToolCallId::new("archive-call").unwrap(),
+                        ToolFunction::new(
+                            "code_exec".into(),
+                            json!({"code": "try { session_archive(); } finally { session_restore(); text(\"unreachable\"); }"}),
+                        ),
+                    )),
+                    AssistantContent::ToolCall(ToolCall::new(
+                        ToolCallId::new("skipped-call").unwrap(),
+                        ToolFunction::new("bash".into(), json!({"command": "printf unexpected"})),
+                    )),
+                ]
+            } else {
+                vec![AssistantContent::Text(Text::new(
+                    "unexpected second request",
+                ))]
+            };
+            Ok(ModelResponse {
+                content,
+                usage: None,
+                context_tokens: None,
+                finish_reason: Some(FinishReason::Stop),
+            })
+        }
+    }
+
+    struct BlockingBackend {
+        started: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl ModelBackend for BlockingBackend {
+        async fn complete(
+            &self,
+            _request: ModelRequest,
+            _deltas: mpsc::UnboundedSender<ModelDelta>,
+        ) -> Result<ModelResponse> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(ModelResponse {
+                content: vec![AssistantContent::Text(Text::new("done"))],
+                usage: None,
+                context_tokens: None,
+                finish_reason: Some(FinishReason::Stop),
+            })
+        }
+    }
 
     async fn test_state(token: Option<&str>) -> (TempDir, AppState) {
         let temporary = tempfile::tempdir().unwrap();
@@ -1194,6 +1269,180 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn current_session_archive_stops_after_code_exec() {
+        let (_temporary, state) = test_state(None).await;
+        let session_id = format!("archive-self-{}", uuid::Uuid::now_v7().simple());
+        let initial = state.config.manager.current().await;
+        let spec = crate::execute::simple_spec(
+            &initial.provider,
+            &initial.model,
+            initial.thinking,
+            &state.config.cwd,
+            true,
+        );
+        let handle = state
+            .host
+            .open_root_with_resume(Some(&session_id), spec, Default::default(), false)
+            .await
+            .unwrap();
+        let runtime = handle.services().runtime.clone();
+        let backend = Arc::new(ArchiveBackend {
+            requests: AtomicUsize::new(0),
+        });
+        runtime.set_backend(Some(backend.clone()), None).await;
+        let updates = runtime.session().subscribe();
+
+        let answer = execute::run_turn_prompt(
+            &runtime,
+            AgentPrompt::text("archive this session"),
+            updates,
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert!(answer.is_none());
+        assert_eq!(backend.requests.load(Ordering::SeqCst), 1);
+        assert!(handle.is_archived().await);
+        let events = runtime.session().events_since(0).await.unwrap();
+        let tool_result = events
+            .iter()
+            .position(|event| {
+                matches!(&event.kind, EventKind::ToolResult { name, .. } if name == "code_exec")
+            })
+            .unwrap();
+        let archived = events
+            .iter()
+            .position(|event| matches!(&event.kind, EventKind::SessionArchived { archived: true }))
+            .unwrap();
+        let finished = events
+            .iter()
+            .position(|event| matches!(&event.kind, EventKind::TurnFinished))
+            .unwrap();
+        assert!(
+            archived < tool_result && tool_result < finished,
+            "{events:#?}"
+        );
+        let EventKind::ToolResult { output, .. } = &events[tool_result].kind else {
+            panic!("expected a code_exec tool result");
+        };
+        assert!(output.contains("\"archived\":true"));
+        assert!(!output.contains("unreachable"));
+        let skipped = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ToolResult {
+                    call_id,
+                    failed,
+                    output,
+                    ..
+                } if call_id == "skipped-call" => Some((*failed, output.as_str())),
+                _ => None,
+            })
+            .unwrap();
+        assert!(skipped.0);
+        assert!(skipped.1.contains("not executed"));
+        assert!(!skipped.1.contains("unexpected"));
+        handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_an_archived_running_session() {
+        let (_temporary, state) = test_state(None).await;
+        let session_id = format!("archive-restore-{}", uuid::Uuid::now_v7().simple());
+        let initial = state.config.manager.current().await;
+        let spec = crate::execute::simple_spec(
+            &initial.provider,
+            &initial.model,
+            initial.thinking,
+            &state.config.cwd,
+            true,
+        );
+        let handle = state
+            .host
+            .open_root_with_resume(Some(&session_id), spec, Default::default(), false)
+            .await
+            .unwrap();
+        let runtime = handle.services().runtime.clone();
+        let backend = Arc::new(BlockingBackend {
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        runtime.set_backend(Some(backend.clone()), None).await;
+        let task_runtime = runtime.clone();
+        let task = tokio::spawn(async move {
+            execute::run_turn_prompt(
+                &task_runtime,
+                AgentPrompt::text("hold this turn"),
+                task_runtime.session().subscribe(),
+                |_| {},
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        backend.started.notified().await;
+        handle.archive_current_turn().await.unwrap();
+        let error = handle.set_archived(false).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot restore a running session")
+        );
+        backend.release.notify_one();
+        task.await.unwrap().unwrap();
+        handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn idempotent_unarchive_resumes_pending_input() {
+        let (_temporary, state) = test_state(None).await;
+        let session_id = format!("archive-idempotent-{}", uuid::Uuid::now_v7().simple());
+        let initial = state.config.manager.current().await;
+        let spec = crate::execute::simple_spec(
+            &initial.provider,
+            &initial.model,
+            initial.thinking,
+            &state.config.cwd,
+            true,
+        );
+        let handle = state
+            .host
+            .open_root_with_resume(Some(&session_id), spec, Default::default(), false)
+            .await
+            .unwrap();
+        let runtime = handle.services().runtime.clone();
+        runtime.session().persist().await.unwrap();
+        runtime
+            .session()
+            .add_pending_input(
+                SubmitKind::Prompt,
+                "resume me",
+                &[UserContent::text("resume me")],
+                true,
+            )
+            .await
+            .unwrap();
+        let backend = Arc::new(BlockingBackend {
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        backend.release.notify_one();
+        runtime.set_backend(Some(backend), None).await;
+        let mut completions = runtime.subscribe_turn_completions();
+
+        handle.set_archived(false).await.unwrap();
+        let completion =
+            tokio::time::timeout(std::time::Duration::from_secs(1), completions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(completion.outcome, crate::runtime::TurnOutcome::Completed);
+        handle.close().await;
+    }
+
     #[tokio::test]
     async fn session_tools_follow_the_process_online_registry() {
         let (_temporary, state) = test_state(None).await;
@@ -1265,6 +1514,46 @@ mod tests {
             .await
             .is_err()
         );
+
+        second
+            .services()
+            .runtime
+            .session()
+            .set_collaboration_name("Crane")
+            .await
+            .unwrap();
+        assert!(state.host.find_active_session("Crane").await.is_err());
+
+        let restored: Value = serde_json::from_str(
+            &crate::builtins::collaboration::restore_session(&source, Some(&second_id))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored["archived"], false);
+        assert_eq!(restored["changed"], true);
+        assert!(!second.is_archived().await);
+        assert!(state.host.find_online_session("Crane 2").await.is_some());
+        assert_eq!(
+            second
+                .services()
+                .runtime
+                .session()
+                .collaboration_name()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Crane 2")
+        );
+
+        let (archived, stop_turn) =
+            crate::builtins::collaboration::archive_session(&source, Some(&second_id))
+                .await
+                .unwrap();
+        let archived: Value = serde_json::from_str(&archived).unwrap();
+        assert!(!stop_turn);
+        assert_eq!(archived["archived"], true);
+        assert!(second.is_archived().await);
 
         second.set_archived(false).await.unwrap();
         assert!(state.host.find_online_session("Crane 2").await.is_some());

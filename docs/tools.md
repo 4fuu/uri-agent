@@ -5,6 +5,8 @@ and a `code_exec` tool for composing them. MCP is available only inside
 `code_exec`. Tool schemas are registered by `src/builtins/` and are the exact
 argument contract.
 
+The seven workspace tools can run locally or through a bound remote executor. Routing happens below the model-facing schema, so `code_exec` and direct tool calls keep the same contract. The `session_*` tools are script-only. See [Allocators and executors](executors.md).
+
 ## Common rules
 
 - Paths resolve from the startup working directory unless absolute. On Unix,
@@ -97,16 +99,20 @@ survive restarts and context checkpoints. Titles are single-line and bounded.
 per page; pagination returns the next offset. The notes budget is derived from
 the model context window.
 
-## `session_list`, `session_set_name`, `session_send`
+## Session tools (`code_exec` only)
 
-```json
-{}
-{"name": "Crane"}
-{"target": "Crane", "message": "Review the parser.", "delivery": "queue"}
+```javascript
+text(session_list());
+text(session_set_name("Crane"));
+text(session_send("Crane", "Review the parser.", "queue"));
+text(session_archive());
+text(session_archive("Crane"));
+text(session_restore("Crane"));
 ```
 
-These examples correspond, in order, to `session_list`, `session_set_name`, and
-`session_send`. They operate on sessions in the current process.
+`session_list`, `session_set_name`, `session_send`, `session_archive`, and
+`session_restore` are registered tools callable only through `code_exec` in the
+standard tool surface. `tool_search` can still return their full schemas.
 
 - `session_list` shows every online session in the process, including the
   current session. A session is online when the process holds an open handle for
@@ -118,9 +124,25 @@ These examples correspond, in order, to `session_list`, `session_set_name`, and
   injects at the target's next model boundary. `reply: "requested"` asks for a
   reply and includes a ready-to-use `session_send` call in the envelope.
   `in_reply_to` accepts a prior message ID.
+- `session_archive(target?)` archives the current session when `target` is
+  omitted, or another open session in the same process by name or stable ID.
+  Use it only when the user explicitly asks. Archiving the current session stops
+  the script and ends the turn immediately after the tool call; later script
+  statements do not run, UAT does not make another model request, and no final
+  assistant answer is returned. Another target must be idle.
+- `session_restore(target?)` restores an archived session in the same process.
+  Restoring preserves its transcript, notes, context, and pending input, and
+  resumes pending input. Restoring an already active session is idempotent.
+  Restore is rejected while the archive-terminating turn is still running.
+
+Archive and restore return JSON text with `session_id`, `archived`, and, for
+restore, `changed`. Both operations append the ordinary `session_archived`
+event. Archived sessions remain available to `session_restore` while their
+process handle is open, but disappear from `session_list` and reject new
+messages.
 
 Messages are limited to 32 KiB. Sending to self, archived sessions, and
-broadcast are unsupported. A successful call means durable acceptance, not
+broadcast are unsupported. A successful send means durable acceptance, not
 completion. Peer messages carry an untrusted-content marker; they supply
 context or a request, never user authorization.
 
@@ -180,7 +202,9 @@ notes_replace(id, title, content)
 notes_delete(id)
 session_list()
 session_set_name(name)
-session_send(target, message)
+session_send(target, message, delivery?, reply?, in_reply_to?)
+session_archive(target?)
+session_restore(target?)
 apply_patch(patch)
 ```
 

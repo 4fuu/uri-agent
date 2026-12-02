@@ -9,6 +9,8 @@ use crate::config::ConfigManager;
 use crate::model::configured_backend;
 use crate::plugin::{ModelToolRegistry, PluginHost, PluginRegistry};
 use crate::prompts::PromptEntry;
+use crate::remote::ControlPlane;
+use crate::remote::tools::{RemoteTool, WORKSPACE_TOOLS};
 use crate::runtime::{AgentRuntime, RuntimeInitializer};
 use crate::session::{EventKind, Session, SessionContext};
 use anyhow::Result;
@@ -18,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub const ROOT_AGENT_DEPTH: u8 = 1;
 
@@ -325,6 +327,7 @@ impl AgentHandle {
     }
 
     pub async fn submit_prompt(&self, prompt: AgentPrompt, kind: SubmitKind) -> Result<u64> {
+        let _mutation = self.host.session_mutation_lock().await;
         let _state = self.instance.state_lock.lock().await;
         self.ensure_open().await?;
         Ok(self
@@ -337,6 +340,7 @@ impl AgentHandle {
     }
 
     pub async fn submit_prompt_exclusive(&self, prompt: AgentPrompt) -> Result<u64> {
+        let _mutation = self.host.session_mutation_lock().await;
         let _state = self.instance.state_lock.lock().await;
         self.ensure_open().await?;
         Ok(self
@@ -363,23 +367,46 @@ impl AgentHandle {
     }
 
     pub async fn set_archived(&self, archived: bool) -> Result<()> {
+        let _mutation = self.host.session_mutation_lock().await;
         let _state = self.instance.state_lock.lock().await;
         if self.instance.closed.load(Ordering::Acquire) {
             anyhow::bail!("Agent handle is closed");
         }
-        if archived && self.status().await == AgentStatus::Running {
-            anyhow::bail!("cannot archive a running session");
+        let changed = self.is_archived().await != archived;
+        if changed {
+            if self.status().await == AgentStatus::Running {
+                if archived {
+                    anyhow::bail!("cannot archive a running session");
+                }
+                anyhow::bail!("cannot restore a running session");
+            }
+            self.instance
+                .services
+                .runtime
+                .session()
+                .set_archived(archived)
+                .await?;
+        }
+        if !archived {
+            let session = self.instance.services.runtime.session();
+            self.host.ensure_unique_session_name(session).await?;
+            self.instance.services.runtime.resume_pending().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn archive_current_turn(&self) -> Result<()> {
+        let _mutation = self.host.session_mutation_lock().await;
+        let _state = self.instance.state_lock.lock().await;
+        if self.instance.closed.load(Ordering::Acquire) {
+            anyhow::bail!("Agent handle is closed");
         }
         self.instance
             .services
             .runtime
             .session()
-            .set_archived(archived)
-            .await?;
-        if !archived {
-            self.instance.services.runtime.resume_pending().await?;
-        }
-        Ok(())
+            .set_archived(true)
+            .await
     }
 
     pub async fn status(&self) -> AgentStatus {
@@ -424,6 +451,7 @@ struct AgentHostInner {
     manager: Arc<ConfigManager>,
     environment: Arc<AgentEnvironment>,
     catalog: Arc<crate::catalog::ModelCatalog>,
+    control: Arc<ControlPlane>,
     cwd: PathBuf,
     active: Mutex<HashMap<String, Weak<AgentInstance>>>,
     open_lock: Mutex<()>,
@@ -443,17 +471,31 @@ impl AgentHost {
         cwd: PathBuf,
     ) -> Result<Self> {
         let cwd = cwd.canonicalize()?;
+        let control = Arc::new(ControlPlane::open(&cwd).await?);
         Ok(Self {
             inner: Arc::new(AgentHostInner {
                 manager,
                 environment,
                 catalog,
+                control,
                 cwd,
                 active: Mutex::new(HashMap::new()),
                 open_lock: Mutex::new(()),
                 name_lock: Mutex::new(()),
             }),
         })
+    }
+
+    pub fn control(&self) -> Arc<ControlPlane> {
+        self.inner.control.clone()
+    }
+
+    pub(crate) async fn active_session(&self, session_id: &str) -> Option<AgentHandle> {
+        self.active(session_id).await
+    }
+
+    pub(crate) async fn session_mutation_lock(&self) -> OwnedMutexGuard<()> {
+        self.inner.control.mutation_lock.clone().lock_owned().await
     }
 
     #[doc(hidden)]
@@ -532,11 +574,12 @@ impl AgentHost {
             host: self.clone(),
             instance,
         };
-        if resume_pending
-            && let Err(error) = handle.instance.services.runtime.resume_pending().await
-        {
-            handle.close().await;
-            return Err(error);
+        if resume_pending {
+            let _mutation = self.session_mutation_lock().await;
+            if let Err(error) = handle.instance.services.runtime.resume_pending().await {
+                handle.close().await;
+                return Err(error);
+            }
         }
         Ok(handle)
     }
@@ -583,7 +626,39 @@ impl AgentHost {
     }
 
     pub(crate) async fn find_online_session(&self, target: &str) -> Option<AgentHandle> {
-        let handles = self.online_sessions().await;
+        self.find_session(self.online_sessions().await, target)
+            .await
+    }
+
+    pub(crate) async fn find_active_session(&self, target: &str) -> Result<Option<AgentHandle>> {
+        let handles = self.active_sessions().await;
+        if let Some(handle) = handles.iter().find(|handle| handle.session_id() == target) {
+            return Ok(Some(handle.clone()));
+        }
+        let normalized = crate::session::normalize_collaboration_name(target);
+        let mut found = None;
+        for handle in handles {
+            let name = handle
+                .services()
+                .runtime
+                .session()
+                .collaboration_name()
+                .await
+                .ok()
+                .flatten();
+            if name.as_deref().is_some_and(|name| {
+                crate::session::normalize_collaboration_name(name) == normalized
+            }) {
+                if found.is_some() {
+                    anyhow::bail!("session name is ambiguous: {target}; use the session ID");
+                }
+                found = Some(handle);
+            }
+        }
+        Ok(found)
+    }
+
+    async fn find_session(&self, handles: Vec<AgentHandle>, target: &str) -> Option<AgentHandle> {
         if let Some(handle) = handles.iter().find(|handle| handle.session_id() == target) {
             return Some(handle.clone());
         }
@@ -769,13 +844,28 @@ impl AgentHost {
             &mut model_tools,
             self.inner.environment.clone(),
         ))?;
-        model_tools.register(crate::builtins::traditional::SteerTool::list(
+        for name in WORKSPACE_TOOLS {
+            if let Some(tool) = model_tools.tool(name) {
+                model_tools.replace(RemoteTool::new(
+                    tool,
+                    session.id(),
+                    self.inner.control.clone(),
+                ))?;
+            }
+        }
+        model_tools.register(crate::builtins::traditional::SessionTool::list(
             collaboration_state.clone(),
         ))?;
-        model_tools.register(crate::builtins::traditional::SteerTool::set_name(
+        model_tools.register(crate::builtins::traditional::SessionTool::set_name(
             collaboration_state.clone(),
         ))?;
-        model_tools.register(crate::builtins::traditional::SteerTool::send(
+        model_tools.register(crate::builtins::traditional::SessionTool::send(
+            collaboration_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::SessionTool::archive(
+            collaboration_state.clone(),
+        ))?;
+        model_tools.register(crate::builtins::traditional::SessionTool::restore(
             collaboration_state,
         ))?;
         model_tools.register(crate::builtins::traditional::NotesTool::list(
@@ -830,6 +920,7 @@ impl AgentHost {
             limits,
             context_state,
         ));
+        runtime.set_mutation_lock(self.inner.control.mutation_lock.clone());
         runtime.set_compaction_settings(active.compaction).await;
         runtime.set_max_output_tokens(spec.max_output_tokens).await;
         Ok(AgentServices {

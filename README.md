@@ -112,16 +112,15 @@ UAT exposes a deliberately small model-facing surface:
 | `notes_add` | Add a durable session note |
 | `notes_replace` | Replace a durable session note |
 | `notes_delete` | Delete a durable session note |
-| `session_list` | List online sessions in this process |
-| `session_set_name` | Name the current session |
-| `session_send` | Send another online session a message |
 | `apply_patch` | Apply one transactional multi-file Codex-style patch |
 | `code_exec` | Run a JavaScript script that calls other tools and the script-only `mcp` object |
 | `tool_search` | Look up exact tool/MCP signatures, modules, or keywords on demand |
 
 `code_exec` keeps intermediate tool output inside the script. Only values passed
 to `text(...)`, `print` output, and a returned value enter the model
-conversation.
+conversation. The `session_*` tools are script-only too: `session_list()`,
+`session_set_name(name)`, `session_send(target, message, delivery?, reply?,
+in_reply_to?)`, `session_archive(target?)`, and `session_restore(target?)`.
 
 ```js
 const files = grep("TODO");
@@ -223,14 +222,21 @@ and checkpoints the context with summaries near the model's limit. The
 the live workspace.
 
 `session_list`, `session_set_name`, and `session_send` coordinate online
-sessions in the same process. Use `session_send` with `delivery: "steer"` for
-the next model boundary or `delivery: "queue"` for a later turn. A successful
-send means the target accepted the message durably, not that it has finished
-the work.
+sessions in the same process from inside `code_exec`. Use `session_send` with
+`delivery: "steer"` for the next model boundary or `delivery: "queue"` for a
+later turn. A successful send means the target accepted the message durably,
+not that it has finished the work.
+
+Use `session_archive(target?)` only when the user explicitly asks. It can
+archive the current session or another idle session in the same process.
+Archiving the current session stops the script and ends the turn immediately
+after the tool call, without another model request or a final answer.
+`session_restore(target?)` restores an open archived session and resumes its
+pending input.
 
 Archived sessions keep their context, notes, events, and pending input but are
 offline for session tools and HTTP messages. The archive flag persists across
-restarts; use the HTTP archive endpoints to change it.
+restarts; use the HTTP archive endpoints or `session_restore` to change it.
 
 ## MCP
 
@@ -289,6 +295,7 @@ See [documentation](docs/README.md) for details:
 - [Tools and code_exec](docs/tools.md)
 - [Configuration](docs/configuration.md)
 - [Sessions and HTTP](docs/sessions.md)
+- [Allocators and remote executors](docs/executors.md)
 - [Project context](docs/context.md)
 - [Development](docs/development.md)
 

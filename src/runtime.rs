@@ -19,9 +19,10 @@ use rig::message::{AssistantContent, Message, Text, ToolCall, ToolResultContent,
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::RwLock as SyncRwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 const TOOL_CALL_LOOP_THRESHOLD: usize = 5;
@@ -171,6 +172,12 @@ impl ToolCallLoopGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ToolLoopOutcome {
+    Completed,
+    Archived,
+}
+
 #[derive(Clone, Copy)]
 enum TurnCancellation {
     User,
@@ -208,6 +215,7 @@ pub struct PendingMessage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TurnOutcome {
     Completed,
+    Archived,
     Cancelled,
     Failed(String),
 }
@@ -271,6 +279,7 @@ pub struct AgentRuntime {
     pending_updates: watch::Sender<Vec<PendingMessage>>,
     turn_completions: broadcast::Sender<TurnCompletion>,
     pending_restored: OnceCell<()>,
+    mutation_lock: OnceLock<Arc<Mutex<()>>>,
 }
 
 #[async_trait]
@@ -323,6 +332,7 @@ impl AgentRuntime {
             pending_updates,
             turn_completions,
             pending_restored: OnceCell::new(),
+            mutation_lock: OnceLock::new(),
         }
     }
 
@@ -345,6 +355,18 @@ impl AgentRuntime {
         runtime.system_prompt = OnceCell::new();
         runtime.initializer = Some(initializer);
         runtime
+    }
+
+    pub(crate) fn set_mutation_lock(&self, lock: Arc<Mutex<()>>) {
+        let _ = self.mutation_lock.set(lock);
+    }
+
+    pub(crate) async fn session_mutation_lock(&self) -> OwnedMutexGuard<()> {
+        let lock = self
+            .mutation_lock
+            .get_or_init(|| Arc::new(Mutex::new(())))
+            .clone();
+        lock.lock_owned().await
     }
 
     async fn system_prompt(&self) -> Result<String> {
@@ -848,34 +870,45 @@ impl AgentRuntime {
                 )
                 .await;
             let submission_id = input.message.id;
-            if let Err(error) = result {
-                let mut cleanup_error = None;
-                if content_prepared && !input_delivered && input.visible {
-                    if retain_undelivered_input {
-                        self.restore_pending_entry(pending_index.unwrap_or_default(), input)
-                            .await;
-                    } else if let Some(persistent_id) = input.persistent_id
-                        && let Err(remove_error) =
-                            self.session.remove_pending_input(persistent_id).await
-                    {
-                        self.restore_pending_entry(pending_index.unwrap_or_default(), input)
-                            .await;
-                        cleanup_error = Some(format!(
-                            "cannot discard failed exclusive input: {remove_error:#}"
-                        ));
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let mut cleanup_error = None;
+                    if content_prepared && !input_delivered && input.visible {
+                        if retain_undelivered_input {
+                            self.restore_pending_entry(pending_index.unwrap_or_default(), input)
+                                .await;
+                        } else if let Some(persistent_id) = input.persistent_id
+                            && let Err(remove_error) =
+                                self.session.remove_pending_input(persistent_id).await
+                        {
+                            self.restore_pending_entry(pending_index.unwrap_or_default(), input)
+                                .await;
+                            cleanup_error = Some(format!(
+                                "cannot discard failed exclusive input: {remove_error:#}"
+                            ));
+                        }
                     }
+                    self.stop_accepting_pending().await;
+                    let outcome = if let Some(cleanup_error) = cleanup_error {
+                        TurnOutcome::Failed(format!("{error:#}; {cleanup_error}"))
+                    } else if matches!(*cancel.borrow(), Some(TurnCancellation::User)) {
+                        TurnOutcome::Cancelled
+                    } else {
+                        TurnOutcome::Failed(format!("{error:#}"))
+                    };
+                    let _ = self.turn_completions.send(TurnCompletion {
+                        submission_id,
+                        outcome,
+                    });
+                    return;
                 }
+            };
+            if outcome == ToolLoopOutcome::Archived {
                 self.stop_accepting_pending().await;
-                let outcome = if let Some(cleanup_error) = cleanup_error {
-                    TurnOutcome::Failed(format!("{error:#}; {cleanup_error}"))
-                } else if matches!(*cancel.borrow(), Some(TurnCancellation::User)) {
-                    TurnOutcome::Cancelled
-                } else {
-                    TurnOutcome::Failed(format!("{error:#}"))
-                };
                 let _ = self.turn_completions.send(TurnCompletion {
                     submission_id,
-                    outcome,
+                    outcome: TurnOutcome::Archived,
                 });
                 return;
             }
@@ -947,11 +980,11 @@ impl AgentRuntime {
         delivery: InputDelivery,
         input_delivered: &mut bool,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
-    ) -> Result<()> {
+    ) -> Result<ToolLoopOutcome> {
         let _turn = self.turn.lock().await;
         let prompt = prompt.trim();
         if prompt.is_empty() {
-            return Ok(());
+            return Ok(ToolLoopOutcome::Completed);
         }
         // Failures before the user turn boundary is persisted must still
         // reach the transcript: frontends track turn state through session
@@ -1007,9 +1040,9 @@ impl AgentRuntime {
             .run_tool_loop(backend, delivery.take_initial_steer, cancel)
             .await;
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
                 self.session.append(EventKind::TurnFinished).await?;
-                Ok(())
+                Ok(outcome)
             }
             Err(error) => {
                 let text = format!("{error:#}");
@@ -1139,7 +1172,7 @@ impl AgentRuntime {
         backend: Arc<dyn ModelBackend>,
         take_initial_steer: bool,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
-    ) -> Result<()> {
+    ) -> Result<ToolLoopOutcome> {
         let mut overflow_retried = false;
         let mut has_model_response = false;
         let mut steer_ready = false;
@@ -1193,11 +1226,23 @@ impl AgentRuntime {
                 .collect::<Vec<_>>();
             let mut tool_results = Vec::with_capacity(tool_calls.len());
             let mut cancellation = None;
-            for call in tool_calls.iter().cloned() {
-                let (result, interrupted) =
+            for (index, call) in tool_calls.iter().cloned().enumerate() {
+                let (result, interrupted, stop_turn) =
                     self.execute_tool(call, backend.as_ref(), cancel).await?;
                 cancellation = cancellation.or(interrupted);
                 tool_results.push(result);
+                if stop_turn {
+                    for skipped in tool_calls.iter().skip(index + 1) {
+                        self.persist_tool_result(
+                            skipped.clone(),
+                            "Error: tool call was not executed because the session was archived"
+                                .to_string(),
+                            true,
+                        )
+                        .await?;
+                    }
+                    return Ok(ToolLoopOutcome::Archived);
+                }
             }
             if let Some(cancellation) = cancellation.or(*cancel.borrow()) {
                 bail!(cancellation.message())
@@ -1226,7 +1271,7 @@ impl AgentRuntime {
                         })
                         .await?;
                 }
-                return Ok(());
+                return Ok(ToolLoopOutcome::Completed);
             }
         }
     }
@@ -1677,9 +1722,8 @@ impl AgentRuntime {
         call: ToolCall,
         _backend: &dyn ModelBackend,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
-    ) -> Result<(String, Option<TurnCancellation>)> {
+    ) -> Result<(String, Option<TurnCancellation>, bool)> {
         let name = call.function.name.clone();
-        let call_id = call.id.to_string();
         let (result, cancellation) = if let Some(cancellation) = *cancel.borrow() {
             (Err(anyhow!(cancellation.message())), Some(cancellation))
         } else {
@@ -1719,10 +1763,30 @@ impl AgentRuntime {
             watcher_task.abort();
             outcome
         };
-        let (output, failed) = match result {
-            Ok(output) => (output.into_text(), false),
-            Err(error) => (truncate_tool_output(format!("Error: {error:#}")), true),
+        let (output, failed, stop_turn) = match result {
+            Ok(output) => {
+                let stop_turn = output.stops_turn();
+                (output.into_text(), false, stop_turn)
+            }
+            Err(error) => (
+                truncate_tool_output(format!("Error: {error:#}")),
+                true,
+                false,
+            ),
         };
+        self.persist_tool_result(call, output, failed).await?;
+        self.refresh_context_estimate().await;
+        Ok((String::new(), cancellation, stop_turn))
+    }
+
+    async fn persist_tool_result(
+        &self,
+        call: ToolCall,
+        output: String,
+        failed: bool,
+    ) -> Result<()> {
+        let name = call.function.name.clone();
+        let call_id = call.id.to_string();
         let result = UserContent::tool_result_for(
             call.id,
             call.provider,
@@ -1745,8 +1809,7 @@ impl AgentRuntime {
             ])
             .await
             .context("cannot persist tool result boundary")?;
-        self.refresh_context_estimate().await;
-        Ok((String::new(), cancellation))
+        Ok(())
     }
 
     fn assistant_events(&self, content: &[AssistantContent]) -> Vec<EventKind> {

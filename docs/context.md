@@ -23,13 +23,13 @@ The model sees only selected tools. The simple spec selects:
 
 ```text
 read, write, edit, bash, grep, semantic_search, notes_list, notes_read, notes_add,
-notes_replace, notes_delete, session_list, session_set_name, session_send,
-apply_patch, code_exec, tool_search
+notes_replace, notes_delete, apply_patch, code_exec, tool_search
 ```
 
 Tool definitions are part of every request and therefore part of the measured
 context. Adding tools is not free. Prefer extending `code_exec` or an MCP server
-over adding another always-visible tool. MCP remains script-only.
+over adding another always-visible tool. MCP and the `session_*` tools remain
+script-only.
 
 ## Notes
 

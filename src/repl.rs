@@ -57,10 +57,11 @@ pub async fn run(host: &AgentHost, config: &Config) -> Result<()> {
         )
         .await
         {
-            Ok(answer) => {
+            Ok(Some(answer)) => {
                 println!("{answer}");
                 std::io::stdout().flush()?;
             }
+            Ok(None) => break,
             Err(error) => eprintln!("error: {error:#}"),
         }
     }

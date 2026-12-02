@@ -31,12 +31,21 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// working directory and process boundary as the rest of the session.
 pub(super) struct TraditionalToolsPlugin {
     cwd: PathBuf,
+    sanitize_environment: bool,
 }
 
 impl TraditionalToolsPlugin {
     pub(super) fn new(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
+            sanitize_environment: false,
+        }
+    }
+
+    pub(super) fn new_sanitized(cwd: &Path) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            sanitize_environment: true,
         }
     }
 }
@@ -47,7 +56,7 @@ impl Plugin for TraditionalToolsPlugin {
             ReadTool::new(&self.cwd).descriptor(),
             WriteTool::new(&self.cwd).descriptor(),
             EditTool::new(&self.cwd).descriptor(),
-            BashTool::new(&self.cwd).descriptor(),
+            BashTool::new(&self.cwd, self.sanitize_environment).descriptor(),
             search_descriptor(SearchToolKind::Grep),
             search_descriptor(SearchToolKind::Semantic),
         ]
@@ -57,7 +66,8 @@ impl Plugin for TraditionalToolsPlugin {
         host.model_tools.register(ReadTool::new(&self.cwd))?;
         host.model_tools.register(WriteTool::new(&self.cwd))?;
         host.model_tools.register(EditTool::new(&self.cwd))?;
-        host.model_tools.register(BashTool::new(&self.cwd))?;
+        host.model_tools
+            .register(BashTool::new(&self.cwd, self.sanitize_environment))?;
         let downloads = host.downloads()?;
         host.model_tools
             .register(SearchTool::grep(&self.cwd, downloads.clone()))?;
@@ -320,12 +330,14 @@ impl ModelTool for EditTool {
 #[derive(Clone)]
 struct BashTool {
     cwd: PathBuf,
+    sanitize_environment: bool,
 }
 
 impl BashTool {
-    fn new(cwd: &Path) -> Self {
+    fn new(cwd: &Path, sanitize_environment: bool) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
+            sanitize_environment,
         }
     }
 }
@@ -379,7 +391,8 @@ impl ModelTool for BashTool {
                 .unwrap_or(DEFAULT_BASH_TIMEOUT_MS)
                 .clamp(1, MAX_BASH_TIMEOUT_MS),
         );
-        let (stdout, stderr, status) = run_command(&cwd, &arguments.command, timeout).await?;
+        let (stdout, stderr, status) =
+            run_command(&cwd, &arguments.command, timeout, self.sanitize_environment).await?;
         let mut output = format!(
             "exit_code: {}\n",
             status
@@ -678,54 +691,72 @@ fn required_field(value: Option<String>, field: &str, tool: &str) -> Result<Stri
 }
 
 #[derive(Clone, Copy)]
-enum SteerOperation {
+enum SessionOperation {
     Send,
     List,
     Name,
+    Archive,
+    Restore,
 }
 
-impl SteerOperation {
+impl SessionOperation {
     fn name(self) -> &'static str {
         match self {
             Self::Send => "session_send",
             Self::List => "session_list",
             Self::Name => "session_set_name",
+            Self::Archive => "session_archive",
+            Self::Restore => "session_restore",
         }
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct SteerTool {
+pub(crate) struct SessionTool {
     state: CollaborationState,
-    op: SteerOperation,
+    op: SessionOperation,
 }
 
-impl SteerTool {
+impl SessionTool {
     pub(crate) fn send(state: CollaborationState) -> Self {
         Self {
             state,
-            op: SteerOperation::Send,
+            op: SessionOperation::Send,
         }
     }
 
     pub(crate) fn list(state: CollaborationState) -> Self {
         Self {
             state,
-            op: SteerOperation::List,
+            op: SessionOperation::List,
         }
     }
 
     pub(crate) fn set_name(state: CollaborationState) -> Self {
         Self {
             state,
-            op: SteerOperation::Name,
+            op: SessionOperation::Name,
+        }
+    }
+
+    pub(crate) fn archive(state: CollaborationState) -> Self {
+        Self {
+            state,
+            op: SessionOperation::Archive,
+        }
+    }
+
+    pub(crate) fn restore(state: CollaborationState) -> Self {
+        Self {
+            state,
+            op: SessionOperation::Restore,
         }
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SteerArguments {
+struct SessionArguments {
     target: Option<String>,
     message: Option<String>,
     name: Option<String>,
@@ -735,10 +766,10 @@ struct SteerArguments {
 }
 
 #[async_trait]
-impl ModelTool for SteerTool {
+impl ModelTool for SessionTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         let (description, properties, required) = match self.op {
-            SteerOperation::Send => (
+            SessionOperation::Send => (
                 "Send a text message to another online session in this process. Delivery defaults to `queue`; use `steer` to inject at the target's next model boundary.",
                 json!({
                     "target": {"type": "string", "description": "Online session name or stable session ID."},
@@ -749,17 +780,31 @@ impl ModelTool for SteerTool {
                 }),
                 json!(["target", "message"]),
             ),
-            SteerOperation::List => (
+            SessionOperation::List => (
                 "List online sessions in this process that can receive messages.",
                 json!({}),
                 json!([]),
             ),
-            SteerOperation::Name => (
+            SessionOperation::Name => (
                 "Assign a stable human-readable name to this session so other online sessions in this process can target it.",
                 json!({
                     "name": {"type": "string", "description": "New session name."}
                 }),
                 json!(["name"]),
+            ),
+            SessionOperation::Archive => (
+                "Archive a session only when the user explicitly asks. Omit target to archive the current session; UAT stops the script and ends the current turn immediately after this call. Another target must be an idle session in this process. Archiving preserves the transcript, notes, context, and pending input, but removes the session from the online list and rejects new messages.",
+                json!({
+                    "target": {"type": "string", "description": "Optional session name or stable session ID. Defaults to the current session."}
+                }),
+                json!([]),
+            ),
+            SessionOperation::Restore => (
+                "Restore an archived session only when the user explicitly asks. The target must be an open session in this process. Restoring preserves its data and resumes pending input.",
+                json!({
+                    "target": {"type": "string", "description": "Optional session name or stable session ID. Defaults to the current session."}
+                }),
+                json!([]),
             ),
         };
         ModelToolDescriptor {
@@ -775,13 +820,13 @@ impl ModelTool for SteerTool {
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        let arguments: SteerArguments = serde_json::from_value(arguments.clone())
+        let arguments: SessionArguments = serde_json::from_value(arguments.clone())
             .with_context(|| format!("invalid {} tool arguments", self.op.name()))?;
         match self.op {
-            SteerOperation::List => collaboration::list_participants(&self.state)
+            SessionOperation::List => collaboration::list_participants(&self.state)
                 .await
                 .map(Into::into),
-            SteerOperation::Name => {
+            SessionOperation::Name => {
                 let name = arguments
                     .name
                     .ok_or_else(|| anyhow::anyhow!("session_set_name requires `name`"))?;
@@ -792,7 +837,7 @@ impl ModelTool for SteerTool {
                     .await
                     .map(Into::into)
             }
-            SteerOperation::Send => {
+            SessionOperation::Send => {
                 let target = arguments
                     .target
                     .ok_or_else(|| anyhow::anyhow!("session_send requires `target`"))?;
@@ -812,6 +857,17 @@ impl ModelTool for SteerTool {
                 )
                 .await
                 .map(Into::into)
+            }
+            SessionOperation::Archive => {
+                let (output, stop_turn) =
+                    collaboration::archive_session(&self.state, arguments.target.as_deref())
+                        .await?;
+                Ok(ModelToolOutput::new(output).stop_turn(stop_turn))
+            }
+            SessionOperation::Restore => {
+                collaboration::restore_session(&self.state, arguments.target.as_deref())
+                    .await
+                    .map(Into::into)
             }
         }
     }
@@ -848,7 +904,7 @@ impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "code_exec".to_string(),
-            description: "Run a JavaScript script that calls the other tools. Use `tool_search(query)` to look up signatures, `bash(\"command\")`, `read(\"path\")`, `write(path, content)`, `edit(path, old, new)`, `grep(\"query\")`, `semantic_search(\"query\")`, `notes_list()`, `notes_read(id)`, `notes_add(title, content)`, `notes_replace(id, title, content)`, `notes_delete(id)`, `session_list()`, `session_set_name(name)`, `session_send(target, message)`, `apply_patch(patch)`, or `tool(name, arguments)`. MCP is script-only through the `mcp` object; use `tool_search(\"mcp\")` to discover operations. Calls return raw `complete`, `input_required`, or `task` responses; scripts control MRTR retries, task polling/cancellation, subscriptions, and notification draining. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
+            description: "Run a JavaScript script that calls the other tools. Use `tool_search(query)` to look up signatures, `bash(\"command\")`, `read(\"path\")`, `write(path, content)`, `edit(path, old, new)`, `grep(\"query\")`, `semantic_search(\"query\")`, `notes_list()`, `notes_read(id)`, `notes_add(title, content)`, `notes_replace(id, title, content)`, `notes_delete(id)`, `session_list()`, `session_set_name(name)`, `session_send(target, message, delivery?, reply?, in_reply_to?)`, `session_archive(target?)`, `session_restore(target?)`, `apply_patch(patch)`, or `tool(name, arguments)`. MCP is script-only through the `mcp` object; use `tool_search(\"mcp\")` to discover operations. Calls return raw `complete`, `input_required`, or `task` responses; scripts control MRTR retries, task polling/cancellation, subscriptions, and notification draining. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -867,17 +923,30 @@ impl ModelTool for CodeExecTool {
             bail!("code_exec script cannot be empty");
         }
         let sink = Arc::new(Mutex::new(String::new()));
+        let stop_output = Arc::new(Mutex::new(None::<String>));
         let mut context = boa_engine::Context::default();
         let mut limits = boa_engine::vm::RuntimeLimits::default();
         limits.set_loop_iteration_limit(5_000_000);
         limits.set_recursion_limit(512);
         context.set_runtime_limits(limits);
-        register_code_exec_functions(&mut context, self.tools.clone(), sink.clone())
-            .map_err(|error| anyhow::anyhow!("cannot initialize code_exec: {error}"))?;
+        register_code_exec_functions(
+            &mut context,
+            self.tools.clone(),
+            sink.clone(),
+            stop_output.clone(),
+        )
+        .map_err(|error| anyhow::anyhow!("cannot initialize code_exec: {error}"))?;
         let source = format!("(function() {{\n{}\n}})()", arguments.code);
         let result = tokio::task::block_in_place(|| {
             context.eval(boa_engine::Source::from_bytes(source.as_bytes()))
         });
+        if let Some(output) = stop_output
+            .lock()
+            .expect("code_exec stop-output lock poisoned")
+            .take()
+        {
+            return Ok(ModelToolOutput::new(output).stop_turn(true));
+        }
         let mut text = sink.lock().expect("code_exec output lock poisoned").clone();
         match result {
             Ok(value) => {
@@ -909,6 +978,7 @@ impl ModelTool for CodeExecTool {
 #[derive(Clone, Copy)]
 enum JsArgKind {
     String,
+    OptionalString,
     Json,
 }
 
@@ -1009,7 +1079,20 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
         args: &[
             ("target", JsArgKind::String),
             ("message", JsArgKind::String),
+            ("delivery", JsArgKind::OptionalString),
+            ("reply", JsArgKind::OptionalString),
+            ("in_reply_to", JsArgKind::OptionalString),
         ],
+    },
+    DirectFunction {
+        js_name: "session_archive",
+        tool_name: "session_archive",
+        args: &[("target", JsArgKind::OptionalString)],
+    },
+    DirectFunction {
+        js_name: "session_restore",
+        tool_name: "session_restore",
+        args: &[("target", JsArgKind::OptionalString)],
     },
     DirectFunction {
         js_name: "apply_patch",
@@ -1171,12 +1254,13 @@ fn register_code_exec_functions(
     context: &mut boa_engine::Context,
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
     sink: Arc<Mutex<String>>,
+    stop_output: Arc<Mutex<Option<String>>>,
 ) -> boa_engine::JsResult<()> {
     register_output_function(context, "text", sink.clone())?;
     register_output_function(context, "print", sink)?;
-    register_tool_function(context, tools.clone())?;
+    register_tool_function(context, tools.clone(), stop_output.clone())?;
     for function in DIRECT_FUNCTIONS {
-        register_direct_function(context, function, tools.clone())?;
+        register_direct_function(context, function, tools.clone(), stop_output.clone())?;
     }
     for function in MCP_FUNCTIONS {
         register_mcp_function(context, function, tools.clone())?;
@@ -1207,6 +1291,7 @@ fn register_output_function(
 fn register_tool_function(
     context: &mut boa_engine::Context,
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    stop_output: Arc<Mutex<Option<String>>>,
 ) -> boa_engine::JsResult<()> {
     let function = native_function!(move |_this, args, context| {
         let name_value = args
@@ -1219,9 +1304,7 @@ fn register_tool_function(
         let arguments = js_json_argument(arguments_value, context, "tool arguments")?;
         let output =
             call_tool(&tools, &name, arguments).map_err(|error| js_error(format!("{error:#}")))?;
-        Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
-            output.as_str(),
-        )))
+        tool_output_to_js(output, &stop_output)
     });
     context.register_global_builtin_callable(boa_engine::JsString::from("tool"), 2, function)
 }
@@ -1230,6 +1313,7 @@ fn register_direct_function(
     context: &mut boa_engine::Context,
     function: &DirectFunction,
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    stop_output: Arc<Mutex<Option<String>>>,
 ) -> boa_engine::JsResult<()> {
     let js_name = function.js_name;
     let tool_name = function.tool_name;
@@ -1238,15 +1322,29 @@ fn register_direct_function(
         let arguments = build_arguments(args, context, spec)?;
         let output = call_tool(&tools, tool_name, arguments)
             .map_err(|error| js_error(format!("{error:#}")))?;
-        Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
-            output.as_str(),
-        )))
+        tool_output_to_js(output, &stop_output)
     });
     context.register_global_builtin_callable(
         boa_engine::JsString::from(js_name),
         spec.len(),
         native,
     )
+}
+
+fn tool_output_to_js(
+    output: ModelToolOutput,
+    stop_output: &Arc<Mutex<Option<String>>>,
+) -> boa_engine::JsResult<boa_engine::JsValue> {
+    if output.stops_turn() {
+        stop_output
+            .lock()
+            .expect("code_exec stop-output lock poisoned")
+            .replace(output.into_text());
+        return Err(boa_engine::error::PanicError::new("turn stopped by tool request").into());
+    }
+    Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
+        output.text(),
+    )))
 }
 
 fn register_mcp_function(
@@ -1294,11 +1392,19 @@ fn build_arguments(
 ) -> boa_engine::JsResult<Value> {
     let mut object = serde_json::Map::new();
     for (index, (name, kind)) in spec.iter().enumerate() {
-        let value = args
-            .get(index)
-            .ok_or_else(|| js_error(format!("missing argument `{name}`")))?;
+        let Some(value) = args.get(index) else {
+            if matches!(kind, JsArgKind::OptionalString) {
+                continue;
+            }
+            return Err(js_error(format!("missing argument `{name}`")));
+        };
+        if matches!(kind, JsArgKind::OptionalString) && (value.is_undefined() || value.is_null()) {
+            continue;
+        }
         let value = match kind {
-            JsArgKind::String => Value::String(js_string(value, context)?),
+            JsArgKind::String | JsArgKind::OptionalString => {
+                Value::String(js_string(value, context)?)
+            }
             JsArgKind::Json => js_json_argument(value, context, name)?,
         };
         object.insert((*name).to_string(), value);
@@ -1363,7 +1469,7 @@ fn call_mcp(
 ) -> boa_engine::JsResult<boa_engine::JsValue> {
     let output =
         call_tool(tools, "mcp", arguments).map_err(|error| js_error(format!("{error:#}")))?;
-    let value: Value = serde_json::from_str(&output)
+    let value: Value = serde_json::from_str(output.text())
         .map_err(|error| js_error(format!("mcp returned invalid JSON: {error}")))?;
     boa_engine::JsValue::from_json(&value, context)
 }
@@ -1380,25 +1486,27 @@ fn call_tool(
     tools: &Arc<OnceLock<Weak<ModelToolRegistry>>>,
     name: &str,
     args: Value,
-) -> Result<String> {
+) -> Result<ModelToolOutput> {
     let registry = tools
         .get()
         .and_then(Weak::upgrade)
         .ok_or_else(|| anyhow::anyhow!("tool registry is not ready"))?;
     let result = tokio::runtime::Handle::current()
         .block_on(async { registry.dispatch_internal(name, &args).await });
-    result
-        .map(|output| output.text().to_string())
-        .map_err(|error| anyhow::anyhow!("tool {name} failed: {error:#}"))
+    result.map_err(|error| anyhow::anyhow!("tool {name} failed: {error:#}"))
 }
 
 async fn run_command(
     cwd: &Path,
     script: &str,
     timeout: Duration,
+    sanitize_environment: bool,
 ) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus)> {
     let mut command = Command::new(shell_executable());
     shell_arguments(&mut command);
+    if sanitize_environment {
+        crate::process::sanitize_command_environment(&mut command);
+    }
     command
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -1532,7 +1640,7 @@ mod tests {
     #[tokio::test]
     async fn bash_returns_output_and_exit_code() {
         let directory = tempfile::tempdir().unwrap();
-        let bash = BashTool::new(directory.path());
+        let bash = BashTool::new(directory.path(), false);
         let output = bash
             .execute(&json!({"command": "printf 'hello\\n'; exit 3"}))
             .await
@@ -1549,7 +1657,7 @@ mod tests {
         fs::write(directory.path().join("sub/marker.txt"), "found\n")
             .await
             .unwrap();
-        let bash = BashTool::new(directory.path());
+        let bash = BashTool::new(directory.path(), false);
         let output = bash
             .execute(&json!({"command": "cat marker.txt", "cwd": "sub"}))
             .await
@@ -1621,12 +1729,14 @@ mod tests {
         registry.register(NamedTool("semantic_search")).unwrap();
         registry.register(NamedTool("notes_list")).unwrap();
         registry.register(NamedTool("session_send")).unwrap();
+        registry.register(NamedTool("session_archive")).unwrap();
+        registry.register(NamedTool("session_restore")).unwrap();
         let registry = Arc::new(registry);
         let tool = CodeExecTool::new();
         tool.bind(Arc::downgrade(&registry));
         let result = tool
             .execute(&json!({
-                "code": "text(grep(\"x\")); text(semantic_search(\"y\")); text(notes_list()); text(session_send(\"a\", \"b\"));"
+                "code": "text(grep(\"x\")); text(semantic_search(\"y\")); text(notes_list()); text(session_send(\"a\", \"b\", \"steer\", \"requested\", \"m1\")); text(session_archive()); text(session_restore(\"Crane\"));"
             }))
             .await
             .unwrap();
@@ -1634,6 +1744,8 @@ mod tests {
         assert!(result.text().contains("semantic_search:"));
         assert!(result.text().contains("notes_list:{}"));
         assert!(result.text().contains("session_send:"));
+        assert!(result.text().contains("session_archive:{}"));
+        assert!(result.text().contains("session_restore:"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1689,6 +1801,7 @@ mod tests {
         let mut registry = ModelToolRegistry::new();
         registry.register(EchoTool).unwrap();
         registry.register(McpStubTool).unwrap();
+        registry.register(NamedTool("session_archive")).unwrap();
         let search = super::super::tool_search::ToolSearchTool::new();
         registry.register(search.clone()).unwrap();
         let registry = Arc::new(registry);
@@ -1698,6 +1811,11 @@ mod tests {
         let direct = search.execute(&json!({"query": "echo"})).await.unwrap();
         assert!(direct.text().contains("text: string"));
         assert!(!direct.text().contains("Stub MCP"));
+        let hidden = search
+            .execute(&json!({"query": "session_archive"}))
+            .await
+            .unwrap();
+        assert!(hidden.text().contains("session_archive"));
 
         let code = CodeExecTool::new();
         code.bind(Arc::downgrade(&registry));

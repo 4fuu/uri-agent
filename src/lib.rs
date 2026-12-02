@@ -11,6 +11,7 @@ pub mod oauth;
 pub mod plugin;
 mod process;
 pub mod prompts;
+pub mod remote;
 pub mod repl;
 mod retrieval;
 pub mod runtime;

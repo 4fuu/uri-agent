@@ -107,15 +107,15 @@ UAT 只向模型暴露少量工具：
 | `notes_add` | 添加持久会话笔记 |
 | `notes_replace` | 替换持久会话笔记 |
 | `notes_delete` | 删除持久会话笔记 |
-| `session_list` | 列出当前进程的在线会话 |
-| `session_set_name` | 命名当前会话 |
-| `session_send` | 向其他在线会话发送消息 |
 | `apply_patch` | 应用一个事务性的多文件 Codex 风格 patch |
 | `code_exec` | 运行 JavaScript 脚本，在脚本内调用其他工具和脚本专用的 `mcp` 对象 |
 | `tool_search` | 按名称、模块或关键词查询工具与 MCP 的完整签名 |
 
 `code_exec` 的中间工具输出留在脚本内。只有传给 `text(...)`、`print` 的值或
-非空返回值进入模型上下文。
+非空返回值进入模型上下文。`session_*` 工具同样只在脚本内可用：
+`session_list()`、`session_set_name(name)`、
+`session_send(target, message, delivery?, reply?, in_reply_to?)`、
+`session_archive(target?)` 和 `session_restore(target?)`。
 
 ```js
 const files = grep("TODO");
@@ -210,13 +210,19 @@ uat --cwd /path/to/project acp
 后可以恢复待处理输入；接近模型上限时用摘要做上下文检查点。`notes_*` 工具是
 持久工作记录，`grep` 和 `semantic_search` 面向当前工作区。
 
-`session_list`、`session_set_name` 和 `session_send` 用于协调同一进程内的
-在线会话。`session_send` 使用 `delivery: "steer"` 在目标的下一个模型边界注入，
-使用 `delivery: "queue"` 安排到后续 turn。发送成功只代表目标持久接收了消息，
-不代表任务已经完成。
+`session_list`、`session_set_name` 和 `session_send` 在 `code_exec` 内协调
+同一进程的在线会话。`session_send` 使用 `delivery: "steer"` 在目标的下一个
+模型边界注入，使用 `delivery: "queue"` 安排到后续 turn。发送成功只代表目标
+持久接收了消息，不代表任务已经完成。
+
+只有用户明确要求时才使用 `session_archive(target?)`。它可以归档当前会话，
+或同一进程内的另一个空闲会话。归档当前会话后，脚本立即停止，UAT 在工具
+调用结束时结束 turn，不再请求模型，也不返回最终答案。`session_restore(target?)`
+恢复当前进程内仍打开的已归档会话，并继续处理其待处理输入。
 
 已归档会话保留上下文、笔记、事件和待处理输入，但不会出现在会话工具中，也
-拒绝 HTTP 消息。归档状态跨重启保留，通过 HTTP 归档接口修改。
+拒绝 HTTP 消息。归档状态跨重启保留，通过 HTTP 归档接口或 `session_restore`
+修改。
 
 ## MCP
 
@@ -269,6 +275,7 @@ UAT 读取 `<config>/settings.json`、项目 `.uat/settings.json`、环境变量
 - [工具与 code_exec](docs/tools.md)
 - [配置](docs/configuration.md)
 - [会话与 HTTP](docs/sessions.md)
+- [分配器与远程执行器](docs/executors.md)
 - [项目上下文](docs/context.md)
 - [开发](docs/development.md)
 

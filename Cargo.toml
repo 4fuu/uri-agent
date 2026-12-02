@@ -21,7 +21,7 @@ path = "src/main.rs"
 agent-client-protocol = { version = "=5.6.1", features = ["stdio", "unstable_protocol_v2"] }
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }

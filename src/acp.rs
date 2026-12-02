@@ -316,7 +316,7 @@ fn v1_agent(
                         let _transition = session.transition.lock().await;
                         session.pending.fetch_sub(1, Ordering::AcqRel);
                         match answer {
-                            Ok(answer) => {
+                            Ok(Some(answer)) => {
                                 record_answer(&session, &answer).await?;
                                 connection.send_notification(v1::SessionNotification::new(
                                     request.session_id.clone(),
@@ -324,6 +324,10 @@ fn v1_agent(
                                         v1::ContentBlock::from(answer),
                                     )),
                                 ))?;
+                                responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))
+                            }
+                            Ok(None) => {
+                                session.persist().await?;
                                 responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))
                             }
                             Err(error) => {
@@ -739,7 +743,7 @@ async fn run_v2_prompt(
     let pending = session.pending.fetch_sub(1, Ordering::AcqRel);
     session.persist().await?;
     match answer {
-        Ok(answer) => {
+        Ok(Some(answer)) => {
             let agent_message_id = record_answer(&session, &answer).await?;
             connection.send_notification(v2::UpdateSessionNotification::new(
                 session_id.clone(),
@@ -749,6 +753,7 @@ async fn run_v2_prompt(
                 ),
             ))?;
         }
+        Ok(None) => {}
         Err(error) => {
             if pending == 1 {
                 let stop = if error.to_string().contains("cancelled") {

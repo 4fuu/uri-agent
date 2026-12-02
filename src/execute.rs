@@ -247,9 +247,6 @@ pub(crate) fn simple_spec(
         "notes_add",
         "notes_replace",
         "notes_delete",
-        "session_list",
-        "session_set_name",
-        "session_send",
         "apply_patch",
         "code_exec",
         "tool_search",
@@ -295,7 +292,7 @@ async fn run_agent(agent: &AgentHandle, prompt: &AgentPrompt, jsonl: bool) -> Re
         }
     }
     let answer = result?;
-    if !jsonl {
+    if !jsonl && let Some(answer) = answer {
         println!("{answer}");
     }
     Ok(())
@@ -335,7 +332,7 @@ pub(crate) async fn run_turn(
     updates: broadcast::Receiver<SessionUpdate>,
     progress: impl FnMut(String),
     cancellation: CancellationToken,
-) -> Result<String> {
+) -> Result<Option<String>> {
     run_turn_prompt(
         runtime,
         AgentPrompt::text(prompt),
@@ -352,10 +349,12 @@ pub(crate) async fn run_turn_prompt(
     mut updates: broadcast::Receiver<SessionUpdate>,
     mut progress: impl FnMut(String),
     cancellation: CancellationToken,
-) -> Result<String> {
+) -> Result<Option<String>> {
+    let mutation = runtime.session_mutation_lock().await;
     let session = runtime.session().clone();
     let mut completions = runtime.subscribe_turn_completions();
     let submission = runtime.submit_prompt_exclusive(prompt).await?;
+    drop(mutation);
     let submission_id = submission.id;
     let mut cancelling = false;
     loop {
@@ -390,9 +389,12 @@ pub(crate) async fn run_turn_prompt(
                     bail!("the turn was cancelled");
                 }
                 return match completion.outcome {
-                    TurnOutcome::Completed => session.last_assistant_text().await.ok_or_else(|| {
-                        anyhow!("the turn finished without an assistant answer")
-                    }),
+                    TurnOutcome::Completed => Ok(Some(
+                        session.last_assistant_text().await.ok_or_else(|| {
+                            anyhow!("the turn finished without an assistant answer")
+                        })?,
+                    )),
+                    TurnOutcome::Archived => Ok(None),
                     TurnOutcome::Cancelled => bail!("the turn was cancelled"),
                     TurnOutcome::Failed(error) => bail!("{error}"),
                 };
@@ -578,9 +580,6 @@ mod tests {
                 "notes_add",
                 "notes_replace",
                 "notes_delete",
-                "session_list",
-                "session_set_name",
-                "session_send",
                 "apply_patch",
                 "code_exec",
                 "tool_search"

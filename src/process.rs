@@ -7,6 +7,32 @@ use tokio::process::{Child, Command};
 #[allow(dead_code)]
 pub(crate) const PWSH_STDIN_BOOTSTRAP: &str = "$__uat_source = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([Console]::In.ReadToEnd())); & ([ScriptBlock]::Create($__uat_source))";
 
+pub(crate) fn sanitize_command_environment(command: &mut Command) {
+    command.env_clear();
+    for name in SAFE_ENVIRONMENT {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
+#[cfg(unix)]
+const SAFE_ENVIRONMENT: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TERM",
+];
+
+#[cfg(windows)]
+const SAFE_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+];
+
 /// Owns the platform execution boundary around a root child. Dropping the
 /// owner terminates processes that remain in that boundary.
 pub(crate) struct ProcessTree {
@@ -254,11 +280,30 @@ mod windows_job {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::ProcessTree;
+    use super::{ProcessTree, sanitize_command_environment};
     use std::process::Stdio;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
+
+    #[test]
+    fn sanitized_environment_drops_credentials() {
+        let mut command = Command::new("uat-test");
+        command.env("UAT_CONTROL_TOKEN", "secret");
+        command.env("OPENAI_API_KEY", "secret");
+        sanitize_command_environment(&mut command);
+        let environments = command.as_std().get_envs().collect::<Vec<_>>();
+        assert!(
+            !environments
+                .iter()
+                .any(|(name, _)| name.to_str() == Some("UAT_CONTROL_TOKEN"))
+        );
+        assert!(
+            !environments
+                .iter()
+                .any(|(name, _)| name.to_str() == Some("OPENAI_API_KEY"))
+        );
+    }
 
     #[tokio::test]
     async fn spawned_process_cannot_write_the_controlling_terminal() {

@@ -14,6 +14,18 @@ async fn main() -> Result<()> {
         anyhow::bail!("`--image` requires `-x`");
     }
     let image_paths = cli.image.clone();
+    if matches!(
+        &cli.command,
+        Some(uat::config::Subcommand::Allocator { .. })
+            | Some(uat::config::Subcommand::Executor { .. })
+            | Some(uat::config::Subcommand::Workspace { .. })
+    ) {
+        if let Err(error) = uat::remote::cli::run(&cli).await {
+            eprintln!("{}", serde_json::json!({"error": format!("{error:#}")}));
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(uat::config::Subcommand::Docs { topic }) = &cli.command {
         print!("{}", uat::builtins::docs_output(topic.as_deref())?);
         return Ok(());

@@ -22,6 +22,7 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/execute.rs` | Non-interactive `-x` mode and shared turn helper |
 | `src/repl.rs` | Line REPL |
 | `src/serve.rs` | HTTP ingress |
+| `src/remote/` | SQLite control-plane state, allocator/executor WSS, stdio adapter bridge, remote tool routing |
 | `src/acp.rs` | ACP v1/v2 stdio adapter over the ordinary session runtime |
 | `src/retrieval/` | Local semantic code index |
 | `src/tool_download.rs` | Download and verify ripgrep and binary assets |
@@ -82,14 +83,17 @@ the active model does not advertise image input.
 ## Invariants
 
 - `notes_*`, `session_*`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools. Each direct tool has one action; `code_exec` exposes the same names as JavaScript functions.
-- `tool_search` reads the registry catalog independently of direct-tool selection; MCP stays script-only.
+- `tool_search` reads the registry catalog independently of direct-tool selection; MCP and `session_*` stay script-only in the standard surface.
 - The model returns text; answer files and process composition belong to callers.
 - Event APIs expose complete persisted events and live updates. Field selection
   and filtering belong to callers, not the runtime.
 - Sessions remain append-only. A turn boundary is durable before completion is
   published.
 - Session tools resolve open handles in the current process. The archived flag
-  is persistent and excludes a session from the online set.
+  is persistent and excludes a session from the online set. Archiving the
+  current session ends its active turn after the tool result is persisted;
+  skipped sibling tool calls receive failed not-executed results so history
+  stays paired.
 - A steer accepted while a turn is active is injected at a model boundary. If
   the session is idle, it becomes a queued prompt.
 - Project instructions are frozen into the startup context and never
@@ -126,6 +130,12 @@ cargo build --bin uat
 ./target/debug/uat docs tools.md
 ```
 
+For allocator, executor, binding, or WSS changes, run the remote integration tests:
+
+```bash
+cargo test --lib remote::
+```
+
 Start the HTTP server and exercise `GET /v1/health`, `POST /v1/messages`, and
 `GET /v1/sessions/{id}` against a local model or a stub provider. The HTTP
 server refuses a non-loopback address without `UAT_HTTP_TOKEN`.
@@ -139,7 +149,8 @@ see extra runnable providers.
 - Put behavior in its owning module; do not add a wrapper when the existing
   source of truth can change.
 - Keep the tool surface small. Prefer `code_exec` composition or an MCP server
-  over a new always-visible tool. MCP must remain script-only.
+  over a new always-visible tool. MCP and `session_*` must remain script-only in
+  the standard surface.
 - Update the owning document for domain behavior and both root READMEs for
   public setup or top-level behavior.
 - Do not commit credentials, session databases, generated run files, `.uat/`,
