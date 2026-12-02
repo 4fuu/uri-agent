@@ -37,10 +37,12 @@ const INITIAL_RECALL: usize = 200;
 const MAX_RECALL: usize = 2_000;
 const RRF_K: f32 = 60.0;
 const WRITE_BATCH: usize = 256;
+const CONVERSATION_EXTRACTOR_VERSION: &str = "conversation-records-v1";
+const CONVERSATION_FRAGMENT_CHARS: usize = 1_024;
+const CONVERSATION_FRAGMENT_OVERLAP: usize = 154;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SearchMode {
-    #[cfg_attr(not(test), allow(dead_code))]
     Semantic,
     Hybrid,
 }
@@ -109,7 +111,6 @@ impl CorpusCatalog {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn all_sources(&self) -> BTreeSet<String> {
         self.sources.keys().cloned().collect()
     }
@@ -160,6 +161,114 @@ impl CorpusSnapshot {
     pub(crate) fn len(&self) -> usize {
         self.fragments.values().map(Vec::len).sum()
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConversationDocument {
+    pub(crate) session_id: String,
+    pub(crate) cwd: String,
+    pub(crate) anchor: String,
+    pub(crate) header: String,
+    pub(crate) text: String,
+    pub(crate) record_type: String,
+    pub(crate) window_id: u64,
+}
+
+pub(crate) fn conversation_source_key(session_id: &str, anchor: &str) -> String {
+    format!("{session_id}/{anchor}")
+}
+
+pub(crate) fn conversation_catalog(documents: &[ConversationDocument]) -> CorpusCatalog {
+    CorpusCatalog::new(documents.iter().map(|document| {
+        let key = conversation_source_key(&document.session_id, &document.anchor);
+        let revision = Fragment::stable_id(&[
+            &document.cwd,
+            &document.header,
+            &document.text,
+            &document.record_type,
+            &document.window_id.to_string(),
+        ]);
+        (key, revision)
+    }))
+}
+
+pub(crate) fn conversation_snapshot(
+    catalog: CorpusCatalog,
+    sources: BTreeSet<String>,
+    documents: Vec<ConversationDocument>,
+) -> Result<CorpusSnapshot> {
+    let mut fragments = BTreeMap::<String, Vec<Fragment>>::new();
+    for document in documents {
+        let catalog_source = conversation_source_key(&document.session_id, &document.anchor);
+        ensure!(
+            sources.contains(&catalog_source),
+            "conversation snapshot contains an unrequested source: {catalog_source}"
+        );
+        let group_id = Fragment::stable_id(&[&document.session_id, &document.anchor]);
+        for (index, text) in conversation_chunks(&document.text).into_iter().enumerate() {
+            fragments
+                .entry(catalog_source.clone())
+                .or_default()
+                .push(Fragment {
+                    id: Fragment::stable_id(&[&group_id, &index.to_string(), &text]),
+                    group_id: group_id.clone(),
+                    catalog_source: catalog_source.clone(),
+                    source: document.session_id.clone(),
+                    anchor: document.anchor.clone(),
+                    label: document.header.clone(),
+                    embedding_text: format!(
+                        "session: {}\nworking directory: {}\n{}\n{}",
+                        document.session_id, document.cwd, document.header, text
+                    ),
+                    text,
+                    record_type: document.record_type.clone(),
+                    window_id: document.window_id,
+                });
+        }
+        fragments.entry(catalog_source).or_default();
+    }
+    for source in sources {
+        fragments.entry(source).or_default();
+    }
+    CorpusSnapshot::new(catalog, fragments)
+}
+
+pub(crate) fn conversation_spec(
+    namespace: &str,
+    identity: &str,
+    corpus: &str,
+    source: String,
+) -> Result<IndexSpec> {
+    IndexSpec::new(
+        namespace,
+        identity,
+        corpus,
+        source,
+        CONVERSATION_EXTRACTOR_VERSION,
+    )
+}
+
+fn conversation_chunks(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let boundaries = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .collect::<Vec<_>>();
+    let count = boundaries.len() - 1;
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < count {
+        let end = (start + CONVERSATION_FRAGMENT_CHARS).min(count);
+        chunks.push(text[boundaries[start]..boundaries[end]].to_string());
+        if end == count {
+            break;
+        }
+        start = end.saturating_sub(CONVERSATION_FRAGMENT_OVERLAP);
+    }
+    chunks
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +334,8 @@ pub(crate) struct SearchHit {
     pub(crate) text: String,
     #[allow(dead_code)]
     pub(crate) record_type: String,
+    pub(crate) anchor: String,
+    pub(crate) window_id: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -234,7 +345,6 @@ pub(crate) struct SearchFilter {
 }
 
 impl SearchFilter {
-    #[cfg(test)]
     pub(crate) fn conversation(
         record_types: impl IntoIterator<Item = String>,
         window_id: Option<u64>,
@@ -350,7 +460,6 @@ async fn index_checkpoint(spec: &IndexSpec) -> Result<IndexCheckpoint> {
     .await
 }
 
-#[cfg(test)]
 pub(crate) async fn index_status(spec: &IndexSpec, catalog: &CorpusCatalog) -> Result<IndexStatus> {
     let spec = spec.clone();
     let catalog = catalog.clone();
@@ -361,7 +470,6 @@ pub(crate) async fn index_status(spec: &IndexSpec, catalog: &CorpusCatalog) -> R
     .await
 }
 
-#[cfg(test)]
 async fn rebuild_index(
     spec: &IndexSpec,
     snapshot: CorpusSnapshot,
@@ -497,7 +605,29 @@ where
     bail!("{retry_message}")
 }
 
-#[cfg(test)]
+pub(crate) async fn rebuild_live_corpus<C, Rebuild, RebuildFuture>(
+    rebuild: Rebuild,
+    retry_message: &str,
+    cancellation: CancellationToken,
+) -> Result<IndexStatus>
+where
+    C: LiveCorpus,
+    Rebuild: Fn() -> RebuildFuture + Send,
+    RebuildFuture: Future<Output = Result<C>> + Send,
+{
+    for _ in 0..MAX_INDEX_RETRIES {
+        let corpus = rebuild().await?;
+        let snapshot = corpus
+            .snapshot(corpus.catalog().all_sources(), cancellation.clone())
+            .await?;
+        let status = rebuild_index(corpus.spec(), snapshot, cancellation.clone()).await?;
+        if rebuild().await?.catalog() == corpus.catalog() {
+            return Ok(status);
+        }
+    }
+    bail!("{retry_message}")
+}
+
 fn rebuild_index_blocking(
     spec: &IndexSpec,
     snapshot: CorpusSnapshot,
@@ -863,6 +993,8 @@ struct RankedDoc {
     label: String,
     text: String,
     record_type: String,
+    anchor: String,
+    window_id: u64,
 }
 
 impl RankedDoc {
@@ -878,6 +1010,8 @@ impl RankedDoc {
                 .get_string("record_type")?
                 .unwrap_or_default()
                 .to_string(),
+            anchor: required_string(doc, "anchor")?,
+            window_id: doc.get_u64("window_id")?.unwrap_or_default(),
         })
     }
 
@@ -887,6 +1021,8 @@ impl RankedDoc {
             label: self.label,
             text: self.text,
             record_type: self.record_type,
+            anchor: self.anchor,
+            window_id: self.window_id,
         }
     }
 }
@@ -899,7 +1035,15 @@ fn vector_query(
 ) -> Result<Vec<RankedDoc>> {
     let mut query = SearchQuery::new("embedding", vector, limit as i32)?;
     query.set_include_vector(false)?;
-    query.set_output_fields(&["group_id", "source", "label", "text", "record_type"])?;
+    query.set_output_fields(&[
+        "group_id",
+        "source",
+        "label",
+        "text",
+        "record_type",
+        "anchor",
+        "window_id",
+    ])?;
     if let Some(filter) = filter {
         query.set_filter(filter)?;
     }
@@ -920,7 +1064,15 @@ fn keyword_query(
     fts.set_match_string(text)?;
     let mut query = SearchQuery::fts("text", &fts, limit as i32)?;
     query.set_include_vector(false)?;
-    query.set_output_fields(&["group_id", "source", "label", "text", "record_type"])?;
+    query.set_output_fields(&[
+        "group_id",
+        "source",
+        "label",
+        "text",
+        "record_type",
+        "anchor",
+        "window_id",
+    ])?;
     if let Some(filter) = filter {
         query.set_filter(filter)?;
     }
@@ -1282,6 +1434,8 @@ mod tests {
             label: String::new(),
             text: source.to_string(),
             record_type: String::new(),
+            anchor: String::new(),
+            window_id: 0,
         }
     }
 
@@ -1357,6 +1511,44 @@ mod tests {
         });
         assert_eq!(cached.unwrap(), 42);
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn conversation_snapshots_keep_stable_anchors_and_window_ids() {
+        let documents = vec![
+            ConversationDocument {
+                session_id: "session".to_string(),
+                cwd: "/workspace".to_string(),
+                anchor: "r10".to_string(),
+                header: "[user id=r10 window=1]".to_string(),
+                text: "shared wording".to_string(),
+                record_type: "user".to_string(),
+                window_id: 1,
+            },
+            ConversationDocument {
+                session_id: "session".to_string(),
+                cwd: "/workspace".to_string(),
+                anchor: "r20".to_string(),
+                header: "[user id=r20 window=2]".to_string(),
+                text: "shared wording".to_string(),
+                record_type: "user".to_string(),
+                window_id: 2,
+            },
+        ];
+        let catalog = conversation_catalog(&documents);
+        let sources = catalog.all_sources();
+        let snapshot = conversation_snapshot(catalog, sources, documents).unwrap();
+        assert_eq!(snapshot.len(), 2);
+        let anchors = snapshot
+            .fragments
+            .values()
+            .flatten()
+            .map(|fragment| (fragment.anchor.clone(), fragment.window_id))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            anchors,
+            BTreeSet::from([("r10".to_string(), 1), ("r20".to_string(), 2)])
+        );
     }
 
     #[test]

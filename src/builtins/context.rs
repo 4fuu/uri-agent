@@ -2,14 +2,26 @@
 //! the append-only session log; the model reaches it through the `notes_*`
 //! tools, and the runtime reads the same events when it injects context.
 
-use crate::compaction::{self, ContextAccuracy, ContextUsage};
+use crate::builtins::history::{
+    ConversationRecord, RecordType, RecordTypes, WindowRange, conversation_records,
+    parse_record_id, record_id, records_around, validate_anchor, window_ranges,
+};
+use crate::context_meter::{self, ContextAccuracy, ContextUsage};
+use crate::retrieval::{
+    ConversationDocument, CorpusCatalog, IndexSpec, IndexState, LiveCorpus, SearchFilter,
+    SearchMode, conversation_catalog, conversation_snapshot, conversation_source_key,
+    conversation_spec, index_status, rebuild_live_corpus, search_live_corpus,
+};
 use crate::session::{EventKind, Session, SessionEvent};
 use anyhow::{Result, anyhow, bail};
-use std::collections::BTreeMap;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::future::ready;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 const MAX_ACTIVE_NOTES: usize = 20;
 const NOTE_BUDGET_PERCENT: usize = 20;
@@ -18,6 +30,47 @@ const CONTEXT_SAFETY_TOKENS: usize = 4_096;
 const MAX_TITLE_CHARS: usize = 120;
 const DEFAULT_NOTE_READ_CHARS: usize = 7_000;
 const MAX_NOTE_READ_CHARS: usize = 7_000;
+const DEFAULT_HISTORY_LIMIT: usize = 20;
+const MAX_HISTORY_LIMIT: usize = 50;
+const DEFAULT_AROUND_COUNT: usize = 10;
+const MAX_AROUND_TOTAL: usize = 50;
+const MAX_QUERY_CHARS: usize = 500;
+const MAX_RECORD_CHARS: usize = 6_000;
+const MAX_HISTORY_OUTPUT_TOKENS: usize = 7_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContextSearchMode {
+    Exact,
+    Semantic,
+    Hybrid,
+}
+
+impl ContextSearchMode {
+    pub(super) fn parse(value: Option<&str>) -> Result<Self> {
+        match value.unwrap_or("exact") {
+            "exact" => Ok(Self::Exact),
+            "semantic" => Ok(Self::Semantic),
+            "hybrid" => Ok(Self::Hybrid),
+            _ => bail!("context search mode must be exact, semantic, or hybrid"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Semantic => "semantic",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    fn retrieval_mode(self) -> Option<SearchMode> {
+        match self {
+            Self::Exact => None,
+            Self::Semantic => Some(SearchMode::Semantic),
+            Self::Hybrid => Some(SearchMode::Hybrid),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ContextState {
@@ -29,6 +82,8 @@ struct ContextStateInner {
     context_window: AtomicUsize,
     base_context_tokens: AtomicUsize,
     usage: RwLock<ContextUsage>,
+    rollover_enabled: AtomicBool,
+    pending_rollover: Mutex<Option<String>>,
     note_write: Mutex<()>,
 }
 
@@ -43,6 +98,8 @@ impl ContextState {
                     tokens: 0,
                     accuracy: ContextAccuracy::Estimated,
                 }),
+                rollover_enabled: AtomicBool::new(true),
+                pending_rollover: Mutex::new(None),
                 note_write: Mutex::new(()),
             }),
         }
@@ -65,6 +122,34 @@ impl ContextState {
             .usage
             .write()
             .expect("context usage lock poisoned") = usage;
+    }
+
+    pub(crate) async fn take_rollover_request(&self) -> Option<String> {
+        self.inner.pending_rollover.lock().await.take()
+    }
+
+    pub(crate) fn set_rollover_enabled(&self, enabled: bool) {
+        self.inner
+            .rollover_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    pub(crate) async fn request_rollover(&self, handoff: &str) -> Result<String> {
+        if !self.inner.rollover_enabled.load(Ordering::Acquire) {
+            bail!("context rollover is disabled");
+        }
+        if context_meter::estimate_text_tokens(handoff) > context_meter::MAX_HANDOFF_TOKENS {
+            bail!(
+                "context rollover handoff exceeds {} estimated tokens",
+                context_meter::MAX_HANDOFF_TOKENS
+            );
+        }
+        let mut pending = self.inner.pending_rollover.lock().await;
+        if pending.is_some() {
+            bail!("a context rollover is already requested");
+        }
+        *pending = Some(handoff.to_string());
+        Ok("Context rollover requested. It will start after all tool results from this response are durably recorded.".to_string())
     }
 
     fn note_budget(&self) -> NoteBudget {
@@ -138,10 +223,6 @@ impl NoteRecord {
     }
 }
 
-fn record_id(sequence: u64) -> String {
-    format!("r{sequence}")
-}
-
 fn notes_from_events(events: &[SessionEvent]) -> BTreeMap<String, NoteRecord> {
     let mut notes = BTreeMap::new();
     for event in events {
@@ -210,9 +291,9 @@ fn apply_note_event(notes: &mut BTreeMap<String, NoteRecord>, id: &str, event: N
 }
 
 fn estimate_note_tokens(title: &str, content: Option<&str>) -> usize {
-    compaction::estimate_text_tokens(title).saturating_add(
+    context_meter::estimate_text_tokens(title).saturating_add(
         content
-            .map(compaction::estimate_text_tokens)
+            .map(context_meter::estimate_text_tokens)
             .unwrap_or_default(),
     )
 }
@@ -310,9 +391,9 @@ async fn mutate_note(
             if content.trim().is_empty() {
                 bail!("context note content must not be empty; use delete for removal");
             }
-            let note = notes
-                .get_mut(&id)
-                .ok_or_else(|| anyhow!("context note not found: {id}"))?;
+            let note = notes.get_mut(&id).ok_or_else(|| {
+                anyhow!("context note not found: {id}; use notes_list() to find a valid note ID")
+            })?;
             if note.deleted {
                 bail!("context note {id} is deleted and cannot be replaced");
             }
@@ -324,9 +405,9 @@ async fn mutate_note(
             (id, note.revision, title, false)
         }
         NoteMutation::Delete { id } => {
-            let note = notes
-                .get_mut(&id)
-                .ok_or_else(|| anyhow!("context note not found: {id}"))?;
+            let note = notes.get_mut(&id).ok_or_else(|| {
+                anyhow!("context note not found: {id}; use notes_list() to find a valid note ID")
+            })?;
             if note.deleted {
                 return Ok(note.summary_line());
             }
@@ -408,9 +489,9 @@ pub(crate) async fn notes_read_tool(
     validate_note_id(id)?;
     let events = state.events().await?;
     let notes = notes_from_events(&events);
-    let note = notes
-        .get(id)
-        .ok_or_else(|| anyhow!("context note not found: {id}"))?;
+    let note = notes.get(id).ok_or_else(|| {
+        anyhow!("context note not found: {id}; use notes_list() to find a valid note ID")
+    })?;
     if note.deleted {
         return Ok(note.summary_line());
     }
@@ -507,9 +588,791 @@ fn character_page(
     Ok((page, next))
 }
 
+pub(crate) struct HistorySearchArgs<'a> {
+    pub query: &'a str,
+    pub mode: ContextSearchMode,
+    pub window: Option<u64>,
+    pub types: Option<Vec<String>>,
+    pub before: Option<&'a str>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub(crate) struct UserSearchArgs<'a> {
+    pub query: &'a str,
+    pub mode: ContextSearchMode,
+    pub before: Option<&'a str>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone)]
+struct CurrentConversationCorpus {
+    spec: IndexSpec,
+    catalog: CorpusCatalog,
+    documents: BTreeMap<String, ConversationDocument>,
+}
+
+impl LiveCorpus for CurrentConversationCorpus {
+    fn spec(&self) -> &IndexSpec {
+        &self.spec
+    }
+
+    fn catalog(&self) -> &CorpusCatalog {
+        &self.catalog
+    }
+
+    fn snapshot(
+        &self,
+        sources: BTreeSet<String>,
+        _cancellation: CancellationToken,
+    ) -> impl Future<Output = Result<crate::retrieval::CorpusSnapshot>> + Send {
+        let documents = sources
+            .iter()
+            .filter_map(|source| self.documents.get(source).cloned())
+            .collect();
+        ready(conversation_snapshot(
+            self.catalog.clone(),
+            sources,
+            documents,
+        ))
+    }
+}
+
+async fn current_conversation_corpus(
+    state: &ContextState,
+    events: &[SessionEvent],
+) -> Result<CurrentConversationCorpus> {
+    let session = &state.inner.session;
+    let session_id = session.id().to_string();
+    let cwd = crate::config::display_path(&session.spec().await.working_directory);
+    let documents = conversation_records(events, &RecordTypes::all())
+        .into_iter()
+        .map(|record| ConversationDocument {
+            session_id: session_id.clone(),
+            cwd: cwd.clone(),
+            anchor: record_id(record.sequence),
+            header: record.header(),
+            text: record.text,
+            record_type: record.record_type.label().to_string(),
+            window_id: record.window_id,
+        })
+        .collect::<Vec<_>>();
+    let catalog = conversation_catalog(&documents);
+    let documents = documents
+        .into_iter()
+        .map(|document| {
+            (
+                conversation_source_key(&document.session_id, &document.anchor),
+                document,
+            )
+        })
+        .collect();
+    let spec = conversation_spec(
+        "context",
+        &session_id,
+        "Current session",
+        format!("session {session_id}"),
+    )?;
+    Ok(CurrentConversationCorpus {
+        spec,
+        catalog,
+        documents,
+    })
+}
+
+fn normalize_history_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_HISTORY_LIMIT)
+        .clamp(1, MAX_HISTORY_LIMIT)
+}
+
+fn normalize_around_counts(before: Option<usize>, after: Option<usize>) -> Result<(usize, usize)> {
+    let before = before.unwrap_or(DEFAULT_AROUND_COUNT);
+    let after = after.unwrap_or(DEFAULT_AROUND_COUNT);
+    if before.saturating_add(after) > MAX_AROUND_TOTAL {
+        bail!("context around before and after must total at most {MAX_AROUND_TOTAL}");
+    }
+    Ok((before, after))
+}
+
+fn parse_types(types: Option<Vec<String>>) -> Result<RecordTypes> {
+    match types {
+        Some(values) => RecordTypes::parse_list(&values),
+        None => Ok(RecordTypes::all()),
+    }
+}
+
+fn find_window(events: &[SessionEvent], window_id: u64) -> Result<WindowRange> {
+    window_ranges(events)
+        .into_iter()
+        .find(|range| range.id == window_id)
+        .ok_or_else(|| {
+            anyhow!(
+                "context window not found: {window_id}; use context.windows() to list valid windows"
+            )
+        })
+}
+
+fn validate_query(query: &str) -> Result<&str> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!(
+            "context search query is required; pass the text to find with context.search or context.search_users"
+        );
+    }
+    if query.chars().count() > MAX_QUERY_CHARS {
+        bail!(
+            "context search query must not exceed {MAX_QUERY_CHARS} characters; narrow the query or search a shorter phrase"
+        );
+    }
+    Ok(query)
+}
+
+fn context_call(function: &str, arguments: Value) -> String {
+    if arguments.as_object().is_some_and(Map::is_empty) {
+        format!("context.{function}()")
+    } else {
+        format!("context.{function}({arguments})")
+    }
+}
+
+fn record_value(record: &ConversationRecord) -> Value {
+    let (text, next_offset) = character_page(&record.text, None, MAX_RECORD_CHARS)
+        .expect("a zero-offset record page is valid");
+    let next_call = next_offset.map(|offset| {
+        context_call(
+            "record",
+            json!({
+                "record_id": record_id(record.sequence),
+                "offset": offset,
+                "limit": MAX_RECORD_CHARS,
+            }),
+        )
+    });
+    json!({
+        "ref": record_id(record.sequence),
+        "window_id": record.window_id,
+        "type": record.record_type.label(),
+        "name": record.name,
+        "text": text,
+        "failed": record.failed,
+        "text_truncated": next_offset.is_some(),
+        "next_offset": next_offset,
+        "next_call": next_call,
+    })
+}
+
+fn record_values(records: &[ConversationRecord]) -> Vec<Value> {
+    records.iter().map(record_value).collect()
+}
+
+fn bounded_page(
+    records: &[ConversationRecord],
+    before: Option<u64>,
+    limit: usize,
+) -> (Vec<ConversationRecord>, Option<u64>) {
+    let end =
+        records.partition_point(|record| before.is_none_or(|before| record.sequence < before));
+    let requested_start = end.saturating_sub(limit);
+    let mut tokens = 0usize;
+    let mut stop = requested_start;
+    for record in &records[requested_start..end] {
+        let record_tokens = context_meter::estimate_text_tokens(&record.text)
+            .saturating_add(context_meter::estimate_text_tokens(&record.header()))
+            .saturating_add(48);
+        if stop > requested_start
+            && tokens.saturating_add(record_tokens) > MAX_HISTORY_OUTPUT_TOKENS
+        {
+            break;
+        }
+        tokens = tokens.saturating_add(record_tokens);
+        stop += 1;
+    }
+    let next = if stop < end {
+        Some(records[stop].sequence)
+    } else if requested_start > 0 {
+        Some(records[requested_start].sequence)
+    } else {
+        None
+    };
+    (records[requested_start..stop].to_vec(), next)
+}
+
+fn search_arguments(
+    args: &HistorySearchArgs<'_>,
+    types: Option<&RecordTypes>,
+    before: Option<u64>,
+    offset: Option<usize>,
+    limit: usize,
+) -> Value {
+    let mut arguments = Map::new();
+    arguments.insert("query".to_string(), json!(args.query));
+    arguments.insert("mode".to_string(), json!(args.mode.label()));
+    arguments.insert("limit".to_string(), json!(limit));
+    if let Some(window) = args.window {
+        arguments.insert("window".to_string(), json!(window));
+    }
+    if let Some(types) = types
+        && types.labels().len() != RecordType::ALL.len()
+    {
+        arguments.insert("types".to_string(), json!(types.labels()));
+    }
+    if let Some(before) = before {
+        arguments.insert("before".to_string(), json!(record_id(before)));
+    }
+    if let Some(offset) = offset {
+        arguments.insert("offset".to_string(), json!(offset));
+    }
+    Value::Object(arguments)
+}
+
+pub(crate) async fn status_tool(state: &ContextState) -> Result<String> {
+    let usage = *state
+        .inner
+        .usage
+        .read()
+        .expect("context usage lock poisoned");
+    let events = state.events().await?;
+    let notes = notes_from_events(&events);
+    let budget = state.note_budget();
+    let accuracy = match usage.accuracy {
+        ContextAccuracy::Api => "api",
+        ContextAccuracy::Hybrid => "hybrid",
+        ContextAccuracy::Estimated => "estimated",
+        ContextAccuracy::Unknown => "unknown",
+    };
+    Ok(json!({
+        "window_id": state.inner.session.context_window_id().await,
+        "context_window": state.inner.context_window.load(Ordering::Acquire),
+        "tokens": usage.tokens,
+        "accuracy": accuracy,
+        "rollover_enabled": state.inner.rollover_enabled.load(Ordering::Acquire),
+        "notes": {
+            "active": notes.values().filter(|note| !note.deleted).count(),
+            "tokens": note_tokens(&notes),
+            "hard_budget": budget.hard,
+            "warning_budget": budget.warning,
+        },
+        "next_call": context_call("windows", json!({})),
+    })
+    .to_string())
+}
+
+pub(crate) async fn windows_tool(state: &ContextState) -> Result<String> {
+    let events = state.events().await?;
+    let records = conversation_records(&events, &RecordTypes::all());
+    let current = state.inner.session.context_window_id().await;
+    let windows = window_ranges(&events)
+        .into_iter()
+        .map(|range| {
+            let count = records
+                .iter()
+                .filter(|record| range.start <= record.sequence && record.sequence < range.end)
+                .count();
+            json!({
+                "id": range.id,
+                "current": range.id == current,
+                "start": record_id(range.start),
+                "end_exclusive": record_id(range.end),
+                "records": count,
+                "history_call": context_call("history", json!({"window": range.id})),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"windows": windows, "current_window": current}).to_string())
+}
+
+pub(crate) async fn users_tool(
+    state: &ContextState,
+    before: Option<&str>,
+    limit: Option<usize>,
+) -> Result<String> {
+    let events = state.events().await?;
+    let before = before.map(parse_record_id).transpose()?;
+    let limit = normalize_history_limit(limit);
+    let records = conversation_records(&events, &RecordTypes::users());
+    let (page, next) = bounded_page(&records, before, limit);
+    let next_call =
+        next.map(|next| context_call("users", json!({"before": record_id(next), "limit": limit})));
+    Ok(json!({
+        "records": record_values(&page),
+        "next_before": next.map(record_id),
+        "next_call": next_call,
+    })
+    .to_string())
+}
+
+pub(crate) async fn history_tool(
+    state: &ContextState,
+    window: Option<u64>,
+    before: Option<&str>,
+    limit: Option<usize>,
+    types: Option<Vec<String>>,
+) -> Result<String> {
+    let events = state.events().await?;
+    let window = match window {
+        Some(window) => window,
+        None => state.inner.session.context_window_id().await,
+    };
+    find_window(&events, window)?;
+    let before = before.map(parse_record_id).transpose()?;
+    let limit = normalize_history_limit(limit);
+    let types = parse_types(types)?;
+    let records = conversation_records(&events, &types)
+        .into_iter()
+        .filter(|record| record.window_id == window)
+        .collect::<Vec<_>>();
+    let (page, next) = bounded_page(&records, before, limit);
+    let next_call = next.map(|next| {
+        let arguments = json!({
+            "window": window,
+            "before": record_id(next),
+            "limit": limit,
+            "types": types.labels(),
+        });
+        context_call("history", arguments)
+    });
+    Ok(json!({
+        "window": window,
+        "records": record_values(&page),
+        "next_before": next.map(record_id),
+        "next_call": next_call,
+    })
+    .to_string())
+}
+
+pub(crate) async fn search_users_tool(
+    state: &ContextState,
+    args: &UserSearchArgs<'_>,
+) -> Result<String> {
+    let query = validate_query(args.query)?;
+    if args.mode == ContextSearchMode::Exact && args.offset.is_some() {
+        bail!("exact context search uses before pagination, not offset");
+    }
+    if args.mode != ContextSearchMode::Exact && args.before.is_some() {
+        bail!("ranked context search uses offset pagination, not before");
+    }
+    let events = state.events().await?;
+    let records = conversation_records(&events, &RecordTypes::users());
+    let search_args = HistorySearchArgs {
+        query,
+        mode: args.mode,
+        window: None,
+        types: None,
+        before: args.before,
+        offset: args.offset,
+        limit: args.limit,
+    };
+    search_records(state, &records, &search_args, true).await
+}
+
+pub(crate) async fn search_tool(
+    state: &ContextState,
+    args: &HistorySearchArgs<'_>,
+) -> Result<String> {
+    let query = validate_query(args.query)?;
+    if args.mode == ContextSearchMode::Exact && args.offset.is_some() {
+        bail!("exact context search uses before pagination, not offset");
+    }
+    if args.mode != ContextSearchMode::Exact && args.before.is_some() {
+        bail!("ranked context search uses offset pagination, not before");
+    }
+    let events = state.events().await?;
+    if let Some(window) = args.window {
+        find_window(&events, window)?;
+    }
+    let types = parse_types(args.types.clone())?;
+    let records = conversation_records(&events, &types)
+        .into_iter()
+        .filter(|record| args.window.is_none_or(|window| record.window_id == window))
+        .collect::<Vec<_>>();
+    let resolved = HistorySearchArgs {
+        query,
+        mode: args.mode,
+        window: args.window,
+        types: args.types.clone(),
+        before: args.before,
+        offset: args.offset,
+        limit: args.limit,
+    };
+    search_records(state, &records, &resolved, false).await
+}
+
+async fn search_records(
+    state: &ContextState,
+    records: &[ConversationRecord],
+    args: &HistorySearchArgs<'_>,
+    users_only: bool,
+) -> Result<String> {
+    let query = args.query;
+    let mode = args.mode;
+    let window = args.window;
+    let before = args.before;
+    let offset = args.offset;
+    let limit = normalize_history_limit(args.limit);
+    let types = if users_only {
+        RecordTypes::users()
+    } else {
+        parse_types(args.types.clone())?
+    };
+    if mode == ContextSearchMode::Exact {
+        let before = before.map(parse_record_id).transpose()?;
+        let query = query.to_lowercase();
+        let matches = records
+            .iter()
+            .filter(|record| record.text.to_lowercase().contains(&query))
+            .cloned()
+            .collect::<Vec<_>>();
+        let (page, next) = bounded_page(&matches, before, limit);
+        let next_call = next.map(|next| {
+            let function = if users_only { "search_users" } else { "search" };
+            let next_args = HistorySearchArgs {
+                query: &query,
+                mode,
+                window,
+                types: args.types.clone(),
+                before: args.before,
+                offset: None,
+                limit: Some(limit),
+            };
+            context_call(
+                function,
+                search_arguments(
+                    &next_args,
+                    (!users_only).then_some(&types),
+                    Some(next),
+                    None,
+                    limit,
+                ),
+            )
+        });
+        return Ok(json!({
+            "mode": mode.label(),
+            "records": record_values(&page),
+            "next_before": next.map(record_id),
+            "next_call": next_call,
+        })
+        .to_string());
+    }
+
+    let offset = offset.unwrap_or_default();
+    let filter = SearchFilter::conversation(types.labels().into_iter().map(str::to_string), window);
+    let (_corpus, hits) = search_live_corpus(
+        || async {
+            let events = state.events().await?;
+            if let Some(window) = window {
+                find_window(&events, window)?;
+            }
+            current_conversation_corpus(state, &events).await
+        },
+        query,
+        mode.retrieval_mode()
+            .expect("ranked mode has a retrieval mode"),
+        MAX_RECALL_FOR_CONTEXT,
+        filter,
+        "context history changed repeatedly while preparing ranked search; retry the read",
+        CancellationToken::new(),
+    )
+    .await?;
+    let by_sequence = records
+        .iter()
+        .map(|record| (record.sequence, record))
+        .collect::<BTreeMap<_, _>>();
+    let mut values = Vec::new();
+    let mut tokens = 0usize;
+    let mut examined = 0usize;
+    for hit in hits.iter().skip(offset) {
+        examined += 1;
+        let Ok(sequence) = parse_record_id(&hit.anchor) else {
+            continue;
+        };
+        let Some(record) = by_sequence.get(&sequence) else {
+            continue;
+        };
+        let value = record_value(record);
+        let hit_tokens = context_meter::estimate_text_tokens(&hit.text)
+            .saturating_add(context_meter::estimate_text_tokens(&record.header()))
+            .saturating_add(64);
+        if !values.is_empty() && tokens.saturating_add(hit_tokens) > MAX_HISTORY_OUTPUT_TOKENS {
+            break;
+        }
+        tokens = tokens.saturating_add(hit_tokens);
+        let mut value = value;
+        value["window_id"] = json!(hit.window_id);
+        value["match_text"] = json!(hit.text);
+        values.push(value);
+        if values.len() >= limit {
+            break;
+        }
+    }
+    let next_offset = (offset + examined < hits.len()).then_some(offset + examined);
+    let next_call = next_offset.map(|next| {
+        let function = if users_only { "search_users" } else { "search" };
+        let next_args = HistorySearchArgs {
+            query,
+            mode,
+            window,
+            types: args.types.clone(),
+            before: args.before,
+            offset: Some(next),
+            limit: Some(limit),
+        };
+        context_call(
+            function,
+            search_arguments(
+                &next_args,
+                (!users_only).then_some(&types),
+                None,
+                Some(next),
+                limit,
+            ),
+        )
+    });
+    Ok(json!({
+        "mode": mode.label(),
+        "offset": offset,
+        "records": values,
+        "next_offset": next_offset,
+        "next_call": next_call,
+    })
+    .to_string())
+}
+
+pub(crate) async fn around_tool(
+    state: &ContextState,
+    record: &str,
+    before: Option<usize>,
+    after: Option<usize>,
+    types: Option<Vec<String>>,
+) -> Result<String> {
+    let anchor = parse_record_id(record)?;
+    let (before, after) = normalize_around_counts(before, after)?;
+    let types = parse_types(types)?;
+    let events = state.events().await?;
+    validate_anchor(&events, anchor)?;
+    let records = conversation_records(&events, &types);
+    around_value(&records, anchor, before, after)
+}
+
+fn around_value(
+    records: &[ConversationRecord],
+    anchor: u64,
+    before: usize,
+    after: usize,
+) -> Result<String> {
+    let selected = records_around(records, anchor, before, after);
+    let first = selected.first().map(|record| record.sequence);
+    let last = selected.last().map(|record| record.sequence);
+    let previous_call = first.and_then(|first| {
+        records
+            .iter()
+            .any(|record| record.sequence < first)
+            .then(|| {
+                let arguments = json!({
+                    "record_id": record_id(first),
+                    "before": MAX_AROUND_TOTAL,
+                    "after": 0,
+                });
+                context_call("around", arguments)
+            })
+    });
+    let next_call = last.and_then(|last| {
+        records
+            .iter()
+            .any(|record| record.sequence > last)
+            .then(|| {
+                let arguments = json!({
+                    "record_id": record_id(last),
+                    "before": 0,
+                    "after": MAX_AROUND_TOTAL,
+                });
+                context_call("around", arguments)
+            })
+    });
+    Ok(json!({
+        "anchor": record_id(anchor),
+        "records": record_values(&selected),
+        "previous_call": previous_call,
+        "next_call": next_call,
+    })
+    .to_string())
+}
+
+pub(crate) async fn record_tool(
+    state: &ContextState,
+    record: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<String> {
+    let sequence = parse_record_id(record)?;
+    let events = state.events().await?;
+    validate_anchor(&events, sequence)?;
+    let records = conversation_records(&events, &RecordTypes::all());
+    let record =
+        records
+            .iter()
+            .find(|record| record.sequence == sequence)
+            .ok_or_else(|| {
+                anyhow!(
+                    "event {} is not a recoverable context record; use context.search or context.windows to find a queryable record",
+                    record_id(sequence)
+                )
+            })?;
+    let limit = limit
+        .unwrap_or(MAX_RECORD_CHARS)
+        .clamp(1, MAX_NOTE_READ_CHARS);
+    let (text, next_offset) = character_page(&record.text, offset, limit)?;
+    let next_call = next_offset.map(|next| {
+        let arguments = json!({"record_id": record_id(sequence), "offset": next, "limit": limit});
+        context_call("record", arguments)
+    });
+    Ok(json!({
+        "ref": record_id(sequence),
+        "window_id": record.window_id,
+        "type": record.record_type.label(),
+        "name": record.name,
+        "text": text,
+        "failed": record.failed,
+        "offset": offset.unwrap_or_default(),
+        "next_offset": next_offset,
+        "next_call": next_call,
+    })
+    .to_string())
+}
+
+pub(crate) async fn note_revisions_tool(state: &ContextState, id: &str) -> Result<String> {
+    validate_note_id(id)?;
+    let events = state.events().await?;
+    let notes = notes_from_events(&events);
+    let note = notes.get(id).ok_or_else(|| {
+        anyhow!("context note not found: {id}; use notes_list() to find a valid note ID")
+    })?;
+    let revisions = note
+        .revisions
+        .iter()
+        .map(|revision| {
+            json!({
+                "ref": format!("{}@{}", note.id, revision.revision),
+                "revision": revision.revision,
+                "title": revision.title,
+                "window_id": revision.window_id,
+                "anchor": record_id(revision.context_sequence),
+                "deleted": revision.deleted,
+                "has_content": revision.content.is_some(),
+                "context_call": context_call("note_context", json!({
+                    "id": note.id,
+                    "revision": revision.revision,
+                })),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"note": note.id, "revisions": revisions}).to_string())
+}
+
+pub(crate) async fn note_context_tool(
+    state: &ContextState,
+    id: &str,
+    revision: Option<u64>,
+    before: Option<usize>,
+    after: Option<usize>,
+    types: Option<Vec<String>>,
+) -> Result<String> {
+    validate_note_id(id)?;
+    let (before, after) = normalize_around_counts(before, after)?;
+    let types = parse_types(types)?;
+    let events = state.events().await?;
+    let notes = notes_from_events(&events);
+    let note = notes.get(id).ok_or_else(|| {
+        anyhow!("context note not found: {id}; use notes_list() to find a valid note ID")
+    })?;
+    let revision = revision
+        .map(|revision| {
+            note.revisions
+                .iter()
+                .find(|candidate| candidate.revision == revision)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "context note revision not found: {id}@{revision}; use context.note_revisions({{ id: \"{id}\" }}) to list valid revisions"
+                    )
+                })
+        })
+        .transpose()?
+        .unwrap_or(
+            note.revisions
+                .last()
+                .expect("a note has at least one revision"),
+        );
+    validate_anchor(&events, revision.context_sequence)?;
+    let records = conversation_records(&events, &types);
+    let context: Value = serde_json::from_str(&around_value(
+        &records,
+        revision.context_sequence,
+        before,
+        after,
+    )?)?;
+    Ok(json!({
+        "note": {
+            "id": note.id,
+            "ref": format!("{}@{}", note.id, revision.revision),
+            "title": revision.title,
+            "revision": revision.revision,
+            "window_id": revision.window_id,
+            "anchor": record_id(revision.context_sequence),
+            "deleted": revision.deleted,
+        },
+        "context": context,
+    })
+    .to_string())
+}
+
+pub(crate) async fn rollover_tool(state: &ContextState, handoff: Option<&str>) -> Result<String> {
+    state.request_rollover(handoff.unwrap_or_default()).await?;
+    let window_id = state.inner.session.context_window_id().await;
+    Ok(json!({
+        "requested": true,
+        "current_window_id": window_id,
+        "next_window_id": window_id.saturating_add(1),
+        "starts_after": "all tool results from this response are durably recorded",
+    })
+    .to_string())
+}
+
+pub(crate) async fn index_tool(state: &ContextState, rebuild: bool) -> Result<String> {
+    let rebuild_corpus = || async {
+        let events = state.events().await?;
+        current_conversation_corpus(state, &events).await
+    };
+    let status = if rebuild {
+        rebuild_live_corpus(
+            rebuild_corpus,
+            "context history changed repeatedly while rebuilding the index",
+            CancellationToken::new(),
+        )
+        .await?
+    } else {
+        let corpus = rebuild_corpus().await?;
+        index_status(corpus.spec(), corpus.catalog()).await?
+    };
+    let state = match status.state {
+        IndexState::Missing => "missing",
+        IndexState::Stale => "stale",
+        IndexState::Current => "current",
+    };
+    Ok(json!({
+        "state": state,
+        "indexed_fragments": status.indexed_fragments,
+        "next_call": (state != "current").then(|| context_call("reindex", json!({}))),
+    })
+    .to_string())
+}
+
+const MAX_RECALL_FOR_CONTEXT: usize = 2_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rig::message::Message;
     use serde_json::json;
 
     #[test]
@@ -549,9 +1412,9 @@ mod tests {
         state.update_meter(
             200_000,
             10_000,
-            crate::compaction::ContextUsage {
+            crate::context_meter::ContextUsage {
                 tokens: 10_000,
-                accuracy: crate::compaction::ContextAccuracy::Estimated,
+                accuracy: crate::context_meter::ContextAccuracy::Estimated,
             },
         );
         let added = notes_add_tool(&state, "Working state", "implemented the text API")
@@ -575,6 +1438,226 @@ mod tests {
                 .unwrap()
                 .contains("deleted")
         );
+    }
+
+    #[tokio::test]
+    async fn context_queries_keep_stable_refs_pagination_and_note_anchors() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = Session::open_at(
+            directory.path().join("sessions.db"),
+            Some("context-queries"),
+            directory.path(),
+            "test",
+            "model",
+            crate::session::SessionContext {
+                system_prompt: "system".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        session
+            .append(EventKind::User {
+                text: "original REQUIREMENT".to_string(),
+            })
+            .await
+            .unwrap();
+        session
+            .append(EventKind::AssistantText {
+                text: "first window answer".to_string(),
+            })
+            .await
+            .unwrap();
+        session
+            .append(EventKind::ContextRollover {
+                window_id: 2,
+                tokens_before: 100,
+                replacement_history: vec![Message::user("bootstrap")],
+                manual: false,
+            })
+            .await
+            .unwrap();
+        session
+            .append(EventKind::User {
+                text: "second window request".to_string(),
+            })
+            .await
+            .unwrap();
+        session
+            .append_batch(vec![
+                EventKind::ToolCall {
+                    call_id: "context-query".to_string(),
+                    name: "code_exec".to_string(),
+                    arguments: json!({"code": "text(context.search({query: \"internal context\"}))"}),
+                },
+                EventKind::ToolResult {
+                    call_id: "context-query".to_string(),
+                    name: "code_exec".to_string(),
+                    output: "internal context output".to_string(),
+                    failed: false,
+                },
+            ])
+            .await
+            .unwrap();
+        let state = ContextState::new(session.clone());
+        state.update_meter(
+            200_000,
+            10_000,
+            ContextUsage {
+                tokens: 20_000,
+                accuracy: ContextAccuracy::Estimated,
+            },
+        );
+        notes_add_tool(&state, "Working state", "durable details")
+            .await
+            .unwrap();
+
+        let windows: Value = serde_json::from_str(&windows_tool(&state).await.unwrap()).unwrap();
+        assert_eq!(windows["windows"].as_array().unwrap().len(), 2);
+        assert_eq!(windows["current_window"], 2);
+
+        let users: Value =
+            serde_json::from_str(&users_tool(&state, None, Some(1)).await.unwrap()).unwrap();
+        assert_eq!(users["records"].as_array().unwrap().len(), 1);
+        assert_eq!(users["records"][0]["text"], "second window request");
+        let before = users["next_before"].as_str().unwrap();
+        let older: Value =
+            serde_json::from_str(&users_tool(&state, Some(before), Some(1)).await.unwrap())
+                .unwrap();
+        assert_eq!(older["records"][0]["text"], "original REQUIREMENT");
+        assert!(older["next_call"].is_null());
+
+        let search = search_tool(
+            &state,
+            &HistorySearchArgs {
+                query: "requirement",
+                mode: ContextSearchMode::Exact,
+                window: None,
+                types: None,
+                before: None,
+                offset: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+        let search: Value = serde_json::from_str(&search).unwrap();
+        assert_eq!(search["records"].as_array().unwrap().len(), 1);
+        let anchor = search["records"][0]["ref"].as_str().unwrap();
+        assert!(anchor.starts_with('r'));
+
+        let context_result = search_tool(
+            &state,
+            &HistorySearchArgs {
+                query: "internal context output",
+                mode: ContextSearchMode::Exact,
+                window: None,
+                types: None,
+                before: None,
+                offset: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+        let context_result: Value = serde_json::from_str(&context_result).unwrap();
+        let context_records = context_result["records"].as_array().unwrap();
+        assert_eq!(context_records.len(), 1);
+        assert_eq!(context_records[0]["text"], "internal context output");
+        let internal_ref = context_records[0]["ref"].as_str().unwrap();
+        let internal_record: Value =
+            serde_json::from_str(&record_tool(&state, internal_ref, None, None).await.unwrap())
+                .unwrap();
+        assert_eq!(internal_record["text"], "internal context output");
+
+        let context_call = search_tool(
+            &state,
+            &HistorySearchArgs {
+                query: "context.search",
+                mode: ContextSearchMode::Exact,
+                window: None,
+                types: None,
+                before: None,
+                offset: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+        let context_call: Value = serde_json::from_str(&context_call).unwrap();
+        assert_eq!(context_call["records"].as_array().unwrap().len(), 1);
+        assert!(
+            context_call["records"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("internal context")
+        );
+
+        let around: Value = serde_json::from_str(
+            &around_tool(&state, anchor, Some(1), Some(1), None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(around["records"].as_array().unwrap().len() >= 2);
+        let record: Value =
+            serde_json::from_str(&record_tool(&state, anchor, None, None).await.unwrap()).unwrap();
+        assert_eq!(record["text"], "original REQUIREMENT");
+
+        let revisions: Value =
+            serde_json::from_str(&note_revisions_tool(&state, "n001").await.unwrap()).unwrap();
+        assert_eq!(revisions["revisions"][0]["ref"], "n001@1");
+        assert!(
+            revisions["revisions"][0]["context_call"]
+                .as_str()
+                .unwrap()
+                .contains("context.note_context")
+        );
+        let note_context: Value = serde_json::from_str(
+            &note_context_tool(&state, "n001", None, Some(1), Some(1), None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(note_context["note"]["id"], "n001");
+        assert!(note_context["context"]["records"].is_array());
+
+        let requested: Value =
+            serde_json::from_str(&rollover_tool(&state, Some("continue")).await.unwrap()).unwrap();
+        assert_eq!(requested["requested"], true);
+        assert!(
+            requested["starts_after"]
+                .as_str()
+                .unwrap()
+                .contains("durably recorded")
+        );
+        assert_eq!(
+            state.take_rollover_request().await.as_deref(),
+            Some("continue")
+        );
+        assert!(state.take_rollover_request().await.is_none());
+        assert!(
+            rollover_tool(&state, Some(&"x".repeat(20_000)))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn user_search_continuation_uses_only_user_search_arguments() {
+        let args = HistorySearchArgs {
+            query: "request",
+            mode: ContextSearchMode::Exact,
+            window: None,
+            types: None,
+            before: None,
+            offset: None,
+            limit: Some(20),
+        };
+        let arguments = search_arguments(&args, None, Some(2), None, 20);
+        assert_eq!(arguments["query"], "request");
+        assert_eq!(arguments["before"], "r2");
+        assert!(arguments.get("types").is_none());
+        assert!(arguments.get("window").is_none());
     }
 
     #[test]

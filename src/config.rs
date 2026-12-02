@@ -3,7 +3,7 @@ use crate::catalog::{
     CatalogCredential, CatalogModel, CatalogRefreshReport, ModelCatalog, ThinkingLevel,
     WorkBuddyCatalogCredential, api_key_environments, supports_live_discovery,
 };
-use crate::compaction;
+use crate::context_meter;
 use crate::oauth::{
     self, OauthToken, WORKBUDDY_AUTH_TOKEN_VARIABLE, WORKBUDDY_BASE_URL_VARIABLE,
     WORKBUDDY_ENVIRONMENT_VARIABLE, process_workbuddy_session, workbuddy_session_from_oauth,
@@ -902,7 +902,7 @@ pub struct ActiveSettings {
     pub api_key: Option<String>,
     pub auth_kind: AuthKind,
     pub thinking: ThinkingLevel,
-    pub compaction: compaction::Settings,
+    pub compaction: context_meter::RolloverSettings,
     pub provider_source: ValueSource,
     pub model_source: ValueSource,
     pub api_key_source: ValueSource,
@@ -955,8 +955,6 @@ struct CompactionFile {
     enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reserve_tokens: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    keep_recent_tokens: Option<usize>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -985,18 +983,13 @@ const SETTINGS_REFERENCE: &[(&str, &str, &str)] = &[
     ),
     (
         "compaction.enabled",
-        "Create context checkpoints automatically",
+        "Roll over to a fresh context window automatically",
         "true",
     ),
     (
         "compaction.reserveTokens",
-        "Context tokens reserved before a checkpoint",
+        "Context tokens reserved before automatic rollover",
         "16384",
-    ),
-    (
-        "compaction.keepRecentTokens",
-        "Approximate recent history kept by summary checkpoints",
-        "20000",
     ),
 ];
 
@@ -1011,8 +1004,7 @@ const EXAMPLE_SETTINGS_JSON: &str = r#"{
   },
   "compaction": {
     "enabled": true,
-      "reserveTokens": 16384,
-    "keepRecentTokens": 20000
+    "reserveTokens": 16384
   }
 }"#;
 
@@ -2382,10 +2374,10 @@ fn override_string(
 fn compaction_settings(
     global: &SettingsFile,
     project: &SettingsFile,
-) -> Result<compaction::Settings> {
+) -> Result<context_meter::RolloverSettings> {
     let global = global.compaction.as_ref();
     let project = project.compaction.as_ref();
-    let settings = compaction::Settings {
+    let settings = context_meter::RolloverSettings {
         enabled: project
             .and_then(|settings| settings.enabled)
             .or_else(|| global.and_then(|settings| settings.enabled))
@@ -2393,14 +2385,10 @@ fn compaction_settings(
         reserve_tokens: project
             .and_then(|settings| settings.reserve_tokens)
             .or_else(|| global.and_then(|settings| settings.reserve_tokens))
-            .unwrap_or(compaction::DEFAULT_RESERVE_TOKENS),
-        keep_recent_tokens: project
-            .and_then(|settings| settings.keep_recent_tokens)
-            .or_else(|| global.and_then(|settings| settings.keep_recent_tokens))
-            .unwrap_or(compaction::DEFAULT_KEEP_RECENT_TOKENS),
+            .unwrap_or(context_meter::DEFAULT_ROLLOVER_RESERVE_TOKENS),
     };
-    if settings.reserve_tokens == 0 || settings.keep_recent_tokens == 0 {
-        bail!("compaction reserveTokens and keepRecentTokens must be greater than zero");
+    if settings.reserve_tokens == 0 {
+        bail!("compaction reserveTokens must be greater than zero");
     }
     Ok(settings)
 }
@@ -3500,7 +3488,7 @@ mod tests {
             api_key: None,
             auth_kind: AuthKind::None,
             thinking: ThinkingLevel::Off,
-            compaction: compaction::Settings::default(),
+            compaction: context_meter::RolloverSettings::default(),
             provider_source,
             model_source,
             api_key_source: ValueSource::Default,
@@ -3515,25 +3503,22 @@ mod tests {
         let global: SettingsFile = serde_json::from_value(serde_json::json!({
             "compaction": {
                 "enabled": false,
-                "reserveTokens": 12_000,
-                "keepRecentTokens": 18_000
+                "reserveTokens": 12_000
             }
         }))
         .unwrap();
         let project: SettingsFile = serde_json::from_value(serde_json::json!({
             "compaction": {
-                "enabled": true,
-                "keepRecentTokens": 9_000
+                "enabled": true
             }
         }))
         .unwrap();
 
         assert_eq!(
             compaction_settings(&global, &project).unwrap(),
-            compaction::Settings {
+            context_meter::RolloverSettings {
                 enabled: true,
                 reserve_tokens: 12_000,
-                keep_recent_tokens: 9_000,
             }
         );
         assert!(
@@ -4351,7 +4336,6 @@ mod tests {
             compaction: Some(CompactionFile {
                 enabled: Some(false),
                 reserve_tokens: Some(1_024),
-                keep_recent_tokens: Some(2_048),
                 extra: BTreeMap::new(),
             }),
             extra: BTreeMap::new(),
@@ -4398,13 +4382,12 @@ mod tests {
 
     #[test]
     fn settings_reference_defaults_match_the_source() {
-        let compaction = compaction::Settings::default();
+        let compaction = context_meter::RolloverSettings::default();
         for (key, _, default) in SETTINGS_REFERENCE {
             let expected = match *key {
                 "defaultThinkingLevel" => ThinkingLevel::default().to_string(),
                 "compaction.enabled" => compaction.enabled.to_string(),
                 "compaction.reserveTokens" => compaction.reserve_tokens.to_string(),
-                "compaction.keepRecentTokens" => compaction.keep_recent_tokens.to_string(),
                 _ => continue,
             };
             assert_eq!(default, &expected, "documented default for {key}");

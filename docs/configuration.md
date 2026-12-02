@@ -22,7 +22,7 @@ sessions from that project.
 
 | Path | Purpose |
 | --- | --- |
-| `<config>/settings.json` | Global model and compaction settings |
+| `<config>/settings.json` | Global model and context-rollover settings |
 | `<project>/.uat/settings.json` | Project overrides |
 | `<config>/auth.json` | Stored provider credentials |
 | `<config>/environment.json` | Agent Environment values available to MCP servers |
@@ -48,8 +48,7 @@ The session database is stored in the same config directory.
   },
   "compaction": {
     "enabled": true,
-    "reserveTokens": 16384,
-    "keepRecentTokens": 20000
+    "reserveTokens": 16384
   }
 }
 ```
@@ -60,11 +59,13 @@ The session database is stored in the same config directory.
 | `defaultModel` | Default model for that provider | unset |
 | `defaultThinkingLevel` | Fallback reasoning effort | `off` |
 | `modelThinkingLevels` | Per-model effort keyed by `provider/model` | `{}` |
-| `compaction.enabled` | Summarize context automatically | `true` |
-| `compaction.reserveTokens` | Tokens reserved before a checkpoint | `16384` |
-| `compaction.keepRecentTokens` | Approximate recent history retained | `20000` |
+| `compaction.enabled` | Roll over to a fresh context window automatically | `true` |
+| `compaction.reserveTokens` | Tokens reserved before automatic rollover | `16384` |
 
-Unknown fields are preserved when UAT rewrites a settings file.
+The `compaction` key remains the settings namespace for rollover. UAT does not
+summarize or retain old turns. Unknown fields, including legacy
+`keepRecentTokens`, are preserved when UAT rewrites a settings file but are not
+used.
 
 ## Environment variables
 
@@ -224,8 +225,8 @@ prompt acceptance, cancellation, session listing, resume/replay, close, and
 persistent ACP message IDs plus idempotency keys. V1 also accepts stdio and
 Streamable HTTP MCP servers from `session/new`, `session/load`, and
 `session/resume`. V2 does not advertise MCP session transports; configure those
-in `mcp.json`. ACP uses the ordinary UAT runtime, so HTTP, notes, search,
-compaction, and session collaboration remain unchanged.
+in `mcp.json`. ACP uses the ordinary UAT runtime, so HTTP, notes, context
+rollover, history search, and session collaboration remain unchanged.
 
 ## HTTP configuration API
 

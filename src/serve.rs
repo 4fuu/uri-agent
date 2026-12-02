@@ -727,7 +727,6 @@ async fn config_detail(
             "compaction": {
                 "enabled": active.compaction.enabled,
                 "reserveTokens": active.compaction.reserve_tokens,
-                "keepRecentTokens": active.compaction.keep_recent_tokens,
             },
         }),
         settings: json!({

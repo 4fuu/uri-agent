@@ -13,9 +13,10 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/catalog.rs` | Model catalog, provider discovery, model limits |
 | `src/model/` | Provider HTTP/WebSocket transports and retry/failure rules |
 | `src/agent.rs` | `AgentHost`, services, tool selection, startup context |
-| `src/runtime.rs` | Turn loop, tool dispatch, steering queue, compaction |
-| `src/session.rs` | Append-only SQLite sessions, replay, usage, notes events |
-| `src/compaction.rs` | Context measurement and summary checkpoint planning |
+| `src/runtime.rs` | Turn loop, tool dispatch, steering queue, context rollover |
+| `src/session.rs` | Append-only SQLite sessions, replay, usage, rollover and notes events |
+| `src/context_meter.rs` | Context measurement, token estimates, and rollover thresholds |
+| `src/builtins/history.rs` | Stable conversation records, window ranges, and anchors |
 | `src/builtins/` | Tools, project instructions, MCP, notes, search, code exec |
 | `src/plugin.rs` | Model-tool registry and linked-plugin boundary |
 | `src/prompts.rs` | Generated text-mode system prompt |
@@ -24,7 +25,7 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/serve.rs` | HTTP ingress |
 | `src/remote/` | SQLite control-plane state, allocator/executor WSS, stdio adapter bridge, remote tool routing |
 | `src/acp.rs` | ACP v1/v2 stdio adapter over the ordinary session runtime |
-| `src/retrieval/` | Local semantic code index |
+| `src/retrieval/` | Local semantic code and conversation indexes |
 | `src/tool_download.rs` | Download and verify ripgrep and binary assets |
 
 ## Native retrieval assets
@@ -88,8 +89,10 @@ the active model does not advertise image input.
 
 ## Invariants
 
-- `notes_*`, `session_*`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools. Each direct tool has one action; `code_exec` exposes direct tools as flat JavaScript functions and script-only tools as native module members.
-- `tool_search` and `tool_describe` read the session's frozen catalog independently of direct-tool selection; MCP server tools and `session_*` stay script-only in the standard surface.
+- `notes_*`, `session_*`, `context_*`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools. Each direct tool has one action; `code_exec` exposes direct tools as flat JavaScript functions and script-only tools as native module members.
+- `tool_search` and `tool_describe` read the session's frozen catalog independently of direct-tool selection; MCP server tools, `session_*`, and `context_*` stay script-only in the standard surface.
+- Context rollover replaces model replay with one bootstrap after all tool results are durable. Raw events and notes remain append-only, and resume selects the latest rollover or legacy compaction checkpoint.
+- Context query calls and results are ordinary recoverable records returned in full. Record IDs come from event sequences and remain stable across windows.
 - The model returns text; answer files and process composition belong to callers.
 - Event APIs expose complete persisted events and live updates. Field selection
   and filtering belong to callers, not the runtime.
@@ -155,8 +158,8 @@ see extra runnable providers.
 - Put behavior in its owning module; do not add a wrapper when the existing
   source of truth can change.
 - Keep the tool surface small. Prefer `code_exec` composition or an MCP server
-  over a new always-visible tool. MCP server tools and `session_*` must remain
-  script-only in the standard surface and use native module calls.
+  over a new always-visible tool. MCP server tools, `session_*`, and `context_*`
+  must remain script-only in the standard surface and use native module calls.
 - Update the owning document for domain behavior and both root READMEs for
   public setup or top-level behavior.
 - Do not commit credentials, session databases, generated run files, `.uat/`,

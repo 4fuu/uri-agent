@@ -1,5 +1,5 @@
 use super::collaboration::{self, CollaborationState};
-use super::context::{self, ContextState};
+use super::context::{self, ContextSearchMode, ContextState, HistorySearchArgs, UserSearchArgs};
 use super::grep;
 use super::tool_search::describe_catalog;
 use super::{EditableText, atomic_write, normalize_line_endings, resolve_path};
@@ -687,6 +687,483 @@ impl ModelTool for NotesTool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ContextOperation {
+    Status,
+    Windows,
+    Users,
+    SearchUsers,
+    History,
+    Search,
+    Around,
+    Record,
+    NoteRevisions,
+    NoteContext,
+    Rollover,
+    Index,
+    Reindex,
+}
+
+impl ContextOperation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Status => "context_status",
+            Self::Windows => "context_windows",
+            Self::Users => "context_users",
+            Self::SearchUsers => "context_search_users",
+            Self::History => "context_history",
+            Self::Search => "context_search",
+            Self::Around => "context_around",
+            Self::Record => "context_record",
+            Self::NoteRevisions => "context_note_revisions",
+            Self::NoteContext => "context_note_context",
+            Self::Rollover => "context_rollover",
+            Self::Index => "context_index",
+            Self::Reindex => "context_reindex",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Status => {
+                "Report the current context window, token usage, rollover state, and notes budget."
+            }
+            Self::Windows => {
+                "List context windows with stable record ranges and calls that read each window."
+            }
+            Self::Users => {
+                "Read original user statements across every context window; omit before for the newest page and pass a record ID for older pages."
+            }
+            Self::SearchUsers => {
+                "Search original user statements across every context window using exact, semantic, or hybrid retrieval."
+            }
+            Self::History => {
+                "Read recoverable records from one context window with optional type filters and before pagination."
+            }
+            Self::Search => {
+                "Search recoverable records across all windows or one window using exact, semantic, or hybrid retrieval."
+            }
+            Self::Around => {
+                "Read records surrounding a stable record ID, including the anchor, with bounded before and after counts."
+            }
+            Self::Record => "Read one recoverable record by stable ID with character pagination.",
+            Self::NoteRevisions => {
+                "List a note's immutable revision metadata and anchors without exposing old bodies."
+            }
+            Self::NoteContext => {
+                "Read records around a note revision anchor, including anchors of deleted notes."
+            }
+            Self::Rollover => {
+                "Request a fresh context window after every tool result in the current model response is durably recorded."
+            }
+            Self::Index => "Report the current-session semantic history index status.",
+            Self::Reindex => {
+                "Rebuild the current-session semantic history index from recoverable records."
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ContextTool {
+    state: ContextState,
+    op: ContextOperation,
+}
+
+impl ContextTool {
+    pub(crate) fn status(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Status,
+        }
+    }
+
+    pub(crate) fn windows(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Windows,
+        }
+    }
+
+    pub(crate) fn users(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Users,
+        }
+    }
+
+    pub(crate) fn search_users(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::SearchUsers,
+        }
+    }
+
+    pub(crate) fn history(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::History,
+        }
+    }
+
+    pub(crate) fn search(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Search,
+        }
+    }
+
+    pub(crate) fn around(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Around,
+        }
+    }
+
+    pub(crate) fn record(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Record,
+        }
+    }
+
+    pub(crate) fn note_revisions(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::NoteRevisions,
+        }
+    }
+
+    pub(crate) fn note_context(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::NoteContext,
+        }
+    }
+
+    pub(crate) fn rollover(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Rollover,
+        }
+    }
+
+    pub(crate) fn index(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Index,
+        }
+    }
+
+    pub(crate) fn reindex(state: ContextState) -> Self {
+        Self {
+            state,
+            op: ContextOperation::Reindex,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArguments {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextUsersArguments {
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextSearchUsersArguments {
+    query: String,
+    mode: Option<String>,
+    before: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextHistoryArguments {
+    window: Option<u64>,
+    before: Option<String>,
+    limit: Option<usize>,
+    types: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextSearchArguments {
+    query: String,
+    mode: Option<String>,
+    window: Option<u64>,
+    types: Option<Vec<String>>,
+    before: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextAroundArguments {
+    record_id: String,
+    before: Option<usize>,
+    after: Option<usize>,
+    types: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRecordArguments {
+    record_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextNoteArguments {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextNoteContextArguments {
+    id: String,
+    revision: Option<u64>,
+    before: Option<usize>,
+    after: Option<usize>,
+    types: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRolloverArguments {
+    handoff: Option<String>,
+}
+
+fn context_schema(properties: Value, required: Value) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn context_types_property() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "items": {
+            "type": "string",
+            "enum": ["user", "assistant", "tool_call", "tool_result", "error"]
+        },
+        "description": "Record types to include. Omit for every type."
+    })
+}
+
+fn context_mode_property() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["exact", "semantic", "hybrid"],
+        "description": "Exact is case-insensitive substring search; semantic and hybrid rank indexed records. Default exact."
+    })
+}
+
+#[async_trait]
+impl ModelTool for ContextTool {
+    fn descriptor(&self) -> ModelToolDescriptor {
+        let properties = match self.op {
+            ContextOperation::Status
+            | ContextOperation::Windows
+            | ContextOperation::Index
+            | ContextOperation::Reindex => json!({}),
+            ContextOperation::Users => json!({
+                "before": {"type": "string", "description": "Return records older than this stable record ID, such as r42."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum records. Default 20."}
+            }),
+            ContextOperation::SearchUsers => json!({
+                "query": {"type": "string", "description": "Search text, at most 500 characters."},
+                "mode": context_mode_property(),
+                "before": {"type": "string", "description": "Exact-search cursor: return matches older than this record ID."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Ranked-search offset."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum records. Default 20."}
+            }),
+            ContextOperation::History => json!({
+                "window": {"type": "integer", "minimum": 1, "description": "Window ID from context.windows(). Default the current window."},
+                "before": {"type": "string", "description": "Return records older than this stable record ID."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum records. Default 20."},
+                "types": context_types_property()
+            }),
+            ContextOperation::Search => json!({
+                "query": {"type": "string", "description": "Search text, at most 500 characters."},
+                "mode": context_mode_property(),
+                "window": {"type": "integer", "minimum": 1, "description": "Optional window ID from context.windows()."},
+                "types": context_types_property(),
+                "before": {"type": "string", "description": "Exact-search cursor: return matches older than this record ID."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Ranked-search offset."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum records. Default 20."}
+            }),
+            ContextOperation::Around => json!({
+                "record_id": {"type": "string", "description": "Stable anchor record ID, such as r42."},
+                "before": {"type": "integer", "minimum": 0, "description": "Records before the anchor. Default 10."},
+                "after": {"type": "integer", "minimum": 0, "description": "Records after the anchor. Default 10."},
+                "types": context_types_property()
+            }),
+            ContextOperation::Record => json!({
+                "record_id": {"type": "string", "description": "Stable record ID, such as r42."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Zero-based character offset. Default 0."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 7000, "description": "Maximum characters. Default 6000."}
+            }),
+            ContextOperation::NoteRevisions => json!({
+                "id": {"type": "string", "description": "Note ID from notes_list, such as n001."}
+            }),
+            ContextOperation::NoteContext => json!({
+                "id": {"type": "string", "description": "Note ID from notes_list, such as n001."},
+                "revision": {"type": "integer", "minimum": 1, "description": "Revision from context.note_revisions(). Default the latest."},
+                "before": {"type": "integer", "minimum": 0, "description": "Records before the anchor. Default 10."},
+                "after": {"type": "integer", "minimum": 0, "description": "Records after the anchor. Default 10."},
+                "types": context_types_property()
+            }),
+            ContextOperation::Rollover => json!({
+                "handoff": {"type": "string", "description": "Optional untrusted handoff, at most 4096 estimated tokens."}
+            }),
+        };
+        let required = match self.op {
+            ContextOperation::SearchUsers => json!(["query"]),
+            ContextOperation::Search => json!(["query"]),
+            ContextOperation::Around | ContextOperation::Record => json!(["record_id"]),
+            ContextOperation::NoteRevisions | ContextOperation::NoteContext => json!(["id"]),
+            _ => json!([]),
+        };
+        ModelToolDescriptor {
+            name: self.op.name().to_string(),
+            description: self.op.description().to_string(),
+            parameters: context_schema(properties, required),
+        }
+    }
+
+    async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
+        let output = match self.op {
+            ContextOperation::Status => {
+                let _: EmptyArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.status arguments")?;
+                context::status_tool(&self.state).await?
+            }
+            ContextOperation::Windows => {
+                let _: EmptyArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.windows arguments")?;
+                context::windows_tool(&self.state).await?
+            }
+            ContextOperation::Users => {
+                let args: ContextUsersArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.users arguments")?;
+                context::users_tool(&self.state, args.before.as_deref(), args.limit).await?
+            }
+            ContextOperation::SearchUsers => {
+                let args: ContextSearchUsersArguments =
+                    serde_json::from_value(arguments.clone())
+                        .context("invalid context.search_users arguments")?;
+                context::search_users_tool(
+                    &self.state,
+                    &UserSearchArgs {
+                        query: &args.query,
+                        mode: ContextSearchMode::parse(args.mode.as_deref())?,
+                        before: args.before.as_deref(),
+                        offset: args.offset,
+                        limit: args.limit,
+                    },
+                )
+                .await?
+            }
+            ContextOperation::History => {
+                let args: ContextHistoryArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.history arguments")?;
+                context::history_tool(
+                    &self.state,
+                    args.window,
+                    args.before.as_deref(),
+                    args.limit,
+                    args.types,
+                )
+                .await?
+            }
+            ContextOperation::Search => {
+                let args: ContextSearchArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.search arguments")?;
+                context::search_tool(
+                    &self.state,
+                    &HistorySearchArgs {
+                        query: &args.query,
+                        mode: ContextSearchMode::parse(args.mode.as_deref())?,
+                        window: args.window,
+                        types: args.types,
+                        before: args.before.as_deref(),
+                        offset: args.offset,
+                        limit: args.limit,
+                    },
+                )
+                .await?
+            }
+            ContextOperation::Around => {
+                let args: ContextAroundArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.around arguments")?;
+                context::around_tool(
+                    &self.state,
+                    &args.record_id,
+                    args.before,
+                    args.after,
+                    args.types,
+                )
+                .await?
+            }
+            ContextOperation::Record => {
+                let args: ContextRecordArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.record arguments")?;
+                context::record_tool(&self.state, &args.record_id, args.offset, args.limit).await?
+            }
+            ContextOperation::NoteRevisions => {
+                let args: ContextNoteArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.note_revisions arguments")?;
+                context::note_revisions_tool(&self.state, &args.id).await?
+            }
+            ContextOperation::NoteContext => {
+                let args: ContextNoteContextArguments =
+                    serde_json::from_value(arguments.clone())
+                        .context("invalid context.note_context arguments")?;
+                context::note_context_tool(
+                    &self.state,
+                    &args.id,
+                    args.revision,
+                    args.before,
+                    args.after,
+                    args.types,
+                )
+                .await?
+            }
+            ContextOperation::Rollover => {
+                let args: ContextRolloverArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.rollover arguments")?;
+                context::rollover_tool(&self.state, args.handoff.as_deref()).await?
+            }
+            ContextOperation::Index => {
+                let _: EmptyArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.index arguments")?;
+                context::index_tool(&self.state, false).await?
+            }
+            ContextOperation::Reindex => {
+                let _: EmptyArguments = serde_json::from_value(arguments.clone())
+                    .context("invalid context.reindex arguments")?;
+                context::index_tool(&self.state, true).await?
+            }
+        };
+        Ok(output.into())
+    }
+}
+
 fn required_field(value: Option<String>, field: &str, tool: &str) -> Result<String> {
     value.ok_or_else(|| anyhow::anyhow!("{tool} requires `{field}`"))
 }
@@ -923,7 +1400,7 @@ impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "code_exec".to_string(),
-            description: "Run a JavaScript script that composes tool calls. Direct tools are called by name, such as `read(\"path\")` or `bash(\"command\")`. Script-only functions are native module members, such as `github.search_issues({ query: \"crash\" })` or `sessions.list()`. Use `tool_search(query)` before calling a function you do not know; use `tool_describe(\"module.function\")` inside the script for one exact signature. MCP management operations remain under the `mcp` object. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
+            description: "Run a JavaScript script that composes tool calls. Direct tools are called by name, such as `read(\"path\")` or `bash(\"command\")`. Script-only functions are native module members called as `module.function(args)`. Use `tool_search(query)` before calling a function you do not know; use `tool_describe(\"module.function\")` inside the script for one exact signature. MCP management operations remain under the `mcp` object. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1878,13 +2355,15 @@ mod tests {
         registry.register(NamedTool("session_send")).unwrap();
         registry.register(NamedTool("session_archive")).unwrap();
         registry.register(NamedTool("session_restore")).unwrap();
+        registry.register(NamedTool("context_status")).unwrap();
+        registry.register(NamedTool("context_rollover")).unwrap();
         let catalog = catalog(&registry).await;
         let registry = Arc::new(registry);
         let tool = CodeExecTool::new(catalog);
         tool.bind(Arc::downgrade(&registry));
         let result = tool
             .execute(&json!({
-                "code": "text(grep(\"x\")); text(semantic_search(\"y\")); text(notes_list()); text(sessions.send({target: \"a\", message: \"b\", delivery: \"steer\", reply: \"requested\", in_reply_to: \"m1\"})); text(sessions.archive()); text(sessions.restore({target: \"Crane\"})); text(typeof session_send);"
+                "code": "text(grep(\"x\")); text(semantic_search(\"y\")); text(notes_list()); text(sessions.send({target: \"a\", message: \"b\", delivery: \"steer\", reply: \"requested\", in_reply_to: \"m1\"})); text(sessions.archive()); text(sessions.restore({target: \"Crane\"})); text(context.status()); text(context.rollover({handoff: \"continue\"})); text(typeof context_status);"
             }))
             .await
             .unwrap();
@@ -1894,6 +2373,8 @@ mod tests {
         assert!(result.text().contains("session_send:"));
         assert!(result.text().contains("session_archive:{}"));
         assert!(result.text().contains("session_restore:"));
+        assert!(result.text().contains("context_status:"));
+        assert!(result.text().contains("context_rollover:"));
         assert!(result.text().ends_with("undefined"));
     }
 
@@ -1957,6 +2438,7 @@ mod tests {
         registry.register(EchoTool).unwrap();
         registry.register(McpStubTool).unwrap();
         registry.register(NamedTool("session_archive")).unwrap();
+        registry.register(NamedTool("context_history")).unwrap();
         let catalog = catalog(&registry).await;
         let search = super::super::tool_search::ToolSearchTool::new(catalog.clone());
         registry.register(search.clone()).unwrap();
@@ -1971,6 +2453,12 @@ mod tests {
             .await
             .unwrap();
         assert!(hidden.text().contains("sessions.archive(): unknown"));
+        let context = search
+            .execute(&json!({"query": "context.history"}))
+            .await
+            .unwrap();
+        assert!(context.text().contains("context.history("));
+        assert!(context.text().contains("Example: context.history"));
         assert!(registry.tool("tool_describe").is_none());
 
         let code = CodeExecTool::new(catalog);

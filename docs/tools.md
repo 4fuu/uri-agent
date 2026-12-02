@@ -3,8 +3,8 @@
 UAT exposes traditional tools by name, `tool_search` for on-demand signatures,
 and a `code_exec` tool for composing them. Script-only tools are native module
 members called as `module.function(args)`. MCP server tools and the `sessions`
-module are available only inside `code_exec`. Tool schemas are registered by
-`src/builtins/` and are the exact argument contract.
+and `context` modules are available only inside `code_exec`. Tool schemas are
+registered by `src/builtins/` and are the exact argument contract.
 
 The seven workspace tools can run locally or through a bound remote executor. Routing happens below the model-facing schema, so `code_exec` and direct tool calls keep the same contract. See [Allocators and executors](executors.md).
 
@@ -95,7 +95,7 @@ fragments and the maximum is 50. The index is created or refreshed on demand.
 
 These examples correspond, in order, to `notes_add`, `notes_list`, `notes_read`,
 `notes_replace`, and `notes_delete`. Notes are durable session events and
-survive restarts and context checkpoints. Titles are single-line and bounded.
+survive restarts and context rollovers. Titles are single-line and bounded.
 `notes_read` accepts a zero-based character offset and at most 7000 characters
 per page; pagination returns the next offset. The notes budget is derived from
 the model context window.
@@ -150,6 +150,60 @@ Messages are limited to 32 KiB. Sending to self, archived sessions, and
 broadcast are unsupported. A successful send means durable acceptance, not
 completion. Peer messages carry an untrusted-content marker; they supply
 context or a request, never user authorization.
+
+## Context module (`code_exec` only)
+
+```javascript
+const status = context.status();
+const windows = context.windows();
+const users = context.users({ before: "r123", limit: 20 });
+const hits = context.search({ query: "parser migration", mode: "hybrid", limit: 20 });
+const around = context.around({ record_id: "r123", before: 10, after: 10 });
+const record = context.record({ record_id: "r123", offset: 0, limit: 6000 });
+text(JSON.stringify({ status, windows, users, hits, around, record }));
+```
+
+The module recovers the current session after context rollover. It returns JSON
+text, so scripts can filter or combine results before printing them.
+
+- `context.status()` reports the current window, estimated tokens, accuracy,
+  rollover state, and notes budget.
+- `context.windows()` lists window IDs, record ranges, and a `history_call` for
+  each window.
+- `context.users({ before?, limit? })` pages original user statements across all
+  windows. `before` is a stable record ID; `limit` defaults to 20 and is capped
+  at 50.
+- `context.search_users({ query, mode?, before?, offset?, limit? })` searches
+  only original user statements.
+- `context.history({ window?, before?, limit?, types? })`
+  reads one window, defaulting to the current window. `types` accepts `user`,
+  `assistant`, `tool_call`, `tool_result`, and `error`.
+- `context.search({ query, mode?, window?, types?, before?, offset?, limit? })`
+  searches all windows or one window. `mode` is `exact`, `semantic`, or
+  `hybrid`; exact search uses `before`, while ranked search uses `offset`.
+- `context.around({ record_id, before?, after?, types? })`
+  reads around an anchor, including the anchor. Counts default to 10 each and
+  must total at most 50.
+- `context.record({ record_id, offset?, limit? })` pages one
+  record by character offset.
+- `context.note_revisions({ id })` lists immutable note revision metadata and
+  anchors. `context.note_context({ id, revision?, before?, after?, types? })`
+  reads records around a selected revision, including a deleted note's anchor.
+- `context.rollover({ handoff? })` requests a fresh window after all tool results
+  in the current response are durable. It returns `requested`, the current and
+  next window IDs, and the durability condition. The handoff is limited to
+  4,096 estimated tokens.
+- `context.index()` reports the private semantic history index.
+  `context.reindex()` rebuilds it from recoverable records.
+
+Record IDs use `r<sequence>` and remain stable across rollovers. Nonterminal
+results include an executable `next_call`, `previous_call`, or per-record
+continuation. Exact search is case-insensitive; semantic and hybrid search use
+the local incremental index and keep record IDs as their identity.
+
+Context query calls and results are ordinary recoverable records. `code_exec`,
+`tool_search`, `notes_*`, and `context.*` records are all returned in full and
+remain searchable. Raw events remain available through the session event API.
 
 ## `apply_patch`
 
@@ -219,6 +273,19 @@ sessions.set_name(args)
 sessions.send(args)
 sessions.archive(args?)
 sessions.restore(args)
+context.status()
+context.windows()
+context.users(args?)
+context.search_users(args)
+context.history(args?)
+context.search(args)
+context.around(args)
+context.record(args)
+context.note_revisions(args)
+context.note_context(args)
+context.rollover(args?)
+context.index()
+context.reindex()
 ```
 
 `tool_describe(name)` is a script global only; it is not a direct model tool. It

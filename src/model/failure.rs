@@ -231,7 +231,7 @@ pub(crate) fn looks_like_context_overflow(message: &str) -> bool {
             "maximum context length",
             // Strata reports overflow as "prompt (N tokens) + max tokens (N)
             // exceeds the context (N)" or "... leaves no room to answer in
-            // the context (N)"; both must trigger compaction, while its
+            // the context (N)"; both must trigger rollover, while its
             // output-limit phrasing "exceeds the output limit" must not.
             "exceeds the context (",
             "leaves no room to answer",

@@ -175,8 +175,8 @@ fn image_mime_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
 /// every persisted event as JSON Lines when `jsonl` is set.
 ///
 /// The run uses the simple tool set (`read`, `write`, `edit`, `bash`, `grep`,
-/// `semantic_search`, the `notes_*` and `session_*` tools, `code_exec`, and
-/// `apply_patch`).
+/// `semantic_search`, the `notes_*` tools, the script-only `sessions` and
+/// `context` modules, `code_exec`, and `apply_patch`).
 pub async fn run(
     host: &AgentHost,
     config: &Config,

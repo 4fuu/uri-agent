@@ -28,8 +28,10 @@ callers own file and process composition.
   `tool_describe` expose signatures on demand; only `text(...)`, `print`, and
   returned values reach the model.
 - **Durable session state.** SQLite preserves transcripts, notes, pending
-  input, archive state, and frozen project context. Context checkpoints summarize
-  older history without discarding the raw event record.
+  input, archive state, and frozen project context. Context rollover starts a
+  fresh window without summarizing old turns; the script-only `context` module
+  recovers exact records through stable IDs, anchors, pagination, and
+  exact/semantic/hybrid search.
 - **Multiple sessions and steering.** One process can host independent sessions.
   Scripts can queue or steer messages between online sessions and archive or
   restore another open session.
@@ -93,6 +95,6 @@ enabled, UAT fetches model catalog metadata from pi.dev and supported providers.
 | Configure models, credentials, settings, or MCP | [Configuration](docs/configuration.md) |
 | Use the CLI, HTTP API, ACP, or session lifecycle | [Sessions and HTTP](docs/sessions.md) |
 | Run remote tools or manage machines with an allocator | [Allocators and executors](docs/executors.md) |
-| Understand frozen project context and compaction | [Context](docs/context.md) |
+| Understand frozen project context, rollover, and history recovery | [Context](docs/context.md) |
 | Build from source or contribute | [Development](docs/development.md) |
 | Inspect release artifacts and versioning | [Release](docs/release.md) |

@@ -25,7 +25,7 @@ use uuid::Uuid;
 const SESSION_DATABASE_FILE: &str = "sessions-v7.db";
 const SESSION_DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_WRITE_BEGIN_ATTEMPTS: usize = 3;
-const RESUME_INDEX_VERSION: u32 = 5;
+const RESUME_INDEX_VERSION: u32 = 6;
 const MAX_EVENT_PAGE: usize = 512;
 const RESUME_EVENT_KINDS: &[&str] = &[
     "session_created",
@@ -41,6 +41,7 @@ const RESUME_EVENT_KINDS: &[&str] = &[
     "usage",
     "error",
     "compaction",
+    "context_rollover",
     "context_reminder",
 ];
 
@@ -133,11 +134,14 @@ pub enum ContextHint {
     Note15 = 0,
     Note30 = 1,
     Note50 = 2,
-    Final = 3,
+    Rollover60 = 3,
+    Rollover70 = 4,
+    Rollover80 = 5,
+    Final = 6,
 }
 
 impl ContextHint {
-    pub const ALL: u8 = (1 << 4) - 1;
+    pub const ALL: u8 = (1 << 7) - 1;
 
     pub fn bit(self) -> u8 {
         1_u8 << (self as u8)
@@ -238,6 +242,12 @@ pub enum EventKind {
         replacement_history: Vec<Message>,
         manual: bool,
     },
+    ContextRollover {
+        window_id: u64,
+        tokens_before: usize,
+        replacement_history: Vec<Message>,
+        manual: bool,
+    },
     ContextReminder {
         window_id: u64,
         /// Absent on reminders written before percentage hints. Those mark
@@ -281,6 +291,8 @@ struct ResumeState {
     context_sequence: Option<u64>,
     #[serde(default)]
     latest_compaction_sequence: Option<u64>,
+    #[serde(default)]
+    latest_rollover_window_id: Option<u64>,
     #[serde(default)]
     reminded_context_window_id: Option<u64>,
     #[serde(default)]
@@ -371,7 +383,6 @@ struct ReplayState {
     usage_before_assistant: Vec<Option<UsageBaseline>>,
     pending_usage: Option<UsageBaseline>,
     after_compaction: bool,
-    latest_compaction_summary: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -508,7 +519,7 @@ fn restore_persisted_state(
     let latest_checkpoint = db
         .query_row(
             "SELECT sequence, at, payload_json FROM events
-             WHERE session_id = ?1 AND kind IN ('compaction')
+             WHERE session_id = ?1 AND kind IN ('compaction', 'context_rollover')
              ORDER BY sequence DESC LIMIT 1",
             [id],
             stored_event_from_row,
@@ -570,7 +581,7 @@ fn restore_persisted_state(
 
 /// Load the session's resume-index checkpoint, rejecting any index that does
 /// not match the current schema version, the authoritative head, its own
-/// checksum, or land exactly on a compaction event. A rejected
+/// checksum, or land exactly on a context checkpoint. A rejected
 /// index rebuilds from raw events instead.
 fn resume_index_checkpoint(
     db: &SqliteConnection,
@@ -607,7 +618,7 @@ fn resume_index_checkpoint(
     }
     let is_checkpoint = db
         .query_row(
-            "SELECT kind IN ('compaction') FROM events
+            "SELECT kind IN ('compaction', 'context_rollover') FROM events
              WHERE session_id = ?1 AND sequence = ?2",
             params![id, through as i64],
             |row| row.get::<_, bool>(0),
@@ -1616,7 +1627,12 @@ impl Session {
     }
 
     pub(crate) async fn context_window_id(&self) -> u64 {
-        1
+        self.state
+            .lock()
+            .await
+            .derived
+            .latest_rollover_window_id
+            .unwrap_or(1)
     }
 
     pub(crate) async fn context_hints_sent(&self, window_id: u64) -> u8 {
@@ -1711,15 +1727,7 @@ impl Session {
         }
     }
 
-    pub async fn latest_compaction_summary(&self) -> Option<String> {
-        self.state
-            .lock()
-            .await
-            .replay
-            .latest_compaction_summary
-            .clone()
-    }
-
+    #[cfg(test)]
     pub async fn append_compaction(
         &self,
         summary: String,
@@ -1731,6 +1739,7 @@ impl Session {
             .await
     }
 
+    #[cfg(test)]
     pub async fn append_compaction_with_spec(
         &self,
         summary: String,
@@ -1754,6 +1763,22 @@ impl Session {
             .into_iter()
             .next_back()
             .ok_or_else(|| anyhow!("compaction append produced no event"))
+    }
+
+    pub async fn append_context_rollover(
+        &self,
+        window_id: u64,
+        tokens_before: usize,
+        replacement_history: Vec<Message>,
+        manual: bool,
+    ) -> Result<SessionEvent> {
+        self.append(EventKind::ContextRollover {
+            window_id,
+            tokens_before,
+            replacement_history,
+            manual,
+        })
+        .await
     }
 
     pub async fn update_new_model_settings(
@@ -2586,6 +2611,7 @@ fn payload_kind(kind: &EventKind) -> &'static str {
         EventKind::Usage { .. } => "usage",
         EventKind::Error { .. } => "error",
         EventKind::Compaction { .. } => "compaction",
+        EventKind::ContextRollover { .. } => "context_rollover",
         EventKind::ContextReminder { .. } => "context_reminder",
         EventKind::ContextNote { .. } => "context_note",
         EventKind::ContextNoteDeleted { .. } => "context_note_deleted",
@@ -2616,7 +2642,10 @@ fn apply_committed_events(
         }
         state.head_sequence = Some(event.sequence);
         state.events.push(event.clone());
-        if matches!(event.kind, EventKind::Compaction { .. }) {
+        if matches!(
+            event.kind,
+            EventKind::Compaction { .. } | EventKind::ContextRollover { .. }
+        ) {
             checkpoint = serde_json::to_string(&state.derived)
                 .ok()
                 .map(|payload| (event.sequence, payload));
@@ -2631,7 +2660,6 @@ fn apply_committed_events(
 fn apply_replay_event(replay: &mut ReplayState, kind: &EventKind) {
     match kind {
         EventKind::Compaction {
-            summary,
             replacement_history,
             ..
         } => {
@@ -2639,7 +2667,15 @@ fn apply_replay_event(replay: &mut ReplayState, kind: &EventKind) {
             replay.usage_before_assistant = vec![None; replacement_history.len()];
             replay.pending_usage = None;
             replay.after_compaction = true;
-            replay.latest_compaction_summary = Some(summary.clone());
+        }
+        EventKind::ContextRollover {
+            replacement_history,
+            ..
+        } => {
+            replay.history.clone_from(replacement_history);
+            replay.usage_before_assistant = vec![None; replacement_history.len()];
+            replay.pending_usage = None;
+            replay.after_compaction = false;
         }
         EventKind::Usage {
             total,
@@ -2768,6 +2804,14 @@ fn apply_resume_event(state: &mut ResumeState, event: &SessionEvent) {
         }
         EventKind::Compaction { .. } => {
             state.latest_compaction_sequence = Some(event.sequence);
+            state.context_hint_window_id = None;
+            state.context_hints_sent = 0;
+            state.reminded_context_window_id = None;
+            state.token_calibration.reset_pending();
+        }
+        EventKind::ContextRollover { window_id, .. } => {
+            state.latest_compaction_sequence = Some(event.sequence);
+            state.latest_rollover_window_id = Some(*window_id);
             state.context_hint_window_id = None;
             state.context_hints_sent = 0;
             state.reminded_context_window_id = None;
@@ -3058,12 +3102,19 @@ mod tests {
     }
 
     fn eager_model_context(events: &[SessionEvent], provider: &str, model: &str) -> ModelContext {
-        let latest_compaction = events
-            .iter()
-            .rposition(|event| matches!(event.kind, EventKind::Compaction { .. }));
-        let mut history = latest_compaction
+        let latest_checkpoint = events.iter().rposition(|event| {
+            matches!(
+                event.kind,
+                EventKind::Compaction { .. } | EventKind::ContextRollover { .. }
+            )
+        });
+        let mut history = latest_checkpoint
             .and_then(|index| match &events[index].kind {
                 EventKind::Compaction {
+                    replacement_history,
+                    ..
+                }
+                | EventKind::ContextRollover {
                     replacement_history,
                     ..
                 } => Some(replacement_history.clone()),
@@ -3074,7 +3125,7 @@ mod tests {
         let mut pending_usage = None;
         for event in events
             .iter()
-            .skip(latest_compaction.map_or(0, |index| index + 1))
+            .skip(latest_checkpoint.map_or(0, |index| index + 1))
         {
             match &event.kind {
                 EventKind::Usage {
@@ -3106,7 +3157,7 @@ mod tests {
         ModelContext {
             history,
             latest_api_usage,
-            after_compaction: latest_compaction.is_some(),
+            after_compaction: latest_checkpoint.is_some(),
         }
     }
 
@@ -3803,6 +3854,50 @@ mod tests {
         let context = reopened.model_context("test", "model").await;
         assert!(context.latest_api_usage.is_none());
         assert!(context.after_compaction);
+    }
+
+    #[tokio::test]
+    async fn context_rollover_replaces_replay_without_deleting_raw_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sessions.db");
+        let opened = session(&path, Some("rollover")).await;
+        opened
+            .append_batch(vec![
+                EventKind::User {
+                    text: "old request".to_string(),
+                },
+                EventKind::ModelMessage {
+                    message: Message::user("old request"),
+                },
+                EventKind::ModelMessage {
+                    message: Message::assistant("old answer"),
+                },
+                EventKind::ContextReminder {
+                    window_id: 1,
+                    hint: Some(ContextHint::Note50),
+                },
+            ])
+            .await
+            .unwrap();
+        let bootstrap = Message::user("fresh window bootstrap");
+        opened
+            .append_context_rollover(2, 123, vec![bootstrap.clone()], false)
+            .await
+            .unwrap();
+
+        assert_eq!(opened.context_window_id().await, 2);
+        assert_eq!(opened.context_hints_sent(2).await, 0);
+        assert_eq!(opened.model_history().await, vec![bootstrap.clone()]);
+        assert!(opened.snapshot().await.unwrap().len() >= 6);
+        drop(opened);
+
+        let reopened = session(&path, Some("rollover")).await;
+        assert_eq!(reopened.context_window_id().await, 2);
+        assert_eq!(reopened.context_hints_sent(2).await, 0);
+        assert_eq!(reopened.model_history().await, vec![bootstrap]);
+        assert!(reopened.snapshot().await.unwrap().iter().any(|event| {
+            matches!(event.kind, EventKind::ContextRollover { window_id: 2, .. })
+        }));
     }
 
     #[tokio::test]

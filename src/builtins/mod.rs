@@ -2,6 +2,7 @@ mod apply_patch;
 pub(crate) mod collaboration;
 pub(crate) mod context;
 mod grep;
+mod history;
 pub(crate) mod mcp;
 mod project;
 pub(crate) mod tool_search;

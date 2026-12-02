@@ -42,8 +42,8 @@ line; the answer is present in the assistant events.
 
 Sessions are append-only SQLite records under `<config>/sessions-v7.db`. Each
 session has a stable ID, a frozen system prompt, pending input, transcript
-events, usage records, compaction records, note events, and a persistent archived
-flag. Sessions are scoped to the project working directory.
+events, usage records, context-rollover records, note events, and a persistent
+archived flag. Sessions are scoped to the project working directory.
 
 ```bash
 uat --continue-session
@@ -72,22 +72,25 @@ boundary.
 The startup context is frozen when the session is created. Project
 `AGENTS.md` is wrapped into the system prompt. The conversation history,
 tool schemas, and system prompt are measured together. Near the model context
-limit, UAT creates a summary checkpoint and retains recent traffic according to
-the compaction settings. Notes are separate durable events and survive
-checkpoints and restarts.
+limit, UAT rolls over to a fresh window instead of summarizing old turns. The
+new window starts with one host bootstrap; notes and raw events remain in
+SQLite, and the model recovers exact details through the script-only `context`
+module. See [Context](context.md) for query signatures, anchors, and pagination.
 
-At 15%, 30%, 50%, and near-limit context thresholds, the host may inject a
-short reminder to update durable notes with the `notes_*` tools. Reminders are
-host messages, not user requests.
+Host reminders appear at 15%, 30%, and 50% for notes, then at 60%, 70%, and 80%
+for voluntary rollover. A final reminder precedes automatic rollover near the
+hard limit. Reminders are host messages, not user requests. A model-requested
+`context.rollover()` starts only after every tool result in that response is
+durably paired. Resume restores the latest window bootstrap and later messages.
 
 ## ACP sessions
 
 `uat acp` is a stdio adapter over the same session runtime. ACP v1 and v2 are
 negotiated from `initialize`; stdout carries only JSON-RPC. Each ACP session ID
-is the ordinary UAT session ID, so notes, compaction, pending input, and HTTP
-access continue to work across interfaces. Text, image, and resource-link prompt
-blocks are converted into the same ordered `AgentPrompt`; the active model must
-accept image input for image blocks.
+is the ordinary UAT session ID, so notes, context rollover, pending input, and
+HTTP access continue to work across interfaces. Text, image, and resource-link
+prompt blocks are converted into the same ordered `AgentPrompt`; the active
+model must accept image input for image blocks.
 
 V2 prompt responses acknowledge a durable user-message insertion. Output and
 completion arrive through `session/update`, including `running` and `idle`
@@ -344,5 +347,5 @@ session keeps it offline until the HTTP unarchive operation is called.
 
 Transient model failures (rate limits, network errors, server errors, timeouts,
 and conflicts) retry with bounded delays. Context-overflow errors trigger one
-forced checkpoint and retry. Tool failures are recorded as failed tool results
+forced rollover and retry. Tool failures are recorded as failed tool results
 and do not crash the session.

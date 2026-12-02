@@ -263,25 +263,6 @@ impl AgentSpec {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "mode", content = "content", rename_all = "snake_case")]
-pub enum SystemPromptUpdate {
-    Append(String),
-    Replace(String),
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentSpecPatch {
-    pub system_prompt: Option<SystemPromptUpdate>,
-    pub tools: Option<CapabilitySelection>,
-}
-
-#[async_trait]
-pub trait CompactionCallback: Send + Sync {
-    async fn compacted(&self) -> Result<Option<AgentSpecPatch>>;
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -883,6 +864,23 @@ impl AgentHost {
         model_tools.register(crate::builtins::traditional::NotesTool::delete(
             context_state.clone(),
         ))?;
+        for tool in [
+            crate::builtins::traditional::ContextTool::status(context_state.clone()),
+            crate::builtins::traditional::ContextTool::windows(context_state.clone()),
+            crate::builtins::traditional::ContextTool::users(context_state.clone()),
+            crate::builtins::traditional::ContextTool::search_users(context_state.clone()),
+            crate::builtins::traditional::ContextTool::history(context_state.clone()),
+            crate::builtins::traditional::ContextTool::search(context_state.clone()),
+            crate::builtins::traditional::ContextTool::around(context_state.clone()),
+            crate::builtins::traditional::ContextTool::record(context_state.clone()),
+            crate::builtins::traditional::ContextTool::note_revisions(context_state.clone()),
+            crate::builtins::traditional::ContextTool::note_context(context_state.clone()),
+            crate::builtins::traditional::ContextTool::rollover(context_state.clone()),
+            crate::builtins::traditional::ContextTool::index(context_state.clone()),
+            crate::builtins::traditional::ContextTool::reindex(context_state.clone()),
+        ] {
+            model_tools.register(tool)?;
+        }
         let catalog = Arc::new(model_tools.catalog().await?);
         let code_exec = crate::builtins::traditional::CodeExecTool::new(catalog.clone());
         model_tools.register(code_exec.clone())?;
@@ -922,7 +920,7 @@ impl AgentHost {
             context_state,
         ));
         runtime.set_mutation_lock(self.inner.control.mutation_lock.clone());
-        runtime.set_compaction_settings(active.compaction).await;
+        runtime.set_rollover_settings(active.compaction).await;
         runtime.set_max_output_tokens(spec.max_output_tokens).await;
         Ok(AgentServices {
             runtime,

@@ -269,6 +269,9 @@ impl ModelToolRegistry {
                 if let Some(name) = selected.iter().find(|name| !self.tools.contains_key(*name)) {
                     bail!("unknown Agent model tool: {name}");
                 }
+                if let Some(name) = selected.iter().find(|name| script_only_builtin(name)) {
+                    bail!("Agent model tool {name} is available only inside code_exec");
+                }
                 Ok(Some(selected))
             }
         }
@@ -278,6 +281,7 @@ impl ModelToolRegistry {
         self.tools
             .values()
             .map(|tool| tool.descriptor())
+            .filter(|descriptor| !script_only_builtin(&descriptor.name))
             .collect::<Vec<_>>()
     }
 
@@ -293,6 +297,9 @@ impl ModelToolRegistry {
                 }
                 if let Some(name) = selected.iter().find(|name| !self.tools.contains_key(*name)) {
                     bail!("unknown Agent model tool: {name}");
+                }
+                if let Some(name) = selected.iter().find(|name| script_only_builtin(name)) {
+                    bail!("Agent model tool {name} is available only inside code_exec");
                 }
                 Ok::<_, anyhow::Error>(selected)
             })
@@ -326,6 +333,9 @@ impl ModelToolRegistry {
     }
 
     pub async fn dispatch(&self, name: &str, arguments: &Value) -> Result<ModelToolOutput> {
+        if script_only_builtin(name) {
+            bail!("model tool {name} is available only inside code_exec");
+        }
         {
             let allowed = self
                 .allowed
@@ -347,6 +357,9 @@ impl ModelToolRegistry {
         arguments: &Value,
         cancel: &CancellationToken,
     ) -> Result<ModelToolOutput> {
+        if script_only_builtin(name) {
+            bail!("model tool {name} is available only inside code_exec");
+        }
         {
             let allowed = self
                 .allowed
@@ -380,14 +393,24 @@ impl ModelToolRegistry {
     }
 }
 
+fn script_only_builtin(name: &str) -> bool {
+    name.starts_with("session_") || name.starts_with("context_")
+}
+
 fn builtin_catalog_entry(descriptor: ModelToolDescriptor) -> ToolCatalogEntry {
-    let session = match descriptor.name.as_str() {
-        "session_list" => Some(("list", vec!["sessions.list()".to_string()])),
+    let script_module = match descriptor.name.as_str() {
+        "session_list" => Some((
+            "sessions",
+            "list",
+            vec!["sessions.list()".to_string()],
+        )),
         "session_set_name" => Some((
+            "sessions",
             "set_name",
             vec!["sessions.set_name({ name: \"Crane\" })".to_string()],
         )),
         "session_send" => Some((
+            "sessions",
             "send",
             vec![
                 "sessions.send({ target: \"Crane\", message: \"Review the parser.\", delivery: \"queue\" })"
@@ -395,6 +418,7 @@ fn builtin_catalog_entry(descriptor: ModelToolDescriptor) -> ToolCatalogEntry {
             ],
         )),
         "session_archive" => Some((
+            "sessions",
             "archive",
             vec![
                 "sessions.archive()".to_string(),
@@ -402,41 +426,106 @@ fn builtin_catalog_entry(descriptor: ModelToolDescriptor) -> ToolCatalogEntry {
             ],
         )),
         "session_restore" => Some((
+            "sessions",
             "restore",
             vec!["sessions.restore({ target: \"Crane\" })".to_string()],
         )),
+        "context_status" => Some(("context", "status", vec!["context.status()".to_string()])),
+        "context_windows" => Some(("context", "windows", vec!["context.windows()".to_string()])),
+        "context_users" => Some((
+            "context",
+            "users",
+            vec!["context.users({ limit: 20 })".to_string()],
+        )),
+        "context_search_users" => Some((
+            "context",
+            "search_users",
+            vec!["context.search_users({ query: \"deploy\" })".to_string()],
+        )),
+        "context_history" => Some((
+            "context",
+            "history",
+            vec!["context.history({ window: 1, limit: 20 })".to_string()],
+        )),
+        "context_search" => Some((
+            "context",
+            "search",
+            vec!["context.search({ query: \"rollover\", mode: \"hybrid\" })".to_string()],
+        )),
+        "context_around" => Some((
+            "context",
+            "around",
+            vec!["context.around({ record_id: \"r42\", before: 10, after: 10 })".to_string()],
+        )),
+        "context_record" => Some((
+            "context",
+            "record",
+            vec!["context.record({ record_id: \"r42\" })".to_string()],
+        )),
+        "context_note_revisions" => Some((
+            "context",
+            "note_revisions",
+            vec!["context.note_revisions({ id: \"n001\" })".to_string()],
+        )),
+        "context_note_context" => Some((
+            "context",
+            "note_context",
+            vec!["context.note_context({ id: \"n001\", revision: 2 })".to_string()],
+        )),
+        "context_rollover" => Some((
+            "context",
+            "rollover",
+            vec!["context.rollover({ handoff: \"Continue the parser migration.\" })".to_string()],
+        )),
+        "context_index" => Some(("context", "index", vec!["context.index()".to_string()])),
+        "context_reindex" => Some(("context", "reindex", vec!["context.reindex()".to_string()])),
         _ => None,
     };
-    let (module, module_description, script_only, call, examples) =
-        if let Some((member, examples)) = session {
-            let call = format!("sessions.{member}");
-            (
-                "sessions".to_string(),
-                "List, name, message, archive, and restore sessions in this process.".to_string(),
-                true,
-                ToolCatalogCall::Builtin {
-                    tool: descriptor.name.clone(),
-                    call: call.clone(),
-                },
-                examples,
-            )
-        } else {
-            (
-                "tools".to_string(),
-                String::new(),
-                false,
-                ToolCatalogCall::Builtin {
-                    tool: descriptor.name.clone(),
-                    call: descriptor.name.clone(),
-                },
-                Vec::new(),
-            )
+    let (module, module_description, script_only, call, examples) = if let Some((
+        module,
+        member,
+        examples,
+    )) = script_module
+    {
+        let call = format!("{module}.{member}");
+        let module_description = match module {
+            "sessions" => "List, name, message, archive, and restore sessions in this process.",
+            "context" => {
+                "Inspect context usage, recover durable records and note anchors, search history, and request rollover."
+            }
+            _ => unreachable!("built-in script modules are explicit"),
         };
+        (
+            module.to_string(),
+            module_description.to_string(),
+            true,
+            ToolCatalogCall::Builtin {
+                tool: descriptor.name.clone(),
+                call: call.clone(),
+            },
+            examples,
+        )
+    } else {
+        (
+            "tools".to_string(),
+            String::new(),
+            false,
+            ToolCatalogCall::Builtin {
+                tool: descriptor.name.clone(),
+                call: descriptor.name.clone(),
+            },
+            Vec::new(),
+        )
+    };
+    let output_schema = descriptor
+        .name
+        .starts_with("context_")
+        .then(|| serde_json::json!({"type": "object"}));
     ToolCatalogEntry {
         name: call.call().to_string(),
         description: descriptor.description,
         parameters: descriptor.parameters,
-        output_schema: None,
+        output_schema,
         module,
         module_description,
         examples,
@@ -722,6 +811,28 @@ mod tests {
         }
     }
 
+    struct ScriptOnly;
+
+    #[async_trait]
+    impl ModelTool for ScriptOnly {
+        fn descriptor(&self) -> ModelToolDescriptor {
+            ModelToolDescriptor {
+                name: "context_status".to_string(),
+                description: "Report context status.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        async fn execute(&self, _arguments: &Value) -> Result<ModelToolOutput> {
+            Ok("{}".into())
+        }
+    }
+
     struct EchoPlugin;
 
     impl Plugin for EchoPlugin {
@@ -751,5 +862,21 @@ mod tests {
             .unwrap();
         assert_eq!(output.text(), "echo:hi");
         assert!(tools.dispatch("missing", &json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn script_only_builtins_stay_out_of_the_direct_surface() {
+        let mut tools = ModelToolRegistry::new();
+        tools.register(ScriptOnly).unwrap();
+        assert!(tools.descriptors().is_empty());
+        assert!(tools.dispatch("context_status", &json!({})).await.is_err());
+        assert!(tools.select(Some(&["context_status".to_string()])).is_err());
+        let catalog = tools.catalog().await.unwrap();
+        assert!(
+            catalog
+                .entries
+                .iter()
+                .any(|entry| { entry.name == "context.status" && entry.script_only })
+        );
     }
 }
