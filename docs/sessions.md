@@ -50,9 +50,11 @@ uat --continue-session
 uat --session <session-id>
 ```
 
-A new session is not persisted until its first user message. Closing a process
-does not delete a session. Pending prompt or steer input committed before a
-restart is restored on reopen.
+A new CLI or `POST /v1/messages` session is not persisted until its first user
+message. `POST /v1/sessions` persists an idle session immediately so a remote
+executor binding can be recorded before its first turn. Closing a process does not
+delete a session. Pending prompt or steer input committed before a restart is
+restored on reopen.
 
 ## Turn model
 
@@ -109,7 +111,7 @@ independently; opening a session is serialized, but model turns are not.
 
 The line REPL and a single `uat -x` process each own one session.
 
-A session can instead bind its workspace tools to a remote executor. The binding is 1:1, persists in SQLite, and routes `read`, `write`, `edit`, `bash`, `grep`, `semantic_search`, and `apply_patch` over WSS. See [Allocators and executors](executors.md) for enrollment, lifecycle commands, and the script adapter protocol.
+A session can instead run its workspace tools on an allocator-created executor. Each executor serves exactly one session and one cwd. Create the session with `POST /v1/sessions` and poll its detail until the executor is online. See [Allocators and executors](executors.md) for allocation, cwd rules, and the executor protocol.
 
 Session tools see only sessions with an open handle in the current process.
 Other UAT processes do not share presence, even when they use the same session
@@ -136,6 +138,40 @@ loopback-only.
 
 Returns `ok` after authorization.
 
+### `POST /v1/sessions`
+
+Creates and persists an empty session before its first message:
+
+```json
+{}
+```
+
+That creates a local session. To run its workspace tools on an allocator-created executor:
+
+```json
+{
+  "allocator": "allocator-id",
+  "control_url": "https://control.example"
+}
+```
+
+The control plane asks the allocator for an executor and returns `201` after the allocator reports its executor ID and cwd. The request waits up to 30 seconds for that result; a timeout records a failed binding and returns `504`. The executor may still be offline:
+
+```json
+{
+  "session": "019...",
+  "status": "idle",
+  "executor": {
+    "id": "executor-id",
+    "cwd": "/workspace/project",
+    "state": "offline",
+    "error": null
+  }
+}
+```
+
+The executor then connects over WSS. Poll `GET /v1/sessions/{id}` until `executor.state` is `online`; sending a message before that returns `409`. Allocation failure keeps the session and records `state: "failed"` with `error`.
+
 ### `GET /v1/sessions`
 
 Lists sessions owned by this server process:
@@ -151,19 +187,26 @@ flag; archived sessions remain listed while the process holds their handle.
 
 ### `GET /v1/sessions/{id}`
 
-Opens or finds the session and returns its status and last assistant text:
+Opens or finds the session and returns its status, last assistant text, and
+executor binding when it has one:
 
 ```json
 {
   "session": "019...",
   "status": "idle",
   "archived": false,
-  "answer": "..."
+  "answer": "...",
+  "executor": {
+    "id": "executor-id",
+    "cwd": "/workspace/project",
+    "state": "online",
+    "error": null
+  }
 }
 ```
 
 `answer` is the latest completed assistant text, not a generated final-answer
-file.
+file. `executor` is `null` for a local session.
 
 ### `PUT /v1/sessions/{id}/archived`
 
@@ -208,6 +251,8 @@ blocks match ACP prompt content and keep their order:
 - Without `session`, UAT creates a new session for the configured project. To
   continue a conversation, pass the returned session ID on the next request.
 - Sending to an archived session returns `409`. Unarchive it first.
+- Sending to a session whose executor is `allocating`, `offline`, or `failed`
+  returns `409`. Wait for `executor.state` to become `online` first.
 - `mode` is `prompt` (default) or `steer`.
 - `wait` defaults to `true` for prompt. With `wait: true`, the response includes
   `answer` and every persisted event produced by the submission. With

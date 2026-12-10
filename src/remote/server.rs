@@ -1,6 +1,6 @@
 use crate::remote::protocol::{
     AdapterCommand, AllocatorClientMessage, AllocatorServerMessage, ExecutorClientMessage,
-    ExecutorServerMessage, PROTOCOL_VERSION,
+    ExecutorServerMessage, PROTOCOL_VERSION, validate_remote_cwd,
 };
 use crate::remote::store::{AllocatorCommandRecord, ControlPlane};
 use anyhow::{Context, Result, bail};
@@ -54,21 +54,12 @@ async fn allocator_socket(state: SocketState, socket: WebSocket) -> Result<()> {
         .context("allocator hello timed out")?
         .context("allocator closed before hello")?;
     let allocator = match parse_message::<AllocatorClientMessage>(hello?)? {
-        Incoming::Data(AllocatorClientMessage::Hello {
-            version,
-            token,
-            name,
-            capabilities,
-        }) => {
+        Incoming::Data(AllocatorClientMessage::Hello { version, token, .. }) => {
             if version != PROTOCOL_VERSION {
                 bail!("unsupported allocator protocol version {version}");
             }
             let allocator = state.control.authenticate_allocator(&token).await?;
             state.control.reset_sending_commands(&allocator.id).await?;
-            if let Some(name) = name {
-                let _ = name;
-            }
-            let _ = capabilities;
             allocator
         }
         _ => bail!("allocator first message must be hello"),
@@ -124,7 +115,7 @@ async fn allocator_socket(state: SocketState, socket: WebSocket) -> Result<()> {
                                 continue;
                             }
                         };
-                        if command.op == "ensure"
+                        if command.op == "allocate"
                             && let Some(executor_id) = command
                                 .payload
                                 .pointer("/executor/id")
@@ -186,52 +177,16 @@ async fn allocator_loop(
         };
         match message {
             AllocatorClientMessage::Hello { .. } => bail!("duplicate allocator hello"),
-            AllocatorClientMessage::MachineRegister { machine } => {
-                state
-                    .control
-                    .register_machine_with_id(
-                        allocator_id,
-                        &machine.id,
-                        machine.external_id.as_deref(),
-                        &machine.state,
-                        machine.spec,
-                        machine.labels,
-                    )
-                    .await?;
-            }
-            AllocatorClientMessage::MachineReport {
-                machine_id,
-                state: machine_state,
-                external_id,
+            AllocatorClientMessage::CommandResult {
+                command_id,
+                ok,
+                result,
+                error,
                 ..
             } => {
                 state
                     .control
-                    .update_machine(
-                        allocator_id,
-                        &machine_id,
-                        &machine_state,
-                        external_id.as_deref(),
-                    )
-                    .await?;
-            }
-            AllocatorClientMessage::CommandResult {
-                command_id,
-                ok,
-                state: command_state,
-                result,
-                error,
-            } => {
-                state
-                    .control
-                    .finish_command_with_machine(
-                        allocator_id,
-                        &command_id,
-                        ok,
-                        command_state.as_deref(),
-                        result,
-                        error.as_deref(),
-                    )
+                    .finish_command(allocator_id, &command_id, ok, result, error.as_deref())
                     .await?;
             }
             AllocatorClientMessage::Pong { .. } => {}
@@ -256,59 +211,62 @@ async fn executor_socket(state: SocketState, socket: WebSocket) -> Result<()> {
         .await
         .context("executor hello timed out")?
         .context("executor closed before hello")?;
-    let (version, token, executor_id, machine_id, allocation_mode, workspace_id) =
-        match parse_message::<ExecutorClientMessage>(hello?)? {
-            Incoming::Data(ExecutorClientMessage::Hello {
-                version,
-                token,
-                executor_id,
-                machine_id,
-                allocation_mode,
-                workspace_id,
-                ..
-            }) => (
-                version,
-                token,
-                executor_id,
-                machine_id,
-                allocation_mode,
-                workspace_id,
-            ),
-            _ => bail!("executor first message must be hello"),
-        };
+    let (version, token, executor_id, cwd) = match parse_message::<ExecutorClientMessage>(hello?)? {
+        Incoming::Data(ExecutorClientMessage::Hello {
+            version,
+            token,
+            executor_id,
+            cwd,
+            ..
+        }) => (version, token, executor_id, cwd),
+        _ => bail!("executor first message must be hello"),
+    };
     if version != PROTOCOL_VERSION {
         bail!("unsupported executor protocol version {version}");
     }
+    validate_remote_cwd(&cwd)?;
     let executor = state.control.authenticate_executor(&token).await?;
     if executor_id.is_some_and(|id| id != executor.id) {
+        let _ = state
+            .control
+            .set_executor_state(&executor.id, "offline")
+            .await;
         bail!("executor ID does not match its token");
     }
-    if machine_id != executor.machine_id {
-        bail!("executor machine does not match its enrollment");
-    }
-    if allocation_mode != executor.allocation_mode {
-        bail!("executor allocation mode does not match its enrollment");
-    }
     let mutation = state.control.mutation_lock.clone().lock_owned().await;
-    let binding = state
-        .control
-        .binding_for_executor(&executor.id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("executor is not bound to a session"))?;
-    if binding.workspace_id != workspace_id {
-        drop(mutation);
-        bail!("executor workspace does not match its session binding");
-    }
+    let binding = match state.control.activate_binding(&executor.id, &cwd).await {
+        Ok(binding) => binding,
+        Err(error) => {
+            drop(mutation);
+            let _ = state
+                .control
+                .set_executor_state(&executor.id, "offline")
+                .await;
+            let message = ExecutorServerMessage::Error {
+                message: format!("{error:#}"),
+            };
+            let _ = tx.send(serde_json::to_string(&message)?);
+            drop(tx);
+            let _ = forward.await;
+            return Err(error);
+        }
+    };
     let ack = ExecutorServerMessage::HelloAck {
         executor_id: executor.id.clone(),
         session_id: binding.session_id.clone(),
-        workspace_id: binding.workspace_id.clone(),
-        binding_generation: binding.binding_generation,
         version: PROTOCOL_VERSION,
     };
     if tx.send(serde_json::to_string(&ack)?).is_err() {
         drop(mutation);
         drop(tx);
+        let _ = state
+            .control
+            .set_executor_state(&executor.id, "offline")
+            .await;
+        let _ = state
+            .control
+            .set_binding_state(&binding.session_id, "offline")
+            .await;
         let _ = forward.await;
         bail!("executor connection closed during hello ack");
     }
@@ -320,25 +278,6 @@ async fn executor_socket(state: SocketState, socket: WebSocket) -> Result<()> {
     {
         drop(mutation);
         drop(tx);
-        let _ = forward.await;
-        return Err(error);
-    }
-    let online_result = async {
-        state
-            .control
-            .set_executor_state(&executor.id, "online")
-            .await?;
-        state
-            .control
-            .set_binding_state(&binding.session_id, "online")
-            .await?;
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    if let Err(error) = online_result {
-        drop(mutation);
-        drop(tx);
-        state.control.hub.unregister_executor(&executor.id).await;
         let _ = state
             .control
             .set_executor_state(&executor.id, "offline")
@@ -404,6 +343,7 @@ async fn executor_loop(
                     && current.as_ref().is_some_and(|current| {
                         current.executor_id == executor_id
                             && current.binding_generation == binding_generation
+                            && current.state == "online"
                     })
                 {
                     let response = ExecutorClientMessage::ToolResult {
@@ -447,8 +387,7 @@ fn adapter_command(command: &AllocatorCommandRecord) -> Result<AdapterCommand> {
         command_id: command.id.clone(),
         idempotency_key: command.idempotency_key.clone(),
         op: command.op.clone(),
-        machine: command.payload.get("machine").cloned(),
-        workspace: command.payload.get("workspace").cloned(),
+        session: command.payload.get("session").cloned(),
         executor: command.payload.get("executor").cloned(),
         options: command
             .payload

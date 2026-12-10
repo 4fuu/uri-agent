@@ -496,6 +496,24 @@ impl AgentHost {
             .await
     }
 
+    /// Open a new root session and persist its prepared startup context even
+    /// before the first user message. HTTP session creation uses this so a
+    /// remote executor binding can be recorded immediately.
+    pub(crate) async fn create_root_session(
+        &self,
+        requested: Option<&str>,
+        spec: AgentSpec,
+    ) -> Result<AgentHandle> {
+        let handle = self
+            .open_root_with_options(requested, spec, AgentOpenOptions::default())
+            .await?;
+        if let Err(error) = handle.services().runtime.session().persist().await {
+            handle.close().await;
+            return Err(error);
+        }
+        Ok(handle)
+    }
+
     pub(crate) async fn open_root_with_resume(
         &self,
         requested: Option<&str>,

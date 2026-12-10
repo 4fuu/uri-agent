@@ -1,8 +1,7 @@
 use crate::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput};
 use crate::remote::executor;
-use crate::remote::protocol::AllocationMode;
 use crate::remote::server::{SocketState, executor_ws};
-use crate::remote::store::ControlPlane;
+use crate::remote::store::{AllocatedExecutorCommand, ControlPlane};
 use crate::remote::tools::RemoteTool;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -33,8 +32,18 @@ impl ModelTool for LocalRead {
     }
 }
 
+async fn wait_for_online(control: &ControlPlane, executor_id: &str, online: bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while control.hub.executor_online(executor_id).await != online {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
-async fn executor_roundtrip_reads_the_remote_workspace() {
+async fn executor_roundtrip_reads_the_allocated_cwd() {
     let temp = tempfile::tempdir().unwrap();
     let workspace_root = temp.path().join("workspace");
     tokio::fs::create_dir_all(&workspace_root).await.unwrap();
@@ -46,16 +55,43 @@ async fn executor_roundtrip_reads_the_remote_workspace() {
             .await
             .unwrap(),
     );
-    let workspace = control
-        .create_workspace(None, None, json!({}))
+    let allocator = control
+        .register_allocator(Some("test"), "allocator-token", vec![])
         .await
         .unwrap();
-    let executor = control
-        .register_executor("executor-token", None, AllocationMode::Direct, vec![])
+    let command_id = "command-1";
+    let executor_id = "executor-1";
+    let token_hash = control.executor_token_hash(command_id, executor_id);
+    let cwd = workspace_root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (command, _) = control
+        .create_allocated_executor_command(AllocatedExecutorCommand {
+            allocator_id: &allocator.id,
+            command_id,
+            executor_id,
+            session_id: "session-1",
+            idempotency_key: "session-1",
+            payload: json!({
+                "session": {"id": "session-1"},
+                "executor": {"id": executor_id, "control_url": "http://test"}
+            }),
+            token_hash: &token_hash,
+            capabilities: vec!["read".to_string()],
+        })
         .await
         .unwrap();
+    control.mark_command_sending(&command.id).await.unwrap();
     control
-        .bind_session("session-1", &executor.id, &workspace.id)
+        .finish_command(
+            &allocator.id,
+            &command.id,
+            true,
+            Some(json!({"executor_id": executor_id, "cwd": cwd})),
+            None,
+        )
         .await
         .unwrap();
 
@@ -68,75 +104,40 @@ async fn executor_roundtrip_reads_the_remote_workspace() {
         });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let executor_url = format!("http://{address}");
-    let executor_workspace = workspace.id.clone();
     let executor_root = workspace_root.clone();
-    let reconnect_url = executor_url.clone();
-    let reconnect_workspace = executor_workspace.clone();
-    let reconnect_root = executor_root.clone();
-    let executor_task = tokio::spawn(async move {
-        executor::run(
-            &executor_url,
-            "executor-token",
-            &executor_workspace,
-            &executor_root,
-            AllocationMode::Direct,
-            None,
-        )
-        .await
-    });
+    let token = control.executor_enrollment_token(command_id, executor_id);
+    let first_url = executor_url.clone();
+    let first_token = token.clone();
+    let executor_task =
+        tokio::spawn(async move { executor::run(&first_url, &first_token, &executor_root).await });
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !control.hub.executor_online(&executor.id).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_online(&control, executor_id, true).await;
 
     let tool = RemoteTool::new(Arc::new(LocalRead), "session-1", control.clone());
     let remote = tool.execute(&json!({"path": "hello.txt"})).await.unwrap();
     assert!(remote.text().contains("hello remote"));
 
     executor_task.abort();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while control.hub.executor_online(&executor.id).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_online(&control, executor_id, false).await;
 
-    let reconnect = tokio::spawn(async move {
-        executor::run(
-            &reconnect_url,
-            "executor-token",
-            &reconnect_workspace,
-            &reconnect_root,
-            AllocationMode::Direct,
-            None,
-        )
-        .await
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !control.hub.executor_online(&executor.id).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let reconnect =
+        tokio::spawn(async move { executor::run(&executor_url, &token, &workspace_root).await });
+    wait_for_online(&control, executor_id, true).await;
     reconnect.abort();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while control.hub.executor_online(&executor.id).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_online(&control, executor_id, false).await;
 
-    control.unbind_session("session-1").await.unwrap();
-    let local = tool.execute(&json!({"path": "hello.txt"})).await.unwrap();
+    let local = RemoteTool::new(Arc::new(LocalRead), "session-local", control.clone());
+    let local = local.execute(&json!({"path": "hello.txt"})).await.unwrap();
     assert_eq!(local.text(), "local");
 
-    executor_task.abort();
     server.abort();
+}
+
+#[tokio::test]
+async fn executor_rejects_the_filesystem_root() {
+    let error = executor::run("http://127.0.0.1:1", "token", std::path::Path::new("/"))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("not a usable executor cwd"));
 }

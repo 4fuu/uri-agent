@@ -18,7 +18,6 @@ async fn main() -> Result<()> {
         &cli.command,
         Some(uat::config::Subcommand::Allocator { .. })
             | Some(uat::config::Subcommand::Executor { .. })
-            | Some(uat::config::Subcommand::Workspace { .. })
     ) {
         if let Err(error) = uat::remote::cli::run(&cli).await {
             eprintln!("{}", serde_json::json!({"error": format!("{error:#}")}));

@@ -145,7 +145,7 @@ For allocator, executor, binding, or WSS changes, run the remote integration tes
 cargo test --lib remote::
 ```
 
-Start the HTTP server and exercise `GET /v1/health`, `POST /v1/messages`, and
+Start the HTTP server and exercise `GET /v1/health`, `POST /v1/sessions`, `POST /v1/messages`, and
 `GET /v1/sessions/{id}` against a local model or a stub provider. The HTTP
 server refuses a non-loopback address without `UAT_HTTP_TOKEN`.
 

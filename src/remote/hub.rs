@@ -43,23 +43,12 @@ impl RemoteHub {
         self.inner.lock().await.allocators.remove(allocator_id);
     }
 
-    pub async fn send_allocator(
-        &self,
-        allocator_id: &str,
-        message: &crate::remote::protocol::AllocatorServerMessage,
-    ) -> Result<()> {
-        let sender = self
-            .inner
+    pub async fn allocator_online(&self, allocator_id: &str) -> bool {
+        self.inner
             .lock()
             .await
             .allocators
-            .get(allocator_id)
-            .cloned();
-        let sender = sender.ok_or_else(|| anyhow::anyhow!("allocator is offline"))?;
-        let text = serde_json::to_string(message)?;
-        sender
-            .send(text)
-            .map_err(|_| anyhow::anyhow!("allocator connection closed"))
+            .contains_key(allocator_id)
     }
 
     pub async fn register_executor(
@@ -81,14 +70,6 @@ impl RemoteHub {
         inner
             .pending_tools
             .retain(|_, pending| pending.executor_id != executor_id && !pending.sender.is_closed());
-    }
-
-    pub async fn close_executor(&self, executor_id: &str, reason: &str) {
-        let message = ExecutorServerMessage::Error {
-            message: reason.to_string(),
-        };
-        let _ = self.send_executor(executor_id, &message).await;
-        self.unregister_executor(executor_id).await;
     }
 
     pub async fn executor_online(&self, executor_id: &str) -> bool {

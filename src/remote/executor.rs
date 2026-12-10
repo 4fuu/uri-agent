@@ -2,31 +2,38 @@ use crate::builtins;
 use crate::config::AgentEnvironment;
 use crate::plugin::{ModelToolRegistry, PluginHost};
 use crate::remote::protocol::{
-    AllocationMode, ExecutorClientMessage, ExecutorServerMessage, PROTOCOL_VERSION,
+    ExecutorClientMessage, ExecutorServerMessage, PROTOCOL_VERSION, normalize_remote_cwd,
 };
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-pub async fn run(
-    control_url: &str,
-    token: &str,
-    workspace_id: &str,
-    workspace_root: &Path,
-    allocation_mode: AllocationMode,
-    machine_id: Option<&str>,
-) -> Result<()> {
-    let workspace_root = workspace_root
-        .canonicalize()
-        .context("cannot canonicalize executor workspace")?;
-    let plugins = builtins::workspace_plugins(&workspace_root);
+pub async fn run(control_url: &str, token: &str, root: &Path) -> Result<()> {
+    let root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(root)
+    };
+    let cwd = root
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("executor cwd is not valid UTF-8"))?;
+    let cwd = normalize_remote_cwd(cwd)?;
+    let metadata = tokio::fs::metadata(&cwd)
+        .await
+        .context("executor cwd is unavailable")?;
+    if !metadata.is_dir() {
+        bail!("executor cwd is not a directory");
+    }
+    let root = PathBuf::from(&cwd);
+
+    let plugins = builtins::workspace_plugins(&root);
     let mut tools = ModelToolRegistry::new();
     plugins.install(&mut PluginHost::new(
         &mut tools,
@@ -42,9 +49,7 @@ pub async fn run(
         version: PROTOCOL_VERSION,
         token: token.to_string(),
         executor_id: None,
-        machine_id: machine_id.map(str::to_string),
-        allocation_mode,
-        workspace_id: workspace_id.to_string(),
+        cwd,
         capabilities: vec![
             "read".to_string(),
             "write".to_string(),

@@ -1,6 +1,5 @@
 use crate::remote::protocol::{
-    AdapterResponse, AllocatorClientMessage, AllocatorServerMessage, MachineRegistration,
-    PROTOCOL_VERSION,
+    AdapterResponse, AllocatorClientMessage, AllocatorServerMessage, PROTOCOL_VERSION,
 };
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -24,13 +23,7 @@ pub async fn connect(
         version: PROTOCOL_VERSION,
         token: allocator_token.to_string(),
         name: None,
-        capabilities: vec![
-            "ensure".to_string(),
-            "sleep".to_string(),
-            "stop".to_string(),
-            "destroy".to_string(),
-            "executor.ensure".to_string(),
-        ],
+        capabilities: vec!["allocate".to_string()],
     };
     socket
         .send(Message::Text(serde_json::to_string(&hello)?.into()))
@@ -85,21 +78,6 @@ pub async fn connect(
                 .error
                 .unwrap_or_else(|| "unknown error".to_string())
         );
-    }
-    if let Some(machines) = describe_response
-        .result
-        .and_then(|result| result.get("machines").cloned())
-    {
-        let machines: Vec<MachineRegistration> = serde_json::from_value(machines)
-            .context("allocator adapter returned invalid machine list")?;
-        for machine in machines {
-            socket
-                .send(Message::Text(
-                    serde_json::to_string(&AllocatorClientMessage::MachineRegister { machine })?
-                        .into(),
-                ))
-                .await?;
-        }
     }
 
     loop {

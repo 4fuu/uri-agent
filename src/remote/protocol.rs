@@ -1,14 +1,10 @@
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
 
-pub const PROTOCOL_VERSION: u32 = 1;
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AllocationMode {
-    Direct,
-    Allocated,
-}
+/// Wire version for both the allocator and executor sockets.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -18,15 +14,6 @@ pub enum AllocatorClientMessage {
         token: String,
         name: Option<String>,
         capabilities: Vec<String>,
-    },
-    MachineRegister {
-        machine: MachineRegistration,
-    },
-    MachineReport {
-        machine_id: String,
-        state: String,
-        external_id: Option<String>,
-        details: Option<Value>,
     },
     CommandResult {
         command_id: String,
@@ -38,16 +25,6 @@ pub enum AllocatorClientMessage {
     Pong {
         nonce: String,
     },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct MachineRegistration {
-    pub id: String,
-    pub external_id: Option<String>,
-    pub state: String,
-    pub spec: Value,
-    #[serde(default)]
-    pub labels: Value,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -66,9 +43,7 @@ pub enum ExecutorClientMessage {
         version: u32,
         token: String,
         executor_id: Option<String>,
-        machine_id: Option<String>,
-        allocation_mode: AllocationMode,
-        workspace_id: String,
+        cwd: String,
         capabilities: Vec<String>,
     },
     ToolResult {
@@ -96,8 +71,6 @@ pub enum ExecutorServerMessage {
     HelloAck {
         executor_id: String,
         session_id: String,
-        workspace_id: String,
-        binding_generation: i64,
         version: u32,
     },
     ToolCall {
@@ -125,9 +98,7 @@ pub struct AdapterCommand {
     pub idempotency_key: String,
     pub op: String,
     #[serde(default)]
-    pub machine: Option<Value>,
-    #[serde(default)]
-    pub workspace: Option<Value>,
+    pub session: Option<Value>,
     #[serde(default)]
     pub executor: Option<Value>,
     #[serde(default)]
@@ -144,4 +115,40 @@ pub struct AdapterResponse {
     pub result: Option<Value>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// Accept only absolute, usable directories as an executor cwd.
+///
+/// The executor owns the final canonical-path check. The control plane uses
+/// this for values reported by an allocator before it stores them.
+pub fn validate_remote_cwd(path: &str) -> Result<()> {
+    let path = path.trim();
+    if path.is_empty() {
+        anyhow::bail!("executor cwd cannot be empty");
+    }
+    if !Path::new(path).is_absolute() {
+        anyhow::bail!("executor cwd must be an absolute path");
+    }
+    let normalized = path.trim_end_matches('/');
+    if normalized.is_empty() {
+        anyhow::bail!("/ is not a usable executor cwd");
+    }
+    for denied in ["/proc", "/sys", "/dev", "/boot", "/etc"] {
+        if normalized == denied || normalized.starts_with(&format!("{denied}/")) {
+            anyhow::bail!("{normalized} is not a usable executor cwd");
+        }
+    }
+    Ok(())
+}
+
+/// Validate and remove trailing slashes so allocator and executor agree on one
+/// spelling of the same remote directory.
+pub fn normalize_remote_cwd(path: &str) -> Result<String> {
+    let path = path.trim();
+    validate_remote_cwd(path)?;
+    let normalized = path.trim_end_matches('/');
+    if normalized.is_empty() {
+        anyhow::bail!("/ is not a usable executor cwd");
+    }
+    Ok(normalized.to_string())
 }

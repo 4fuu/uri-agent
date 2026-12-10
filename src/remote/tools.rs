@@ -52,6 +52,9 @@ impl ModelTool for RemoteTool {
         let Some(binding) = self.control.binding_for_session(&self.session_id).await? else {
             return self.local.execute_cancellable(arguments, cancel).await;
         };
+        if binding.state != "online" {
+            bail!("session executor is {}", binding.state);
+        }
         if !self.control.hub.executor_online(&binding.executor_id).await {
             bail!("session executor is offline");
         }

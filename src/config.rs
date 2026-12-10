@@ -157,7 +157,7 @@ servers. Defaults to the current directory; it does not restrict filesystem acce
     )]
     pub control_url: String,
 
-    /// Bearer token for the UAT control plane used by allocator and executor commands.
+    /// Bearer token for the UAT control plane used by allocator management commands.
     #[arg(long, env = "UAT_CONTROL_TOKEN", global = true, hide_env_values = true)]
     pub control_token: Option<String>,
 
@@ -200,36 +200,15 @@ warning on stderr. Global flags such as --offline, --provider, and --cwd go befo
         #[command(subcommand)]
         command: McpCommand,
     },
-    /// Manage allocators and machine lifecycle commands.
+    /// Manage allocators that create executors.
     Allocator {
         #[command(subcommand)]
         command: AllocatorCliCommand,
     },
-    /// Enroll or run a workspace executor.
+    /// Connect an executor to the control plane and execute workspace tools.
     Executor {
         #[command(subcommand)]
         command: ExecutorCliCommand,
-    },
-    /// Create and inspect logical workspaces.
-    Workspace {
-        #[command(subcommand)]
-        command: WorkspaceCliCommand,
-    },
-}
-
-#[derive(Clone, Debug, clap::Subcommand)]
-pub enum WorkspaceCliCommand {
-    /// Create a logical workspace.
-    Create {
-        /// Optional machine ID that hosts the workspace.
-        #[arg(long)]
-        machine: Option<String>,
-        /// Optional external storage reference.
-        #[arg(long)]
-        external_ref: Option<String>,
-        /// Opaque JSON workspace specification.
-        #[arg(long)]
-        spec: Option<String>,
     },
 }
 
@@ -246,12 +225,6 @@ pub enum AllocatorCliCommand {
     },
     /// List registered allocators.
     List,
-    /// List registered machines.
-    Machines {
-        /// Filter by allocator ID.
-        #[arg(long)]
-        allocator: Option<String>,
-    },
     /// Connect to the control plane and bridge WSS to a stdio adapter.
     Connect {
         /// Allocator token returned by `uat allocator register`.
@@ -264,64 +237,7 @@ pub enum AllocatorCliCommand {
         #[arg(last = true)]
         adapter_args: Vec<String>,
     },
-    /// Ensure a machine and executor exist for a workspace.
-    Ensure {
-        /// Allocator ID.
-        #[arg(long)]
-        allocator: String,
-        /// Machine ID.
-        #[arg(long)]
-        machine: String,
-        /// Workspace ID.
-        #[arg(long)]
-        workspace: String,
-        /// Session ID to bind to the allocated executor.
-        #[arg(long)]
-        session: String,
-        /// Stable idempotency key for scripts.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Put a machine to sleep.
-    Sleep {
-        /// Allocator ID.
-        #[arg(long)]
-        allocator: String,
-        /// Machine ID.
-        #[arg(long)]
-        machine: String,
-        /// Stable idempotency key for scripts.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Stop a machine while preserving its workspace.
-    Stop {
-        /// Allocator ID.
-        #[arg(long)]
-        allocator: String,
-        /// Machine ID.
-        #[arg(long)]
-        machine: String,
-        /// Stable idempotency key for scripts.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Destroy a machine.
-    Destroy {
-        /// Allocator ID.
-        #[arg(long)]
-        allocator: String,
-        /// Machine ID.
-        #[arg(long)]
-        machine: String,
-        /// Delete the workspace as well as the machine.
-        #[arg(long)]
-        delete_workspace: bool,
-        /// Stable idempotency key for scripts.
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// List lifecycle commands for an allocator.
+    /// List allocation commands for an allocator.
     Commands {
         /// Allocator ID.
         #[arg(long)]
@@ -331,56 +247,14 @@ pub enum AllocatorCliCommand {
 
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum ExecutorCliCommand {
-    /// Enroll an executor and print its token once.
-    Enroll {
-        /// `direct` or `allocated`.
-        #[arg(long, default_value = "direct")]
-        mode: String,
-        /// Required for allocated executors.
-        #[arg(long)]
-        machine: Option<String>,
-        /// Workspace ID.
-        #[arg(long)]
-        workspace: String,
-        /// Use a caller-supplied token instead of generating one.
-        #[arg(long)]
-        token: Option<String>,
-    },
-    /// Bind an enrolled executor to a session.
-    Bind {
-        /// Executor ID returned by `uat executor enroll`.
-        #[arg(long)]
-        executor: String,
-        /// Session ID.
-        #[arg(long)]
-        session: String,
-        /// Workspace ID.
-        #[arg(long)]
-        workspace: String,
-    },
-    /// Remove a session's executor binding.
-    Unbind {
-        /// Session ID.
-        #[arg(long)]
-        session: String,
-    },
     /// Connect an executor to the control plane and execute workspace tools.
     Run {
-        /// Executor token returned by `uat executor enroll`.
+        /// Executor token supplied by the allocator.
         #[arg(long, env = "UAT_EXECUTOR_TOKEN")]
         token: Option<String>,
-        /// Workspace ID supplied during enrollment.
+        /// Working directory for this executor. Defaults to --cwd or the current directory.
         #[arg(long)]
-        workspace: String,
-        /// `direct` or `allocated`.
-        #[arg(long, default_value = "direct")]
-        mode: String,
-        /// Required for allocated executors.
-        #[arg(long)]
-        machine: Option<String>,
-        /// Local workspace root. Defaults to --cwd or the current directory.
-        #[arg(long)]
-        workspace_root: Option<PathBuf>,
+        root: Option<PathBuf>,
     },
 }
 
@@ -407,9 +281,9 @@ the final assistant message by default, and exits non-zero when the run fails.
 Repeat --image to attach images to that turn. With `--jsonl`, it prints every
 persisted event instead. `uat serve` starts the HTTP API, `uat acp` serves
 ACP v1/v2 over stdio, and `uat mcp auth` authorizes a remote MCP server.
-`uat allocator` manages machine lifecycle through a script adapter, and
-`uat executor` runs workspace tools over WSS. Run `uat docs` to list the
-documentation embedded in this binary.";
+`uat allocator` connects an allocator adapter over WSS, and
+`uat executor` runs workspace tools for an allocator-created executor.
+Run `uat docs` to list the documentation embedded in this binary.";
 
 /// Example commands rendered into the long `--help` reference. The execute
 /// mode entries describe `-x`/`--execute`.
@@ -467,16 +341,8 @@ const EXAMPLES: &[(&str, &str)] = &[
         "Bridge the allocator WSS connection to a stdio script",
     ),
     (
-        "uat workspace create --spec '{\"source\":\"local\"}'",
-        "Create a logical workspace",
-    ),
-    (
-        "uat executor enroll --workspace WORKSPACE_ID",
-        "Enroll a direct executor and print its token",
-    ),
-    (
-        "uat executor run --token TOKEN --workspace WORKSPACE_ID",
-        "Run a workspace executor over WSS",
+        "uat executor run --token TOKEN --root /workspace/project",
+        "Run an allocator-created executor over WSS",
     ),
 ];
 
@@ -2100,7 +1966,7 @@ const ENVIRONMENT_REFERENCE: &[(&str, &str)] = &[
     ),
     (
         ENV_CONTROL_TOKEN,
-        "Control-plane bearer token used by `uat allocator` and `uat executor`",
+        "Control-plane bearer token used by `uat allocator` management commands",
     ),
     (
         ENV_ALLOCATOR_TOKEN,

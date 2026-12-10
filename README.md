@@ -11,7 +11,7 @@
 UAT is a small, script-composable coding agent. It combines traditional file and
 shell tools with JavaScript `code_exec`, durable notes, semantic search, MCP
 modules, and text-first CLI, HTTP, and ACP interfaces. Sessions can run locally
-or bind their workspace tools to a remote executor. Replies and events are text;
+or on an allocator-created remote executor. Replies and events are text;
 callers own file and process composition.
 
 > [!NOTE]
@@ -42,10 +42,11 @@ callers own file and process composition.
   `--jsonl`, HTTP event routes, and SSE expose complete persisted events for
   `grep`, `jq`, or another agent to filter; the authenticated HTTP configuration
   API can update settings, credentials, Agent Environment, and MCP servers.
-- **Local or remote workspaces.** A session can bind its workspace tools to one
-  executor over an outbound WSS connection. Direct executors run without a
-  sandbox; allocated executors can be wrapped in one. Allocators manage
-  `ensure`, `sleep`, `stop`, and `destroy` through a script adapter.
+- **Local or allocator-created remote sessions.** A session can run its workspace
+  tools on one executor over an outbound WSS connection. An allocator starts the
+  executor and decides its cwd; each executor serves one session and keeps the
+  cwd in memory. The allocator is a script adapter, and UAT does not expose its
+  machines.
 
 ## Quick start
 
@@ -68,7 +69,7 @@ credential sources.
 | `uat -x`, `uat` | One-shot turns, a line REPL, images, and JSONL event output | [CLI entry modes](docs/sessions.md#cli-entry-modes) |
 | `uat serve` | HTTP access for scripts and services, multiple sessions, steering, and the configuration API | [Sessions and HTTP](docs/sessions.md#http-ingress) |
 | `uat acp` | ACP v1/v2 over stdio for editors and other clients | [ACP sessions](docs/sessions.md#acp-sessions) |
-| `uat executor`, `uat allocator` | Remote workspace tools and machine lifecycle through outbound WSS connections | [Allocators and executors](docs/executors.md) |
+| `uat executor`, `uat allocator` | Remote tools on an allocator-created executor and the allocator WSS bridge | [Allocators and executors](docs/executors.md) |
 
 Direct tools keep flat names such as `read("src/main.rs")`. Script-only tools
 are native modules such as `sessions.list()` or
@@ -94,7 +95,7 @@ enabled, UAT fetches model catalog metadata from pi.dev and supported providers.
 | Use tools, `code_exec`, notes, search, or MCP | [Tools](docs/tools.md) |
 | Configure models, credentials, settings, or MCP | [Configuration](docs/configuration.md) |
 | Use the CLI, HTTP API, ACP, or session lifecycle | [Sessions and HTTP](docs/sessions.md) |
-| Run remote tools or manage machines with an allocator | [Allocators and executors](docs/executors.md) |
+| Run remote tools or connect an allocator | [Allocators and executors](docs/executors.md) |
 | Understand frozen project context, rollover, and history recovery | [Context](docs/context.md) |
 | Build from source or contribute | [Development](docs/development.md) |
 | Inspect release artifacts and versioning | [Release](docs/release.md) |

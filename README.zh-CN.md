@@ -10,7 +10,7 @@
 
 UAT 是一个极简、方便脚本编排的编码 Agent。它把传统文件和 shell 工具与
 JavaScript `code_exec`、持久笔记、语义搜索、MCP 模块，以及以文本为主的 CLI、HTTP
-和 ACP 接口组合在一起。会话可以在本地运行，也可以把工作区工具绑定到远程执行器。
+和 ACP 接口组合在一起。会话可以在本地运行，也可以在分配器创建的远程执行器上运行。
 回复和事件都是文本；文件和进程组合由调用方负责。
 
 > [!NOTE]
@@ -35,9 +35,9 @@ JavaScript `code_exec`、持久笔记、语义搜索、MCP 模块，以及以文
 - **以文本为中心的接入。** CLI、HTTP 和 ACP 都接受文本和图片提示词；`--jsonl`、
   HTTP 事件路由和 SSE 暴露完整持久化事件，方便 `grep`、`jq` 或其他 Agent 过滤。
   经过认证的 HTTP 配置 API 还能修改设置、凭据、Agent Environment 和 MCP 服务器。
-- **本地或远程工作区。** 会话可以通过主动 WSS 连接把工作区工具绑定到一个执行器。
-  直接执行器不在沙盒中；分配执行器可以由外部包装进沙盒。分配器通过脚本适配器
-  管理 `ensure`、`sleep`、`stop` 和 `destroy`。
+- **本地或分配器创建的远程会话。** 会话可以通过主动 WSS 连接，在一个执行器上运行
+  工作区工具。分配器负责启动执行器并决定 cwd；每个执行器只服务一个会话，cwd 只存在
+  执行器内存里。分配器是脚本适配器，UAT 不暴露它管理的机器。
 
 ## 快速开始
 
@@ -59,7 +59,7 @@ uat -x "总结这个仓库"
 | `uat -x`、`uat` | 单轮执行、逐行 REPL、图片和 JSONL 事件输出 | [CLI 入口](docs/sessions.md#cli-entry-modes) |
 | `uat serve` | 面向脚本和服务的 HTTP 接口、多会话、steer 和配置 API | [会话与 HTTP](docs/sessions.md#http-ingress) |
 | `uat acp` | 通过 stdio 提供 ACP v1/v2，供编辑器等客户端接入 | [ACP 会话](docs/sessions.md#acp-sessions) |
-| `uat executor`、`uat allocator` | 远程工作区工具，以及通过主动 WSS 连接管理机器生命周期 | [分配器与执行器](docs/executors.md) |
+| `uat executor`、`uat allocator` | 在分配器创建的远程执行器上运行工具，以及分配器 WSS 桥接 | [分配器与执行器](docs/executors.md) |
 
 直接工具保留平铺名称，例如 `read("src/main.rs")`；脚本专用工具使用原生模块，
 例如 `sessions.list()` 或 `github.search_issues({ query: "crash" })`。
@@ -84,7 +84,7 @@ UAT 仍是早期版本，日期版本之间可能变化。模型请求及其上�
 | 使用工具、`code_exec`、笔记、搜索或 MCP | [工具](docs/tools.md) |
 | 配置模型、凭据、设置或 MCP | [配置](docs/configuration.md) |
 | 使用 CLI、HTTP API、ACP 或会话生命周期 | [会话与 HTTP](docs/sessions.md) |
-| 运行远程工具或通过分配器管理机器 | [分配器与执行器](docs/executors.md) |
+| 运行远程工具或连接分配器 | [分配器与执行器](docs/executors.md) |
 | 理解冻结的项目上下文、轮换和历史恢复 | [上下文](docs/context.md) |
 | 从源码构建或参与开发 | [开发](docs/development.md) |
 | 查看发布产物和版本规则 | [发布](docs/release.md) |

@@ -8,6 +8,9 @@ use crate::builtins::mcp::McpConfigStore;
 use crate::catalog::ThinkingLevel;
 use crate::config::{Config, ConfigScope};
 use crate::execute;
+use crate::remote::store::{
+    AllocatedExecutorCommand, AllocatorCommandRecord, ControlPlane, SessionBindingRecord,
+};
 use crate::session::{Session, SessionEvent, SessionUpdate};
 use anyhow::{Context, Result, bail};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -22,8 +25,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -91,7 +96,6 @@ pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> 
     let token_configured = token.is_some();
     let remote = crate::remote::http::RemoteHttpState {
         control: host.control(),
-        host: host.clone(),
         token: token.clone(),
     };
     let state = AppState {
@@ -121,7 +125,7 @@ pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> 
 fn app(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/sessions", get(list_sessions))
+        .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/{id}", get(session_detail))
         .route(
             "/v1/sessions/{id}/archived",
@@ -193,11 +197,206 @@ async fn list_sessions(
 }
 
 #[derive(Serialize)]
+struct SessionExecutor {
+    id: String,
+    cwd: Option<String>,
+    state: String,
+    error: Option<String>,
+}
+
+fn session_executor(binding: SessionBindingRecord) -> SessionExecutor {
+    SessionExecutor {
+        id: binding.executor_id,
+        cwd: binding.cwd,
+        state: binding.state,
+        error: binding.error,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSessionRequest {
+    allocator: Option<String>,
+    control_url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreateSessionResponse {
+    session: String,
+    status: &'static str,
+    executor: Option<SessionExecutor>,
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateSessionRequest>,
+) -> ApiResult<Response> {
+    authorize(&state, &headers)?;
+    let initial = state.config.manager.current().await;
+    let spec = execute::simple_spec(
+        &initial.provider,
+        &initial.model,
+        initial.thinking,
+        &state.config.cwd,
+        true,
+    );
+
+    let mut executor = None;
+    let session_id = if let Some(allocator_id) = request.allocator {
+        let control = state.host.control();
+        control
+            .allocator(&allocator_id)
+            .await
+            .map_err(api_error)?
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "unknown allocator".to_string()))?;
+        if !control.hub.allocator_online(&allocator_id).await {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "allocator is offline".to_string(),
+            ));
+        }
+        let control_url = request
+            .control_url
+            .ok_or_else(|| bad_request("allocator session creation requires control_url"))?;
+        let session_id = Uuid::now_v7().simple().to_string();
+        let handle = state
+            .host
+            .create_root_session(Some(&session_id), spec)
+            .await
+            .map_err(api_error)?;
+        let command_id = Uuid::now_v7().simple().to_string();
+        let executor_id = Uuid::now_v7().simple().to_string();
+        let token_hash = control.executor_token_hash(&command_id, &executor_id);
+        let payload = json!({
+            "session": { "id": session_id },
+            "executor": { "id": executor_id, "control_url": control_url }
+        });
+        let (command, _) = match control
+            .create_allocated_executor_command(AllocatedExecutorCommand {
+                allocator_id: &allocator_id,
+                command_id: &command_id,
+                executor_id: &executor_id,
+                session_id: &session_id,
+                idempotency_key: &session_id,
+                payload,
+                token_hash: &token_hash,
+                capabilities: vec![
+                    "read".to_string(),
+                    "write".to_string(),
+                    "edit".to_string(),
+                    "bash".to_string(),
+                    "grep".to_string(),
+                    "semantic_search".to_string(),
+                    "apply_patch".to_string(),
+                ],
+            })
+            .await
+        {
+            Ok(command) => command,
+            Err(error) => {
+                handle.close().await;
+                return Err(api_error(error));
+            }
+        };
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), handle);
+
+        let command =
+            wait_for_allocation(&control, &allocator_id, &session_id, &command.id).await?;
+        if command.state != "succeeded" {
+            return Err(ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "allocation failed for session {session_id}: {}",
+                    command
+                        .error
+                        .unwrap_or_else(|| "allocator returned no error".to_string())
+                ),
+            ));
+        }
+        let binding = control
+            .binding_for_session(&session_id)
+            .await
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "allocation finished without a session binding".to_string(),
+                )
+            })?;
+        executor = Some(session_executor(binding));
+        session_id
+    } else {
+        let handle = state
+            .host
+            .create_root_session(None, spec)
+            .await
+            .map_err(api_error)?;
+        let session_id = handle.session_id().to_string();
+        state
+            .sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), handle);
+        session_id
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateSessionResponse {
+            session: session_id,
+            status: "idle",
+            executor,
+        }),
+    )
+        .into_response())
+}
+
+async fn wait_for_allocation(
+    control: &ControlPlane,
+    allocator_id: &str,
+    session_id: &str,
+    command_id: &str,
+) -> ApiResult<AllocatorCommandRecord> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let command = control
+            .command_for_allocator(allocator_id, command_id)
+            .await
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "allocator command disappeared".to_string(),
+                )
+            })?;
+        if matches!(command.state.as_str(), "succeeded" | "failed") {
+            return Ok(command);
+        }
+        if Instant::now() >= deadline {
+            let _ = control
+                .fail_binding(session_id, "allocator allocation timed out")
+                .await;
+            return Err(ApiError(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("allocation timed out for session {session_id}"),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[derive(Serialize)]
 struct SessionDetail {
     session: String,
     status: &'static str,
     archived: bool,
     answer: Option<String>,
+    executor: Option<SessionExecutor>,
 }
 
 async fn session_detail(
@@ -207,10 +406,15 @@ async fn session_detail(
 ) -> ApiResult<Json<SessionDetail>> {
     authorize(&state, &headers)?;
     let handle = resolve_session(&state, Some(&id)).await?;
-    Ok(Json(session_detail_value(&handle).await))
+    Ok(Json(
+        session_detail_value(&handle, &state.host.control()).await?,
+    ))
 }
 
-async fn session_detail_value(handle: &AgentHandle) -> SessionDetail {
+async fn session_detail_value(
+    handle: &AgentHandle,
+    control: &ControlPlane,
+) -> ApiResult<SessionDetail> {
     let status = match handle.status().await {
         AgentStatus::Idle => "idle",
         AgentStatus::Running => "running",
@@ -218,12 +422,18 @@ async fn session_detail_value(handle: &AgentHandle) -> SessionDetail {
     };
     let archived = handle.is_archived().await;
     let answer = handle.result().await;
-    SessionDetail {
+    let executor = control
+        .binding_for_session(handle.session_id())
+        .await
+        .map_err(api_error)?
+        .map(session_executor);
+    Ok(SessionDetail {
         session: handle.session_id().to_string(),
         status,
         archived,
         answer,
-    }
+        executor,
+    })
 }
 
 async fn archive_session(
@@ -261,7 +471,9 @@ async fn set_session_archived(
             api_error(error)
         }
     })?;
-    Ok(Json(session_detail_value(&handle).await))
+    Ok(Json(
+        session_detail_value(&handle, &state.host.control()).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -420,6 +632,27 @@ async fn messages(
         ));
     }
     let session = handle.session_id().to_string();
+    if let Some(binding) = state
+        .host
+        .control()
+        .binding_for_session(&session)
+        .await
+        .map_err(api_error)?
+    {
+        let online = binding.state == "online"
+            && state
+                .host
+                .control()
+                .hub
+                .executor_online(&binding.executor_id)
+                .await;
+        if !online {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "session executor is not online; wait for it to connect".to_string(),
+            ));
+        }
+    }
     match request.mode.as_deref().unwrap_or("prompt") {
         "steer" => {
             handle
@@ -1019,11 +1252,13 @@ mod tests {
     use crate::plugin::ModelTool;
     use crate::session::{EventKind, SessionChoice};
     use async_trait::async_trait;
+    use futures_util::{SinkExt, StreamExt};
     use rig::completion::FinishReason;
     use rig::message::{AssistantContent, Text, ToolCall, ToolCallId, ToolFunction, UserContent};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tokio::sync::{Notify, mpsc};
+    use tokio_tungstenite::tungstenite::Message;
 
     struct ArchiveBackend {
         requests: AtomicUsize,
@@ -1160,6 +1395,198 @@ mod tests {
             axum::serve(listener, app(state)).await.unwrap();
         });
         (format!("http://{address}"), server)
+    }
+
+    async fn spawn_test_server_with_remote(
+        state: AppState,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let remote = crate::remote::http::RemoteHttpState {
+            control: state.host.control(),
+            token: state.token.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = app(state).merge(crate::remote::http::router(remote));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
+    async fn wait_for_executor_online(
+        control: &crate::remote::store::ControlPlane,
+        executor_id: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !control.hub.executor_online(executor_id).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_creation_persists_an_empty_local_session() {
+        let (_temporary, state) = test_state(Some("test-token")).await;
+        let (base, server) = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer test-token";
+
+        let response = client
+            .post(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value = response.json().await.unwrap();
+        let session = created["session"].as_str().unwrap();
+        assert!(created["executor"].is_null());
+
+        let detail: Value = client
+            .get(format!("{base}/v1/sessions/{session}"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["status"], "idle");
+        assert!(detail["executor"].is_null());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn allocator_session_creation_tracks_allocator_and_executor() {
+        let (temporary, state) = test_state(Some("test-token")).await;
+        let control = state.host.control();
+        let allocator_token = format!("allocator-{}", uuid::Uuid::now_v7().simple());
+        let allocator = control
+            .register_allocator(Some("test"), &allocator_token, vec![])
+            .await
+            .unwrap();
+        let workspace = temporary.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let cwd = workspace
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (base, server) = spawn_test_server_with_remote(state).await;
+        let auth = "Bearer test-token";
+        let client = reqwest::Client::new();
+
+        let ws_url = format!(
+            "ws://{}/v1/allocator/ws",
+            base.trim_start_matches("http://")
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "hello",
+                    "version": 2,
+                    "token": allocator_token,
+                    "name": null,
+                    "capabilities": ["allocate"]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let ack = socket.next().await.unwrap().unwrap();
+        let ack: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "hello_ack");
+
+        let (executor_tx, mut executor_rx) = mpsc::channel(1);
+        let allocator_cwd = cwd.clone();
+        let allocator_task = tokio::spawn(async move {
+            let message = socket.next().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            let command = &message["command"];
+            let command_id = command["command_id"].as_str().unwrap().to_string();
+            let executor_id = command["executor"]["id"].as_str().unwrap().to_string();
+            let token = command["executor"]["token"].as_str().unwrap().to_string();
+            let result = json!({
+                "type": "command_result",
+                "command_id": command_id,
+                "ok": true,
+                "state": "running",
+                "result": { "executor_id": executor_id, "cwd": allocator_cwd },
+                "error": null
+            });
+            socket
+                .send(Message::Text(result.to_string().into()))
+                .await
+                .unwrap();
+            let _ = executor_tx.send((executor_id, token)).await;
+        });
+
+        let response = client
+            .post(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({
+                "allocator": allocator.id,
+                "control_url": base
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value = response.json().await.unwrap();
+        let session = created["session"].as_str().unwrap().to_string();
+        assert_eq!(created["executor"]["state"], "offline");
+        assert_eq!(created["executor"]["cwd"], cwd);
+
+        let rejected = client
+            .post(format!("{base}/v1/messages"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({"session": session, "text": "hello", "wait": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+
+        let (executor_id, token) = executor_rx.recv().await.unwrap();
+        let executor_url = base.clone();
+        let executor_root = workspace.clone();
+        let executor_task = tokio::spawn(async move {
+            crate::remote::executor::run(&executor_url, &token, &executor_root).await
+        });
+        wait_for_executor_online(&control, &executor_id).await;
+
+        let detail: Value = client
+            .get(format!("{base}/v1/sessions/{session}"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["executor"]["state"], "online");
+        assert_eq!(detail["executor"]["cwd"], cwd);
+
+        let binding: Value = client
+            .get(format!("{base}/v1/sessions/{session}/executor"))
+            .header(AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(binding["executorId"], executor_id);
+        assert_eq!(binding["state"], "online");
+
+        executor_task.abort();
+        allocator_task.abort();
+        server.abort();
     }
 
     #[tokio::test]
