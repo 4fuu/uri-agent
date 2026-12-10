@@ -23,6 +23,7 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/execute.rs` | Non-interactive `-x` mode and shared turn helper |
 | `src/repl.rs` | Line REPL |
 | `src/serve.rs` | HTTP ingress |
+| `src/auth.rs` | HTTP authentication, administrator token, scoped API tokens |
 | `src/remote/` | SQLite control-plane state, allocator/executor WSS, stdio adapter bridge, remote tool routing |
 | `src/acp.rs` | ACP v1/v2 stdio adapter over the ordinary session runtime |
 | `src/retrieval/` | Local semantic code and conversation indexes |

@@ -163,6 +163,10 @@ impl ControlPlane {
         })
     }
 
+    pub(crate) fn connection(&self) -> Connection {
+        self.connection.clone()
+    }
+
     pub async fn register_allocator(
         &self,
         name: Option<&str>,

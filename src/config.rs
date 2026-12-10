@@ -148,7 +148,7 @@ servers. Defaults to the current directory; it does not restrict filesystem acce
     #[arg(long)]
     pub jsonl: bool,
 
-    /// Base URL of the UAT control plane used by allocator and executor commands.
+    /// Base URL of the UAT control plane used by allocator, executor, and token commands.
     #[arg(
         long,
         env = "UAT_CONTROL_URL",
@@ -157,7 +157,7 @@ servers. Defaults to the current directory; it does not restrict filesystem acce
     )]
     pub control_url: String,
 
-    /// Bearer token for the UAT control plane used by allocator management commands.
+    /// Bearer token for the UAT control plane used by allocator, executor, and token commands.
     #[arg(long, env = "UAT_CONTROL_TOKEN", global = true, hide_env_values = true)]
     pub control_token: Option<String>,
 
@@ -213,6 +213,11 @@ warning on stderr. Global flags such as --offline, --provider, and --cwd go befo
         #[command(subcommand)]
         command: ExecutorCliCommand,
     },
+    /// Create, list, or revoke scoped HTTP API tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCliCommand,
+    },
 }
 
 #[derive(Clone, Debug, clap::Subcommand)]
@@ -259,6 +264,32 @@ pub enum ExecutorCliCommand {
         #[arg(long)]
         root: Option<PathBuf>,
     },
+}
+
+#[derive(Clone, Debug, clap::Subcommand)]
+pub enum TokenCliCommand {
+    /// Create a scoped API token and print it once.
+    Create {
+        /// Human-readable token name.
+        #[arg(long)]
+        name: String,
+        /// Scope to grant; repeat for multiple scopes.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scope: Vec<String>,
+        /// RFC3339 expiry time; omit for no expiry.
+        #[arg(long)]
+        expires_at: Option<String>,
+    },
+    /// List API token metadata without plaintext tokens.
+    List,
+    /// Revoke an API token.
+    Revoke {
+        /// Token ID returned by `uat token create`.
+        #[arg(long)]
+        id: String,
+    },
+    /// Show the current credential's identity and scopes.
+    Whoami,
 }
 
 #[derive(Clone, Debug, clap::Subcommand)]

@@ -4,6 +4,7 @@
 //! this module only adapts text to `AgentHandle`.
 
 use crate::agent::{AgentHandle, AgentHost, AgentPrompt, AgentStatus, PromptContent, SubmitKind};
+use crate::auth::{Auth, AuthError, Scope};
 use crate::builtins::mcp::McpConfigStore;
 use crate::catalog::ThinkingLevel;
 use crate::config::{Config, ConfigScope};
@@ -15,7 +16,7 @@ use crate::session::{Session, SessionEvent, SessionUpdate};
 use anyhow::{Context, Result, bail};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::IF_MATCH};
+use axum::http::{HeaderMap, StatusCode, header::IF_MATCH};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -39,7 +40,7 @@ struct AppState {
     config: Arc<Config>,
     sessions: Arc<Mutex<HashMap<String, AgentHandle>>>,
     config_revision: Arc<Mutex<u64>>,
-    token: Option<String>,
+    auth: Arc<Auth>,
     public_url: Option<String>,
 }
 
@@ -72,22 +73,9 @@ fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into())
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    let Some(token) = &state.token else {
-        return Ok(());
-    };
-    let authorized = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|value| value == token);
-    if authorized {
-        Ok(())
-    } else {
-        Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid bearer token".to_string(),
-        ))
+impl From<AuthError> for ApiError {
+    fn from(error: AuthError) -> Self {
+        Self(error.status, error.message)
     }
 }
 
@@ -117,21 +105,23 @@ pub async fn serve(
     listen: &str,
     public_url: Option<&str>,
 ) -> Result<()> {
-    let token = std::env::var("UAT_HTTP_TOKEN")
+    let admin_token = std::env::var("UAT_HTTP_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    let token_configured = token.is_some();
+    let control = host.control();
+    let auth = Arc::new(Auth::new(control.connection(), admin_token).await?);
+    let token_configured = auth.enabled();
     let public_url = public_url.map(parse_public_url).transpose()?;
     let remote = crate::remote::http::RemoteHttpState {
-        control: host.control(),
-        token: token.clone(),
+        control,
+        auth: auth.clone(),
     };
     let state = AppState {
         host,
         config: Arc::new(config),
         sessions: Arc::new(Mutex::new(HashMap::new())),
         config_revision: Arc::new(Mutex::new(0)),
-        token,
+        auth,
         public_url,
     };
     let app = app(state).merge(crate::remote::http::router(remote));
@@ -152,6 +142,7 @@ pub async fn serve(
 }
 
 fn app(state: AppState) -> Router {
+    let auth = state.auth.clone();
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/sessions", get(list_sessions).post(create_session))
@@ -182,10 +173,11 @@ fn app(state: AppState) -> Router {
         .route("/v1/config/reload", post(config_reload))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
+        .merge(crate::auth::router(auth))
 }
 
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<&'static str> {
-    authorize(&state, &headers)?;
+    state.auth.require_any(&headers).await?;
     Ok("ok")
 }
 
@@ -200,7 +192,7 @@ async fn list_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<SessionEntry>>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsRead).await?;
     let handles = state
         .sessions
         .lock()
@@ -260,8 +252,13 @@ async fn create_session(
     headers: HeaderMap,
     payload: Result<Json<CreateSessionRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    authorize(&state, &headers)?;
+    let principal = state.auth.require(&headers, Scope::SessionsWrite).await?;
     let Json(request) = payload.map_err(|rejection| bad_request(rejection.body_text()))?;
+    if request.allocator.is_some() {
+        state
+            .auth
+            .require_principal(&principal, Scope::SessionsAllocate)?;
+    }
     let initial = state.config.manager.current().await;
     let spec = execute::simple_spec(
         &initial.provider,
@@ -436,7 +433,7 @@ async fn session_detail(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SessionDetail>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsRead).await?;
     let handle = resolve_session(&state, Some(&id)).await?;
     Ok(Json(
         session_detail_value(&handle, &state.host.control()).await?,
@@ -490,7 +487,7 @@ async fn set_session_archived(
     id: String,
     archived: bool,
 ) -> ApiResult<Json<SessionDetail>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsWrite).await?;
     let handle = resolve_session_with_resume(&state, Some(&id), false).await?;
     handle.set_archived(archived).await.map_err(|error| {
         if error.to_string().contains("running session") {
@@ -528,7 +525,7 @@ async fn session_events(
     Path(id): Path<String>,
     Query(query): Query<EventQuery>,
 ) -> ApiResult<Json<EventPage>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsRead).await?;
     let limit = query.limit.unwrap_or(512);
     if limit == 0 || limit > 5_000 {
         return Err(bad_request("event limit must be between 1 and 5000"));
@@ -570,7 +567,7 @@ async fn session_event_stream(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsRead).await?;
     let handle = resolve_session(&state, Some(&id)).await?;
     let session = handle.services().runtime.session().clone();
     let updates = session.subscribe();
@@ -649,7 +646,7 @@ async fn messages(
     headers: HeaderMap,
     Json(request): Json<MessageRequest>,
 ) -> ApiResult<Json<MessageResponse>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsWrite).await?;
     let prompt = request
         .prompt()
         .map_err(|error| bad_request(format!("{error:#}")))?;
@@ -752,7 +749,7 @@ async fn cancel(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<MessageResponse>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsWrite).await?;
     let handle = state
         .sessions
         .lock()
@@ -833,17 +830,6 @@ struct EnvironmentRequest {
 #[derive(Deserialize)]
 struct McpScopeQuery {
     scope: ConfigScope,
-}
-
-async fn authorize_config(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
-    authorize(state, headers)?;
-    if state.token.is_none() {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "the configuration API requires UAT_HTTP_TOKEN".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn check_config_revision(revision: u64, headers: &HeaderMap) -> ApiResult<()> {
@@ -950,7 +936,10 @@ async fn config_detail(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ConfigDetail>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigRead)
+        .await?;
     let revision_guard = state.config_revision.lock().await;
     let revision = *revision_guard;
     let manager = &state.config.manager;
@@ -1015,7 +1004,10 @@ async fn config_patch_settings(
     headers: HeaderMap,
     Json(request): Json<SettingsPatchRequest>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     let mut revision = state.config_revision.lock().await;
     check_config_revision(*revision, &headers)?;
     let changed = changed_settings_keys(&request.patch);
@@ -1038,7 +1030,10 @@ async fn config_set_model(
     headers: HeaderMap,
     Json(request): Json<ModelRequest>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     if request.provider.trim().is_empty() || request.model.trim().is_empty() {
         return Err(bad_request("provider and model cannot be empty"));
     }
@@ -1073,7 +1068,10 @@ async fn config_set_credential(
     Path(provider): Path<String>,
     Json(request): Json<CredentialRequest>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     if provider.trim().is_empty() {
         return Err(bad_request("provider cannot be empty"));
     }
@@ -1110,7 +1108,10 @@ async fn config_delete_credential(
     headers: HeaderMap,
     Path(provider): Path<String>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     let mut revision = state.config_revision.lock().await;
     check_config_revision(*revision, &headers)?;
     state
@@ -1133,7 +1134,10 @@ async fn config_set_environment(
     Path(name): Path<String>,
     Json(request): Json<EnvironmentRequest>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     let mut revision = state.config_revision.lock().await;
     check_config_revision(*revision, &headers)?;
     state
@@ -1155,7 +1159,10 @@ async fn config_delete_environment(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     let mut revision = state.config_revision.lock().await;
     check_config_revision(*revision, &headers)?;
     state
@@ -1179,7 +1186,10 @@ async fn config_set_mcp_server(
     Query(query): Query<McpScopeQuery>,
     Json(config): Json<Value>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     let mut revision = state.config_revision.lock().await;
     check_config_revision(*revision, &headers)?;
     McpConfigStore::new(&state.config.cwd, state.config.manager.directory())
@@ -1200,7 +1210,10 @@ async fn config_delete_mcp_server(
     Path(server): Path<String>,
     Query(query): Query<McpScopeQuery>,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     let mut revision = state.config_revision.lock().await;
     check_config_revision(*revision, &headers)?;
     McpConfigStore::new(&state.config.cwd, state.config.manager.directory())
@@ -1219,7 +1232,10 @@ async fn config_reload(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ConfigMutationResponse>> {
-    authorize_config(&state, &headers).await?;
+    state
+        .auth
+        .require_config(&headers, Scope::ConfigWrite)
+        .await?;
     let mut revision = state.config_revision.lock().await;
     check_config_revision(*revision, &headers)?;
     state.config.reload().await.map_err(config_write_error)?;
@@ -1284,6 +1300,7 @@ mod tests {
     use crate::plugin::ModelTool;
     use crate::session::{EventKind, SessionChoice};
     use async_trait::async_trait;
+    use axum::http::header::AUTHORIZATION;
     use futures_util::{SinkExt, StreamExt};
     use rig::completion::FinishReason;
     use rig::message::{AssistantContent, Text, ToolCall, ToolCallId, ToolFunction, UserContent};
@@ -1393,14 +1410,28 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let host = AgentHost::new(
+        let control = Arc::new(
+            crate::remote::store::ControlPlane::open_at(&temporary.path().join("control.db"))
+                .await
+                .unwrap(),
+        );
+        let host = AgentHost::new_with_control(
             manager.clone(),
             environment.clone(),
             catalog.clone(),
             project.clone(),
+            control,
         )
         .await
         .unwrap();
+        let auth = Arc::new(
+            Auth::new(
+                tokio_rusqlite::Connection::open_in_memory().await.unwrap(),
+                token.map(str::to_string),
+            )
+            .await
+            .unwrap(),
+        );
         let config = Arc::new(Config {
             manager,
             environment,
@@ -1415,7 +1446,7 @@ mod tests {
                 config,
                 sessions: Arc::new(Mutex::new(HashMap::new())),
                 config_revision: Arc::new(Mutex::new(0)),
-                token: token.map(str::to_string),
+                auth,
                 public_url: None,
             },
         )
@@ -1435,7 +1466,7 @@ mod tests {
     ) -> (String, tokio::task::JoinHandle<()>) {
         let remote = crate::remote::http::RemoteHttpState {
             control: state.host.control(),
-            token: state.token.clone(),
+            auth: state.auth.clone(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2432,6 +2463,230 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
+        server.abort();
+    }
+
+    async fn create_scoped_token(
+        client: &reqwest::Client,
+        base: &str,
+        name: &str,
+        scopes: &[&str],
+    ) -> (String, String) {
+        let response = client
+            .post(format!("{base}/v1/tokens"))
+            .header(AUTHORIZATION, "Bearer test-token")
+            .json(&json!({"name": name, "scopes": scopes}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value = response.json().await.unwrap();
+        assert_eq!(created["apiToken"]["state"], "active");
+        (
+            created["apiToken"]["id"].as_str().unwrap().to_string(),
+            created["token"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn token_api_creates_lists_revokes_and_enforces_scopes() {
+        let (_temporary, state) = test_state(Some("test-token")).await;
+        let (base, server) = spawn_test_server_with_remote(state).await;
+        let client = reqwest::Client::new();
+        let admin = "Bearer test-token";
+
+        let response = client
+            .post(format!("{base}/v1/tokens"))
+            .header(AUTHORIZATION, admin)
+            .json(&json!({"name": "ci", "scopes": ["sessions:read"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value = response.json().await.unwrap();
+        let token = created["token"].as_str().unwrap().to_string();
+        assert!(token.starts_with("uat_"));
+        assert!(!created.to_string().contains("tokenHash"));
+
+        let listed: Value = client
+            .get(format!("{base}/v1/tokens"))
+            .header(AUTHORIZATION, admin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert!(listed[0].get("token").is_none());
+        assert!(!listed.to_string().contains("tokenHash"));
+
+        let scoped = format!("Bearer {token}");
+        let response = client
+            .get(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, &scoped)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for path in ["/v1/config", "/v1/allocators"] {
+            let response = client
+                .get(format!("{base}{path}"))
+                .header(AUTHORIZATION, &scoped)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+
+        let response = client
+            .post(format!("{base}/v1/messages"))
+            .header(AUTHORIZATION, &scoped)
+            .json(&json!({"text": "hello"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = client
+            .post(format!("{base}/v1/tokens"))
+            .header(AUTHORIZATION, &scoped)
+            .json(&json!({"name": "nope", "scopes": ["sessions:read"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let me: Value = client
+            .get(format!("{base}/v1/auth/me"))
+            .header(AUTHORIZATION, &scoped)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me["kind"], "token");
+        assert_eq!(me["scopes"][0], "sessions:read");
+
+        let id = created["apiToken"]["id"].as_str().unwrap();
+        let revoked: Value = client
+            .delete(format!("{base}/v1/tokens/{id}"))
+            .header(AUTHORIZATION, admin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(revoked["state"], "revoked");
+
+        let response = client
+            .get(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, &scoped)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scoped_tokens_keep_allocation_and_remote_writes_separate() {
+        let (_temporary, state) = test_state(Some("test-token")).await;
+        let (base, server) = spawn_test_server_with_remote(state).await;
+        let client = reqwest::Client::new();
+
+        let (_, writer) = create_scoped_token(&client, &base, "writer", &["sessions:write"]).await;
+        let writer = format!("Bearer {writer}");
+        let response = client
+            .post(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, &writer)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = client
+            .post(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, &writer)
+            .json(&json!({"allocator": "missing"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = client
+            .post(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, "Bearer test-token")
+            .json(&json!({"allocator": "missing"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let (_, reader) =
+            create_scoped_token(&client, &base, "remote-reader", &["allocators:read"]).await;
+        let reader = format!("Bearer {reader}");
+        let response = client
+            .get(format!("{base}/v1/allocators"))
+            .header(AUTHORIZATION, &reader)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = client
+            .post(format!("{base}/v1/allocators"))
+            .header(AUTHORIZATION, &reader)
+            .json(&json!({"name": "nope"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn config_scope_is_read_only_without_config_write() {
+        let (_temporary, state) = test_state(Some("test-token")).await;
+        let (base, server) = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+        let (_, token) =
+            create_scoped_token(&client, &base, "config-reader", &["config:read"]).await;
+        let token = format!("Bearer {token}");
+
+        let response = client
+            .get(format!("{base}/v1/config"))
+            .header(AUTHORIZATION, &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = client
+            .patch(format!("{base}/v1/config/settings"))
+            .header(AUTHORIZATION, &token)
+            .json(&json!({"scope": "global", "patch": {"custom": {"keep": false}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn token_management_requires_an_admin_token() {
+        let (_temporary, state) = test_state(None).await;
+        let (base, server) = spawn_test_server(state).await;
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/tokens"))
+            .json(&json!({"name": "nope", "scopes": ["sessions:read"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         server.abort();
     }
 }

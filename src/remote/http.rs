@@ -1,8 +1,9 @@
+use crate::auth::{Auth, AuthError, Scope};
 use crate::remote::store::{
     AllocatorCommandRecord, AllocatorRecord, ControlPlane, ExecutorRecord, SessionBindingRecord,
 };
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -13,7 +14,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct RemoteHttpState {
     pub control: Arc<ControlPlane>,
-    pub token: Option<String>,
+    pub auth: Arc<Auth>,
 }
 
 pub fn router(state: RemoteHttpState) -> Router {
@@ -50,22 +51,9 @@ fn api_error(error: anyhow::Error) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, format!("{error:#}"))
 }
 
-fn authorize(state: &RemoteHttpState, headers: &HeaderMap) -> ApiResult<()> {
-    let Some(token) = &state.token else {
-        return Ok(());
-    };
-    let authorized = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|value| value == token);
-    if authorized {
-        Ok(())
-    } else {
-        Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid bearer token".to_string(),
-        ))
+impl From<AuthError> for ApiError {
+    fn from(error: AuthError) -> Self {
+        Self(error.status, error.message)
     }
 }
 
@@ -88,7 +76,7 @@ async fn register_allocator(
     headers: HeaderMap,
     Json(request): Json<AllocatorRegistrationRequest>,
 ) -> ApiResult<Json<AllocatorRegistrationResponse>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::AllocatorsWrite).await?;
     let token = request.token.unwrap_or_else(generate_token);
     let allocator = state
         .control
@@ -106,7 +94,7 @@ async fn list_allocators(
     State(state): State<RemoteHttpState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<AllocatorRecord>>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::AllocatorsRead).await?;
     let allocators = state.control.list_allocators().await.map_err(api_error)?;
     Ok(Json(allocators))
 }
@@ -115,7 +103,7 @@ async fn list_executors(
     State(state): State<RemoteHttpState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Vec<ExecutorRecord>>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::ExecutorsRead).await?;
     let executors = state.control.list_executors().await.map_err(api_error)?;
     Ok(Json(executors))
 }
@@ -125,7 +113,7 @@ async fn list_commands(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<AllocatorCommandRecord>>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::AllocatorsRead).await?;
     let commands = state.control.list_commands(&id).await.map_err(api_error)?;
     Ok(Json(commands))
 }
@@ -135,7 +123,7 @@ async fn session_executor(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<SessionBindingRecord>> {
-    authorize(&state, &headers)?;
+    state.auth.require(&headers, Scope::SessionsRead).await?;
     let binding = state
         .control
         .binding_for_session(&id)

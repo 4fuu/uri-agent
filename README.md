@@ -40,8 +40,9 @@ callers own file and process composition.
   MRTR input requests, progress notifications, and OAuth for remote servers.
 - **Text-first integration.** CLI, HTTP, and ACP accept text and image prompts.
   `--jsonl`, HTTP event routes, and SSE expose complete persisted events for
-  `grep`, `jq`, or another agent to filter; the authenticated HTTP configuration
-  API can update settings, credentials, Agent Environment, and MCP servers.
+  `grep`, `jq`, or another agent to filter; the HTTP API accepts an
+  administrator token or scoped API tokens, and its configuration routes can
+  update settings, credentials, Agent Environment, and MCP servers.
 - **Local or allocator-created remote sessions.** A session can run its workspace
   tools on one executor over an outbound WSS connection. An allocator starts the
   executor and decides its cwd; each executor serves one session and keeps the
@@ -95,6 +96,7 @@ enabled, UAT fetches model catalog metadata from pi.dev and supported providers.
 | Use tools, `code_exec`, notes, search, or MCP | [Tools](docs/tools.md) |
 | Configure models, credentials, settings, or MCP | [Configuration](docs/configuration.md) |
 | Use the CLI, HTTP API, ACP, or session lifecycle | [Sessions and HTTP](docs/sessions.md) |
+| Configure HTTP authentication or API tokens | [Authentication](docs/authentication.md) |
 | Run remote tools or connect an allocator | [Allocators and executors](docs/executors.md) |
 | Understand frozen project context, rollover, and history recovery | [Context](docs/context.md) |
 | Build from source or contribute | [Development](docs/development.md) |

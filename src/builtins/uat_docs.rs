@@ -4,6 +4,10 @@ use std::fmt::Write as _;
 const DOCUMENTS: &[(&str, &str)] = &[
     ("README.md", include_str!("../../docs/README.md")),
     (
+        "authentication.md",
+        include_str!("../../docs/authentication.md"),
+    ),
+    (
         "configuration.md",
         include_str!("../../docs/configuration.md"),
     ),

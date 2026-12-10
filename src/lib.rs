@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod agent;
 mod atomic_file;
+pub mod auth;
 pub mod builtins;
 pub mod catalog;
 pub mod config;

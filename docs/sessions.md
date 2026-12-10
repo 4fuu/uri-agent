@@ -134,14 +134,20 @@ executors. It must be an `http` or `https` origin without a path, query,
 fragment, or credentials. The server rejects allocator-session requests with
 `503` when it is not configured. Local sessions do not need it.
 
-If `UAT_HTTP_TOKEN` is set, every request needs:
+`UAT_HTTP_TOKEN` is the administrator token. When it is set, every request needs:
 
 ```text
 Authorization: Bearer <token>
 ```
 
-A non-loopback bind is refused when no token is configured. The default bind is
-loopback-only.
+The administrator token or a scoped API token works. A missing, unknown,
+expired, or revoked token returns `401`; a valid token without the route's
+scope returns `403`. See [Authentication](authentication.md) for scopes and
+token management.
+
+A non-loopback bind is refused when no administrator token is configured. The
+default bind is loopback-only. On loopback without `UAT_HTTP_TOKEN`, ordinary
+routes are anonymous; `/v1/config` and `/v1/tokens` return `403`.
 
 ### `GET /v1/health`
 
@@ -155,13 +161,16 @@ Creates and persists an empty session before its first message:
 {}
 ```
 
-That creates a local session. To run its workspace tools on an allocator-created executor:
+That creates a local session. Creating a local session requires
+`sessions:write`. To run its workspace tools on an allocator-created executor:
 
 ```json
 {
   "allocator": "allocator-id"
 }
 ```
+
+The allocator form also requires `sessions:allocate`.
 
 The executor's control URL comes from the server's `--public-url` or
 `UAT_PUBLIC_URL`, never from the request. A request that still sends

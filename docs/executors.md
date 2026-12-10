@@ -77,7 +77,8 @@ The cwd is the starting point for relative tool arguments, not a sandbox. `read(
 
 ## HTTP API
 
-All management routes require `UAT_HTTP_TOKEN` when it is configured.
+All management routes require a credential with the route's scope when
+`UAT_HTTP_TOKEN` is configured. See [Authentication](authentication.md).
 
 | Method and path | Purpose |
 | --- | --- |
@@ -89,6 +90,10 @@ All management routes require `UAT_HTTP_TOKEN` when it is configured.
 | `GET /v1/sessions/{id}/executor` | Read a session's executor binding |
 | `GET /v1/allocator/ws` | Allocator WSS endpoint |
 | `GET /v1/executor/ws` | Executor WSS endpoint |
+
+`POST /v1/sessions` requires `sessions:write`; its allocator form also requires
+`sessions:allocate`. The other management routes use `allocators:read`,
+`allocators:write`, `executors:read`, and `sessions:read`.
 
 Session creation and session status are in [Sessions and HTTP](sessions.md).
 

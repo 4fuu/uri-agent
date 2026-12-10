@@ -453,6 +453,28 @@ impl AgentHost {
     ) -> Result<Self> {
         let cwd = cwd.canonicalize()?;
         let control = Arc::new(ControlPlane::open(&cwd).await?);
+        Self::with_control(manager, environment, catalog, cwd, control)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn new_with_control(
+        manager: Arc<ConfigManager>,
+        environment: Arc<AgentEnvironment>,
+        catalog: Arc<crate::catalog::ModelCatalog>,
+        cwd: PathBuf,
+        control: Arc<ControlPlane>,
+    ) -> Result<Self> {
+        let cwd = cwd.canonicalize()?;
+        Self::with_control(manager, environment, catalog, cwd, control)
+    }
+
+    fn with_control(
+        manager: Arc<ConfigManager>,
+        environment: Arc<AgentEnvironment>,
+        catalog: Arc<crate::catalog::ModelCatalog>,
+        cwd: PathBuf,
+        control: Arc<ControlPlane>,
+    ) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(AgentHostInner {
                 manager,

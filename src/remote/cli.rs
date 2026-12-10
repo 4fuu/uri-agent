@@ -1,4 +1,4 @@
-use crate::config::{AllocatorCliCommand, Cli, ExecutorCliCommand};
+use crate::config::{AllocatorCliCommand, Cli, ExecutorCliCommand, TokenCliCommand};
 use anyhow::{Context, Result, bail};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -8,6 +8,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
         Some(crate::config::Subcommand::Allocator { command }) => run_allocator(cli, command).await,
         Some(crate::config::Subcommand::Executor { command }) => run_executor(cli, command).await,
+        Some(crate::config::Subcommand::Token { command }) => run_token(cli, command).await,
         _ => bail!("remote command is missing"),
     }
 }
@@ -48,6 +49,44 @@ async fn run_allocator(cli: &Cli, command: &AllocatorCliCommand) -> Result<()> {
         AllocatorCliCommand::Commands { allocator } => {
             let path = format!("/v1/allocators/{}/commands", urlencode(allocator));
             let response: Value = client.request(Method::GET, &path, None).await?;
+            print_json(&response)?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_token(cli: &Cli, command: &TokenCliCommand) -> Result<()> {
+    let client = Client::new(cli);
+    match command {
+        TokenCliCommand::Create {
+            name,
+            scope,
+            expires_at,
+        } => {
+            let response: Value = client
+                .request(
+                    Method::POST,
+                    "/v1/tokens",
+                    Some(json!({
+                        "name": name,
+                        "scopes": scope,
+                        "expiresAt": expires_at,
+                    })),
+                )
+                .await?;
+            print_json(&response)?;
+        }
+        TokenCliCommand::List => {
+            let response: Value = client.request(Method::GET, "/v1/tokens", None).await?;
+            print_json(&response)?;
+        }
+        TokenCliCommand::Revoke { id } => {
+            let path = format!("/v1/tokens/{}", urlencode(id));
+            let response: Value = client.request(Method::DELETE, &path, None).await?;
+            print_json(&response)?;
+        }
+        TokenCliCommand::Whoami => {
+            let response: Value = client.request(Method::GET, "/v1/auth/me", None).await?;
             print_json(&response)?;
         }
     }

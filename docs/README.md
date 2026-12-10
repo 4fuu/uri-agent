@@ -9,6 +9,7 @@ working session. This directory owns the detailed behavior.
 | Tools, code exec, context recovery, search, notes, MCP, steering | [Tools](tools.md) |
 | Models, credentials, settings, environment variables, MCP config | [Configuration](configuration.md) |
 | Sessions, HTTP API, ACP, resume, context rollover | [Sessions and HTTP](sessions.md) |
+| HTTP authentication, scoped API tokens | [Authentication](authentication.md) |
 | Allocators, remote executors, WSS, stdio adapters | [Allocators and executors](executors.md) |
 | Project instructions and frozen startup context | [Context](context.md) |
 | Module ownership, change rules, verification | [Development](development.md) |

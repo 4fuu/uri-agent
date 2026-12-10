@@ -77,10 +77,10 @@ used.
 | `UAT_THINKING` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | `UAT_CONFIG_DIR` | Override the configuration directory |
 | `UAT_OFFLINE` | Disable catalog networking |
-| `UAT_HTTP_TOKEN` | Bearer token required by `uat serve` |
+| `UAT_HTTP_TOKEN` | Administrator bearer token for `uat serve`; enables scoped API tokens and is mandatory for a non-loopback bind |
 | `UAT_PUBLIC_URL` | Public base URL that `uat serve` gives to allocator-created executors |
-| `UAT_CONTROL_URL` | Control-plane base URL for `uat allocator` and `uat executor` |
-| `UAT_CONTROL_TOKEN` | Control-plane bearer token for allocator management commands |
+| `UAT_CONTROL_URL` | Control-plane base URL for `uat allocator`, `uat executor`, and `uat token` |
+| `UAT_CONTROL_TOKEN` | Control-plane bearer token for allocator, executor, and token commands; administrator or scoped API token |
 | `UAT_ALLOCATOR_TOKEN` | Allocator token for `uat allocator connect` |
 | `UAT_EXECUTOR_TOKEN` | Executor token for `uat executor run` |
 | `PI_OFFLINE` | Compatibility alias for offline mode |
@@ -232,8 +232,10 @@ rollover, history search, and session collaboration remain unchanged.
 
 ## HTTP configuration API
 
-All `/v1/config` routes require `UAT_HTTP_TOKEN`, including loopback servers.
-Requests use the same bearer token as the conversation API:
+All `/v1/config` routes require an authenticated credential with `config:read`
+or `config:write`, including loopback servers. The administrator token works;
+a scoped API token needs the matching scope. See
+[Authentication](authentication.md) for the scope table and token management.
 
 ```text
 Authorization: Bearer <token>
@@ -316,3 +318,9 @@ automatic checkpoints and durable notes.
 UAT is not a sandbox. Tool and MCP processes inherit the authority of the `uat`
 process. Keep configuration and environment files private, and review MCP
 commands before enabling them.
+
+`UAT_HTTP_TOKEN` grants every HTTP operation, including token management.
+Scoped API tokens narrow HTTP operations but do not sandbox a session:
+`sessions:write` can run tools with the server process's authority, and
+`config:write` can store credentials or MCP commands. See
+[Authentication](authentication.md).
