@@ -1554,7 +1554,7 @@ mod tests {
 
         let (executor_id, token) = executor_rx.recv().await.unwrap();
         let executor_url = base.clone();
-        let executor_root = workspace.clone();
+        let executor_root = std::path::PathBuf::from(&cwd);
         let executor_task = tokio::spawn(async move {
             crate::remote::executor::run(&executor_url, &token, &executor_root).await
         });

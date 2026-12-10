@@ -1219,13 +1219,16 @@ mod tests {
         );
 
         plane.mark_command_sending(&command.id).await.unwrap();
+        let cwd = std::env::temp_dir().join("uat-remote-work");
+        let cwd = cwd.to_string_lossy().into_owned();
+        let cwd_with_separator = format!("{cwd}{}", std::path::MAIN_SEPARATOR);
         assert!(
             plane
                 .finish_command(
                     &allocator.id,
                     &command.id,
                     true,
-                    Some(json!({"executor_id": "executor-1", "cwd": "/srv/work/"})),
+                    Some(json!({"executor_id": "executor-1", "cwd": cwd_with_separator})),
                     None,
                 )
                 .await
@@ -1237,17 +1240,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(binding.state, "offline");
-        assert_eq!(binding.cwd.as_deref(), Some("/srv/work"));
+        assert_eq!(binding.cwd.as_deref(), Some(cwd.as_str()));
 
         let token = plane.executor_enrollment_token(&command.id, "executor-1");
         assert_eq!(
             plane.authenticate_executor(&token).await.unwrap().id,
             "executor-1"
         );
-        let binding = plane
-            .activate_binding("executor-1", "/srv/work")
-            .await
-            .unwrap();
+        let binding = plane.activate_binding("executor-1", &cwd).await.unwrap();
         assert_eq!(binding.state, "online");
         assert_eq!(binding.session_id, "session-1");
     }
@@ -1287,12 +1287,19 @@ mod tests {
         )
         .await;
         plane.mark_command_sending(&command.id).await.unwrap();
+        let root = std::env::current_dir()
+            .unwrap()
+            .ancestors()
+            .last()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         plane
             .finish_command(
                 &allocator.id,
                 &command.id,
                 true,
-                Some(json!({"executor_id": "executor-1", "cwd": "/"})),
+                Some(json!({"executor_id": "executor-1", "cwd": root.as_str()})),
                 None,
             )
             .await
@@ -1304,7 +1311,7 @@ mod tests {
             .unwrap();
         assert_eq!(binding.state, "failed");
         assert!(binding.error.is_some());
-        assert!(plane.activate_binding("executor-1", "/").await.is_err());
+        assert!(plane.activate_binding("executor-1", &root).await.is_err());
     }
 
     #[tokio::test]

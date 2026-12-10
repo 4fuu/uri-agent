@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Wire version for both the allocator and executor sockets.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -129,7 +129,21 @@ pub fn validate_remote_cwd(path: &str) -> Result<()> {
     if !Path::new(path).is_absolute() {
         anyhow::bail!("executor cwd must be an absolute path");
     }
-    let normalized = path.trim_end_matches('/');
+    let has_component = Path::new(path)
+        .components()
+        .any(|component| matches!(component, Component::Normal(_)));
+    let is_unc_share = matches!(
+        Path::new(path).components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+            )
+    );
+    if !has_component && !is_unc_share {
+        anyhow::bail!("{path} is not a usable executor cwd");
+    }
+    let normalized = path.trim_end_matches(['/', '\\']);
     if normalized.is_empty() {
         anyhow::bail!("/ is not a usable executor cwd");
     }
@@ -141,12 +155,12 @@ pub fn validate_remote_cwd(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate and remove trailing slashes so allocator and executor agree on one
-/// spelling of the same remote directory.
+/// Validate and remove trailing separators so allocator and executor agree on
+/// one spelling of the same remote directory.
 pub fn normalize_remote_cwd(path: &str) -> Result<String> {
     let path = path.trim();
     validate_remote_cwd(path)?;
-    let normalized = path.trim_end_matches('/');
+    let normalized = path.trim_end_matches(['/', '\\']);
     if normalized.is_empty() {
         anyhow::bail!("/ is not a usable executor cwd");
     }

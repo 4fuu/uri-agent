@@ -62,11 +62,8 @@ async fn executor_roundtrip_reads_the_allocated_cwd() {
     let command_id = "command-1";
     let executor_id = "executor-1";
     let token_hash = control.executor_token_hash(command_id, executor_id);
-    let cwd = workspace_root
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let cwd_path = workspace_root.canonicalize().unwrap();
+    let cwd = cwd_path.to_string_lossy().into_owned();
     let (command, _) = control
         .create_allocated_executor_command(AllocatedExecutorCommand {
             allocator_id: &allocator.id,
@@ -104,7 +101,7 @@ async fn executor_roundtrip_reads_the_allocated_cwd() {
         });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let executor_url = format!("http://{address}");
-    let executor_root = workspace_root.clone();
+    let executor_root = cwd_path.clone();
     let token = control.executor_enrollment_token(command_id, executor_id);
     let first_url = executor_url.clone();
     let first_token = token.clone();
@@ -121,7 +118,7 @@ async fn executor_roundtrip_reads_the_allocated_cwd() {
     wait_for_online(&control, executor_id, false).await;
 
     let reconnect =
-        tokio::spawn(async move { executor::run(&executor_url, &token, &workspace_root).await });
+        tokio::spawn(async move { executor::run(&executor_url, &token, &cwd_path).await });
     wait_for_online(&control, executor_id, true).await;
     reconnect.abort();
     wait_for_online(&control, executor_id, false).await;
@@ -135,7 +132,13 @@ async fn executor_roundtrip_reads_the_allocated_cwd() {
 
 #[tokio::test]
 async fn executor_rejects_the_filesystem_root() {
-    let error = executor::run("http://127.0.0.1:1", "token", std::path::Path::new("/"))
+    let root = std::env::current_dir()
+        .unwrap()
+        .ancestors()
+        .last()
+        .unwrap()
+        .to_path_buf();
+    let error = executor::run("http://127.0.0.1:1", "token", &root)
         .await
         .err()
         .unwrap();
