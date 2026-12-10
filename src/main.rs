@@ -33,8 +33,10 @@ async fn main() -> Result<()> {
         Some(uat::config::Subcommand::Models { all }) => Some(*all),
         _ => None,
     };
-    let serve_listen = match &cli.command {
-        Some(uat::config::Subcommand::Serve { listen }) => Some(listen.clone()),
+    let serve = match &cli.command {
+        Some(uat::config::Subcommand::Serve { listen, public_url }) => {
+            Some((listen.clone(), public_url.clone()))
+        }
         _ => None,
     };
     let acp = matches!(&cli.command, Some(uat::config::Subcommand::Acp));
@@ -51,7 +53,7 @@ async fn main() -> Result<()> {
     if models.is_some() && cli.execute.is_some() {
         anyhow::bail!("`models` cannot be combined with --execute");
     }
-    if serve_listen.is_some() && cli.execute.is_some() {
+    if serve.is_some() && cli.execute.is_some() {
         anyhow::bail!("`serve` cannot be combined with --execute");
     }
     if mcp_auth.is_some() && cli.execute.is_some() {
@@ -60,7 +62,7 @@ async fn main() -> Result<()> {
     if acp && cli.execute.is_some() {
         anyhow::bail!("`acp` cannot be combined with --execute");
     }
-    if acp && serve_listen.is_some() {
+    if acp && serve.is_some() {
         anyhow::bail!("`acp` cannot be combined with `serve`");
     }
     let execute_prompt =
@@ -93,8 +95,8 @@ or pass --all to list every catalog model"
     if acp {
         return uat::acp::run(host, config).await;
     }
-    if let Some(listen) = serve_listen {
-        return uat::serve::serve(host, config, &listen).await;
+    if let Some((listen, public_url)) = serve {
+        return uat::serve::serve(host, config, &listen, public_url.as_deref()).await;
     }
     if let Some(prompt) = execute_prompt {
         let images = uat::execute::read_images(&image_paths).await?;

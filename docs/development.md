@@ -114,7 +114,9 @@ the active model does not advertise image input.
 - Tool calls and results are recorded as paired session events.
 - Peer messages and MCP content are marked untrusted. Peer content never grants
   authorization.
-- `uat serve` refuses a non-loopback bind without `UAT_HTTP_TOKEN`.
+- `uat serve` refuses a non-loopback bind without `UAT_HTTP_TOKEN`, and
+  allocator-created executors receive only the server's configured public URL,
+  never a caller-supplied control URL.
 - ACP stdout carries only JSON-RPC; v1/v2 adapters share UAT sessions and never replace the runtime.
 - MCP calls return raw complete/input-required/task responses; `server.resources.get` returns normalized text, image, or binary parts. Scripts own retry, polling, and cancellation policy.
 

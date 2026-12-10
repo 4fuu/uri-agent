@@ -122,8 +122,17 @@ database.
 Start the server:
 
 ```bash
+# Local sessions only.
 uat serve --listen 127.0.0.1:8737
+
+# Allocator sessions also need an externally reachable public base URL.
+uat serve --listen 127.0.0.1:8737 --public-url https://control.example
 ```
+
+`--public-url` (or `UAT_PUBLIC_URL`) is the address allocators pass to
+executors. It must be an `http` or `https` origin without a path, query,
+fragment, or credentials. The server rejects allocator-session requests with
+`503` when it is not configured. Local sessions do not need it.
 
 If `UAT_HTTP_TOKEN` is set, every request needs:
 
@@ -150,9 +159,18 @@ That creates a local session. To run its workspace tools on an allocator-created
 
 ```json
 {
-  "allocator": "allocator-id",
-  "control_url": "https://control.example"
+  "allocator": "allocator-id"
 }
+```
+
+The executor's control URL comes from the server's `--public-url` or
+`UAT_PUBLIC_URL`, never from the request. A request that still sends
+`control_url` is rejected with `400`.
+
+```bash
+curl -s http://127.0.0.1:8737/v1/sessions \
+  -H 'Authorization: Bearer <token>' -H 'content-type: application/json' \
+  -d '{"allocator":"allocator-id"}'
 ```
 
 The control plane asks the allocator for an executor and returns `201` after the allocator reports its executor ID and cwd. The request waits up to 30 seconds for that result; a timeout records a failed binding and returns `504`. The executor may still be offline:

@@ -78,6 +78,7 @@ used.
 | `UAT_CONFIG_DIR` | Override the configuration directory |
 | `UAT_OFFLINE` | Disable catalog networking |
 | `UAT_HTTP_TOKEN` | Bearer token required by `uat serve` |
+| `UAT_PUBLIC_URL` | Public base URL that `uat serve` gives to allocator-created executors |
 | `UAT_CONTROL_URL` | Control-plane base URL for `uat allocator` and `uat executor` |
 | `UAT_CONTROL_TOKEN` | Control-plane bearer token for allocator management commands |
 | `UAT_ALLOCATOR_TOKEN` | Allocator token for `uat allocator connect` |

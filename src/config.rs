@@ -192,6 +192,9 @@ warning on stderr. Global flags such as --offline, --provider, and --cwd go befo
         /// Address to bind, for example 127.0.0.1:8737.
         #[arg(long, default_value = "127.0.0.1:8737")]
         listen: String,
+        /// Public base URL that allocators give to executors, for example https://uat.example.com.
+        #[arg(long, env = "UAT_PUBLIC_URL", value_name = "URL")]
+        public_url: Option<String>,
     },
     /// Expose the agent over ACP v1/v2 stdio.
     Acp,

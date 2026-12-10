@@ -23,12 +23,21 @@ Provider keys stay in the control plane. Executors receive tool calls only; they
 
 ```json
 {
-  "allocator": "allocator-id",
-  "control_url": "https://control.example"
+  "allocator": "allocator-id"
 }
 ```
 
-`control_url` is the address the executor uses to reach the control plane. The request fails with `409` if the allocator is offline.
+The executor's control URL is the control plane's configured `--public-url` or
+`UAT_PUBLIC_URL`; it is not a request field. The request fails with `400` if it
+still sends `control_url`, with `503` when the server has no public URL
+configured, and with `409` if the allocator is offline.
+
+Start the control plane with a reachable address before creating allocator
+sessions:
+
+```bash
+uat serve --listen 127.0.0.1:8737 --public-url https://control.example
+```
 
 The control plane persists the session, creates an `allocating` binding and `allocate` command, then dispatches the command with the session ID and a candidate executor ID/token. The allocator starts the executor and answers the command with:
 
@@ -115,10 +124,13 @@ Allocation commands use the same envelope:
 The adapter starts:
 
 ```bash
-uat executor run --token <token> --root /workspace/project
+uat executor run --control-url <control_url> \
+  --token <token> --root /workspace/project
 ```
 
-The `control_url` global flag or `UAT_CONTROL_URL` selects the control plane. The executor token is derived from the command and executor ID and is not stored in SQLite.
+`control_url` is the control plane's configured public address. Pass it
+explicitly, or set `UAT_CONTROL_URL` for the executor process. The executor
+token is derived from the command and executor ID and is not stored in SQLite.
 
 The adapter answers:
 

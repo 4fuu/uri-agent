@@ -13,6 +13,7 @@ use crate::remote::store::{
 };
 use crate::session::{Session, SessionEvent, SessionUpdate};
 use anyhow::{Context, Result, bail};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION, header::IF_MATCH};
 use axum::response::sse::{Event as SseEvent, Sse};
@@ -39,6 +40,7 @@ struct AppState {
     sessions: Arc<Mutex<HashMap<String, AgentHandle>>>,
     config_revision: Arc<Mutex<u64>>,
     token: Option<String>,
+    public_url: Option<String>,
 }
 
 struct ApiError(StatusCode, String);
@@ -89,11 +91,37 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     }
 }
 
-pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> {
+fn parse_public_url(value: &str) -> Result<String> {
+    let url = reqwest::Url::parse(value).context("invalid public URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("public URL must use http or https");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("public URL must not include credentials");
+    }
+    if url.path() != "/" {
+        bail!("public URL must not include a path");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("public URL must not include a query or fragment");
+    }
+    if url.host_str().is_none() {
+        bail!("public URL must include a host");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+pub async fn serve(
+    host: AgentHost,
+    config: Config,
+    listen: &str,
+    public_url: Option<&str>,
+) -> Result<()> {
     let token = std::env::var("UAT_HTTP_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
     let token_configured = token.is_some();
+    let public_url = public_url.map(parse_public_url).transpose()?;
     let remote = crate::remote::http::RemoteHttpState {
         control: host.control(),
         token: token.clone(),
@@ -104,6 +132,7 @@ pub async fn serve(host: AgentHost, config: Config, listen: &str) -> Result<()> 
         sessions: Arc::new(Mutex::new(HashMap::new())),
         config_revision: Arc::new(Mutex::new(0)),
         token,
+        public_url,
     };
     let app = app(state).merge(crate::remote::http::router(remote));
     let listener = tokio::net::TcpListener::bind(listen)
@@ -217,7 +246,6 @@ fn session_executor(binding: SessionBindingRecord) -> SessionExecutor {
 #[serde(deny_unknown_fields)]
 struct CreateSessionRequest {
     allocator: Option<String>,
-    control_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -230,9 +258,10 @@ struct CreateSessionResponse {
 async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<CreateSessionRequest>,
+    payload: Result<Json<CreateSessionRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
     authorize(&state, &headers)?;
+    let Json(request) = payload.map_err(|rejection| bad_request(rejection.body_text()))?;
     let initial = state.config.manager.current().await;
     let spec = execute::simple_spec(
         &initial.provider,
@@ -256,9 +285,12 @@ async fn create_session(
                 "allocator is offline".to_string(),
             ));
         }
-        let control_url = request
-            .control_url
-            .ok_or_else(|| bad_request("allocator session creation requires control_url"))?;
+        let control_url = state.public_url.clone().ok_or_else(|| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "allocator sessions require uat serve --public-url or UAT_PUBLIC_URL".to_string(),
+            )
+        })?;
         let session_id = Uuid::now_v7().simple().to_string();
         let handle = state
             .host
@@ -1384,6 +1416,7 @@ mod tests {
                 sessions: Arc::new(Mutex::new(HashMap::new())),
                 config_revision: Arc::new(Mutex::new(0)),
                 token: token.map(str::to_string),
+                public_url: None,
             },
         )
     }
@@ -1460,9 +1493,27 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn public_url_must_be_an_http_origin() {
+        assert_eq!(
+            parse_public_url("https://control.example/").unwrap(),
+            "https://control.example"
+        );
+        for invalid in [
+            "ftp://control.example",
+            "https://user:pass@control.example",
+            "https://control.example/uat",
+            "https://control.example/?token=secret",
+            "https://control.example/#fragment",
+        ] {
+            assert!(parse_public_url(invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
     #[tokio::test]
     async fn allocator_session_creation_tracks_allocator_and_executor() {
-        let (temporary, state) = test_state(Some("test-token")).await;
+        let (temporary, mut state) = test_state(Some("test-token")).await;
+        state.public_url = Some("https://control.example".to_string());
         let control = state.host.control();
         let allocator_token = format!("allocator-{}", uuid::Uuid::now_v7().simple());
         let allocator = control
@@ -1503,6 +1554,21 @@ mod tests {
         let ack: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
         assert_eq!(ack["type"], "hello_ack");
 
+        let rejected = client
+            .post(format!("{base}/v1/sessions"))
+            .header(AUTHORIZATION, auth)
+            .json(&json!({
+                "allocator": allocator.id.as_str(),
+                "control_url": base
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = rejected.status();
+        let body = rejected.text().await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("control_url"), "{body}");
+
         let (executor_tx, mut executor_rx) = mpsc::channel(1);
         let allocator_cwd = cwd.clone();
         let allocator_task = tokio::spawn(async move {
@@ -1512,6 +1578,10 @@ mod tests {
             let command_id = command["command_id"].as_str().unwrap().to_string();
             let executor_id = command["executor"]["id"].as_str().unwrap().to_string();
             let token = command["executor"]["token"].as_str().unwrap().to_string();
+            let control_url = command["executor"]["control_url"]
+                .as_str()
+                .unwrap()
+                .to_string();
             let result = json!({
                 "type": "command_result",
                 "command_id": command_id,
@@ -1524,15 +1594,14 @@ mod tests {
                 .send(Message::Text(result.to_string().into()))
                 .await
                 .unwrap();
-            let _ = executor_tx.send((executor_id, token)).await;
+            let _ = executor_tx.send((executor_id, token, control_url)).await;
         });
 
         let response = client
             .post(format!("{base}/v1/sessions"))
             .header(AUTHORIZATION, auth)
             .json(&json!({
-                "allocator": allocator.id,
-                "control_url": base
+                "allocator": allocator.id.as_str()
             }))
             .send()
             .await
@@ -1552,7 +1621,8 @@ mod tests {
             .unwrap();
         assert_eq!(rejected.status(), StatusCode::CONFLICT);
 
-        let (executor_id, token) = executor_rx.recv().await.unwrap();
+        let (executor_id, token, control_url) = executor_rx.recv().await.unwrap();
+        assert_eq!(control_url, "https://control.example");
         let executor_url = base.clone();
         let executor_root = std::path::PathBuf::from(&cwd);
         let executor_task = tokio::spawn(async move {
