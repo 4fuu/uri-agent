@@ -1,23 +1,23 @@
 {
-    "version": "2026.1030.0",
-    "description": "Protocol-oriented coding agent with a focused terminal interface",
+    "version": "2026.1210.0",
+    "description": "Text-only coding agent with traditional tools and codemode",
     "homepage": "https://github.com/4fuu/uri-agent",
     "license": "MIT",
     "notes": "The native retrieval runtime, dictionaries, and embedding model are bundled in the installation directory.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/4fuu/uri-agent/releases/download/v2026.1030.0/uri-agent-2026.1030.0-x86_64-pc-windows-msvc.zip",
-            "hash": "e90a31127fb75c60ad23f0b0f56e489d713ab3d0ca75299cc176b24cab24e44b"
+            "url": "https://github.com/4fuu/uri-agent/releases/download/v2026.1210.0/uat-2026.1210.0-x86_64-pc-windows-msvc.zip",
+            "hash": "79006301480307fc32c5009c360c24941a1f06e33ee2ce46e7e0c384cad26fa4"
         }
     },
-    "bin": "uri-agent.exe",
+    "bin": "uat.exe",
     "checkver": {
         "github": "https://github.com/4fuu/uri-agent"
     },
     "autoupdate": {
         "architecture": {
             "64bit": {
-                "url": "https://github.com/4fuu/uri-agent/releases/download/v$version/uri-agent-$version-x86_64-pc-windows-msvc.zip"
+                "url": "https://github.com/4fuu/uri-agent/releases/download/v$version/uat-$version-x86_64-pc-windows-msvc.zip"
             }
         }
     }
