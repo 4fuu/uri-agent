@@ -1,3 +1,4 @@
+use crate::plugin::ModelToolImage;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +51,8 @@ pub enum ExecutorClientMessage {
         request_id: String,
         binding_generation: i64,
         output: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ModelToolImage>,
         failed: bool,
         outcome_unknown: bool,
     },

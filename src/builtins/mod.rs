@@ -119,6 +119,14 @@ pub(crate) fn workspace_plugins(cwd: &Path) -> PluginRegistry {
     plugins
 }
 
+pub(crate) fn register_hidden_tools(
+    tools: &mut crate::plugin::ModelToolRegistry,
+    cwd: &Path,
+) -> Result<()> {
+    tools.register(traditional::WriteBinaryTool::new(cwd))?;
+    Ok(())
+}
+
 pub(super) fn resolve_path(cwd: &Path, target: &str) -> Result<std::path::PathBuf> {
     #[cfg(unix)]
     if target == "~" || target.starts_with("~/") {

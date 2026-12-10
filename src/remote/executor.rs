@@ -39,6 +39,7 @@ pub async fn run(control_url: &str, token: &str, root: &Path) -> Result<()> {
         &mut tools,
         Arc::new(AgentEnvironment::in_memory()),
     ))?;
+    crate::builtins::register_hidden_tools(&mut tools, &root)?;
     let tools = Arc::new(tools);
 
     let url = websocket_url(control_url, "/v1/executor/ws")?;
@@ -53,6 +54,7 @@ pub async fn run(control_url: &str, token: &str, root: &Path) -> Result<()> {
         capabilities: vec![
             "read".to_string(),
             "write".to_string(),
+            "write_binary".to_string(),
             "edit".to_string(),
             "bash".to_string(),
             "grep".to_string(),
@@ -104,21 +106,26 @@ pub async fn run(control_url: &str, token: &str, root: &Path) -> Result<()> {
                         let handle = tokio::spawn(async move {
                             let result = tokio::time::timeout(
                                 Duration::from_millis(deadline_ms),
-                                task_tools.dispatch_with_cancel(&tool, &arguments, &task_cancel),
+                                task_tools.dispatch_remote(&tool, &arguments, &task_cancel),
                             )
                             .await;
                             let response = match result {
-                                Ok(Ok(output)) => ExecutorClientMessage::ToolResult {
-                                    request_id: task_request,
-                                    binding_generation,
-                                    output: output.into_text(),
-                                    failed: false,
-                                    outcome_unknown: false,
-                                },
+                                Ok(Ok(output)) => {
+                                    let (output, images) = output.into_parts();
+                                    ExecutorClientMessage::ToolResult {
+                                        request_id: task_request,
+                                        binding_generation,
+                                        output,
+                                        images,
+                                        failed: false,
+                                        outcome_unknown: false,
+                                    }
+                                }
                                 Ok(Err(error)) => ExecutorClientMessage::ToolResult {
                                     request_id: task_request,
                                     binding_generation,
                                     output: format!("{error:#}"),
+                                    images: Vec::new(),
                                     failed: true,
                                     outcome_unknown: false,
                                 },
@@ -126,6 +133,7 @@ pub async fn run(control_url: &str, token: &str, root: &Path) -> Result<()> {
                                     request_id: task_request,
                                     binding_generation,
                                     output: "remote tool timed out".to_string(),
+                                    images: Vec::new(),
                                     failed: true,
                                     outcome_unknown: true,
                                 },

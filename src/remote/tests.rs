@@ -114,6 +114,31 @@ async fn executor_roundtrip_reads_the_allocated_cwd() {
     let remote = tool.execute(&json!({"path": "hello.txt"})).await.unwrap();
     assert!(remote.text().contains("hello remote"));
 
+    image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]))
+        .save(workspace_root.join("pixel.png"))
+        .unwrap();
+    let image = tool.execute(&json!({"path": "pixel.png"})).await.unwrap();
+    assert_eq!(image.images().len(), 1);
+    assert_eq!(image.images()[0].mime_type, "image/png");
+
+    let mut hidden = crate::plugin::ModelToolRegistry::new();
+    crate::builtins::register_hidden_tools(&mut hidden, temp.path()).unwrap();
+    let write = RemoteTool::new(
+        hidden.tool("write_binary").unwrap(),
+        "session-1",
+        control.clone(),
+    );
+    write
+        .execute(&json!({"path": "downloads/blob.bin", "data": "AAEC"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read(workspace_root.join("downloads/blob.bin"))
+            .await
+            .unwrap(),
+        vec![0, 1, 2]
+    );
+
     executor_task.abort();
     wait_for_online(&control, executor_id, false).await;
 

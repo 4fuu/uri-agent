@@ -8,6 +8,7 @@ use crate::tool_download::BinaryDownloader;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use rig::completion::ToolDefinition;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -37,9 +38,16 @@ impl ModelToolDescriptor {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelToolImage {
+    pub data: String,
+    pub mime_type: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelToolOutput {
     output: String,
+    images: Vec<ModelToolImage>,
     stop_turn: bool,
 }
 
@@ -47,6 +55,15 @@ impl ModelToolOutput {
     pub fn new(output: String) -> Self {
         Self {
             output,
+            images: Vec::new(),
+            stop_turn: false,
+        }
+    }
+
+    pub fn with_images(output: String, images: Vec<ModelToolImage>) -> Self {
+        Self {
+            output,
+            images,
             stop_turn: false,
         }
     }
@@ -62,6 +79,14 @@ impl ModelToolOutput {
 
     pub fn text(&self) -> &str {
         &self.output
+    }
+
+    pub fn images(&self) -> &[ModelToolImage] {
+        &self.images
+    }
+
+    pub fn into_parts(self) -> (String, Vec<ModelToolImage>) {
+        (self.output, self.images)
     }
 
     pub(crate) fn into_text(self) -> String {
@@ -110,6 +135,11 @@ pub enum ToolCatalogCall {
     McpOperation {
         call: String,
     },
+    McpResource {
+        server: String,
+        operation: String,
+        call: String,
+    },
 }
 
 impl ToolCatalogCall {
@@ -117,7 +147,8 @@ impl ToolCatalogCall {
         match self {
             Self::Builtin { call, .. }
             | Self::McpTool { call, .. }
-            | Self::McpOperation { call } => call,
+            | Self::McpOperation { call }
+            | Self::McpResource { call, .. } => call,
         }
     }
 }
@@ -225,7 +256,7 @@ impl ModelToolRegistry {
             .filter(|tool| {
                 !matches!(
                     tool.descriptor().name.as_str(),
-                    "mcp" | "code_exec" | "tool_search"
+                    "mcp" | "code_exec" | "tool_search" | "write_binary"
                 )
             })
             .map(|tool| {
@@ -351,6 +382,17 @@ impl ModelToolRegistry {
             .await
     }
 
+    pub(crate) async fn dispatch_remote(
+        &self,
+        name: &str,
+        arguments: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<ModelToolOutput> {
+        TOOL_CANCEL
+            .scope(cancel.clone(), self.dispatch_internal(name, arguments))
+            .await
+    }
+
     pub async fn dispatch_with_cancel(
         &self,
         name: &str,
@@ -394,7 +436,7 @@ impl ModelToolRegistry {
 }
 
 fn script_only_builtin(name: &str) -> bool {
-    name.starts_with("session_") || name.starts_with("context_")
+    name.starts_with("session_") || name.starts_with("context_") || name == "write_binary"
 }
 
 fn builtin_catalog_entry(descriptor: ModelToolDescriptor) -> ToolCatalogEntry {

@@ -335,6 +335,7 @@ async fn executor_loop(
                 request_id,
                 binding_generation: response_generation,
                 output,
+                images,
                 failed,
                 outcome_unknown,
             } => {
@@ -350,6 +351,7 @@ async fn executor_loop(
                         request_id: request_id.clone(),
                         binding_generation: response_generation,
                         output,
+                        images,
                         failed,
                         outcome_unknown,
                     };

@@ -11,7 +11,7 @@ Each executor serves exactly one session. A session has at most one executor, fi
 | Control plane | Model credentials, model loop, sessions, notes, queues, SQLite, binding, tool routing |
 | Allocator | Chooses the machine and cwd, starts the executor, returns its ID and cwd |
 | Stdio adapter | External script that translates `allocate` commands into a machine provider API |
-| Executor | Runs `read`, `write`, `edit`, `bash`, `grep`, `semantic_search`, and `apply_patch` in one cwd |
+| Executor | Runs `read`, `write`, `write_binary`, `edit`, `bash`, `grep`, `semantic_search`, and `apply_patch` in one cwd |
 
 Allocators and executors initiate their own WSS connections. The control plane never opens an inbound connection to them. The allocator is not in the tool-call path. `uat serve` speaks HTTP/WebSocket on its listener; a TLS terminator provides public WSS, and clients convert an `https://` control URL to `wss://` automatically.
 

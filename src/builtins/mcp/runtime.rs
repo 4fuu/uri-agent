@@ -4,9 +4,12 @@
 use super::config::{
     McpConfigStore, McpResolver, McpServerConfig, McpTransportConfig, McpValueMode,
 };
+use crate::image_processing::{ImageKind, image_note, prepare_image};
 use crate::plugin::PluginEnvironment;
 use crate::process::ProcessTree;
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use http::{HeaderName, HeaderValue};
 use rmcp::ErrorData as McpError;
 use rmcp::handler::client::ClientHandler;
@@ -14,9 +17,9 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CancelTaskParams, ClientCapabilities, ClientConfig,
     CompleteRequestParams, ElicitRequestParams, ElicitResult, ErrorCode, GetPromptRequestParams,
     GetTaskParams, Implementation, InputResponses, JsonObject, ProgressNotificationParam,
-    ProtocolVersion, ReadResourceRequestParams, Reference, ResourceUpdatedNotificationParam,
-    ServerResult, SubscriptionFilter, TASKS_EXTENSION_ID, TaskStatusNotificationParams,
-    UpdateTaskParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, Reference, ResourceContents,
+    ResourceUpdatedNotificationParam, ServerResult, SubscriptionFilter, TASKS_EXTENSION_ID,
+    TaskStatusNotificationParams, UpdateTaskParams,
 };
 use rmcp::service::{
     NotificationContext, RequestContext, RunningService, RxJsonRpcMessage, TxJsonRpcMessage,
@@ -41,6 +44,8 @@ use tokio::sync::Mutex;
 
 const MCP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_RESOURCE_LIMIT: usize = 400;
+const MAX_RESOURCE_LIMIT: usize = 2_000;
 
 type McpService = RunningService<RoleClient, McpHandler>;
 type NotificationQueue = Arc<SyncMutex<Vec<Value>>>;
@@ -598,6 +603,178 @@ impl McpRuntime {
             .context("cannot serialize MCP resource result")
     }
 
+    pub(super) async fn resource_read_value(
+        &self,
+        identity: &str,
+        uri: String,
+        offset: Option<usize>,
+        limit: Option<usize>,
+        raw: bool,
+    ) -> Result<Value> {
+        if raw {
+            let result = self
+                .read_resource_value(identity, uri.clone(), None, None)
+                .await?;
+            return Ok(json!({
+                "untrusted": true,
+                "server": identity,
+                "uri": uri,
+                "result": result,
+            }));
+        }
+        let connection = self.connection(identity).await?;
+        let response = connection
+            .peer
+            .read_resource_once(ReadResourceRequestParams::new(uri.clone()))
+            .await?;
+        match response {
+            ReadResourceResponse::Complete(result) => {
+                let mut parts = Vec::new();
+                for content in result.contents {
+                    match content {
+                        ResourceContents::TextResourceContents {
+                            uri,
+                            mime_type,
+                            text,
+                            ..
+                        } => {
+                            let (text, truncated, next_offset) =
+                                resource_text_page(&text, offset, limit);
+                            parts.push(json!({
+                                "type": "text",
+                                "uri": uri,
+                                "mimeType": mime_type,
+                                "text": text,
+                                "bytes": text.len(),
+                                "truncated": truncated,
+                                "nextOffset": next_offset,
+                            }));
+                        }
+                        ResourceContents::BlobResourceContents {
+                            uri,
+                            mime_type,
+                            blob,
+                            ..
+                        } => {
+                            let data = BASE64
+                                .decode(blob)
+                                .with_context(|| format!("invalid base64 MCP resource {uri}"))?;
+                            if ImageKind::detect(&data).is_some() {
+                                let prepared = prepare_image(&data, mime_type.as_deref())
+                                    .with_context(|| format!("cannot read image {uri}"))?;
+                                parts.push(json!({
+                                    "type": "image",
+                                    "uri": uri,
+                                    "mimeType": prepared.image.mime_type,
+                                    "data": prepared.image.data,
+                                    "bytes": prepared.bytes,
+                                    "note": image_note(&uri, &prepared),
+                                    "hint": "Save with write_binary(path, data), then read the file to view it.",
+                                }));
+                            } else {
+                                parts.push(json!({
+                                    "type": "binary",
+                                    "uri": uri,
+                                    "mimeType": mime_type,
+                                    "data": BASE64.encode(&data),
+                                    "bytes": data.len(),
+                                    "hint": "Save with write_binary(path, data).",
+                                }));
+                            }
+                        }
+                        _ => bail!("unsupported MCP resource content"),
+                    }
+                }
+                if parts.len() == 1 {
+                    let mut value = parts.remove(0);
+                    value["untrusted"] = json!(true);
+                    value["server"] = json!(identity);
+                    Ok(value)
+                } else {
+                    Ok(json!({
+                        "untrusted": true,
+                        "server": identity,
+                        "uri": uri,
+                        "parts": parts,
+                    }))
+                }
+            }
+            ReadResourceResponse::InputRequired(result) => Ok(json!({
+                "untrusted": true,
+                "server": identity,
+                "uri": uri,
+                "resultType": "input_required",
+                "requestState": result.request_state,
+                "inputRequests": result.input_requests,
+            })),
+            _ => bail!("unexpected MCP resource response"),
+        }
+    }
+
+    pub(super) async fn expand_resource_links(
+        &self,
+        identity: &str,
+        value: Value,
+    ) -> Result<Value> {
+        self.expand_resource_value(identity, value, 0).await
+    }
+
+    fn expand_resource_value<'a>(
+        &'a self,
+        identity: &'a str,
+        value: Value,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>> {
+        Box::pin(async move {
+            if depth > 1 {
+                return Ok(value);
+            }
+            match value {
+                Value::Object(mut map) => {
+                    if map.get("type").and_then(Value::as_str) == Some("resource_link") {
+                        let Some(uri) = map.get("uri").and_then(Value::as_str).map(str::to_string)
+                        else {
+                            return Ok(Value::Object(map));
+                        };
+                        let link = Value::Object(map.clone());
+                        return match self
+                            .resource_read_value(identity, uri, None, None, false)
+                            .await
+                        {
+                            Ok(read) => Ok(json!({
+                                "type": "resource",
+                                "resource": read,
+                                "link": link,
+                            })),
+                            Err(error) => {
+                                map.insert("error".to_string(), json!(format!("{error:#}")));
+                                Ok(Value::Object(map))
+                            }
+                        };
+                    }
+                    for value in map.values_mut() {
+                        let current = std::mem::take(value);
+                        *value = self
+                            .expand_resource_value(identity, current, depth + 1)
+                            .await?;
+                    }
+                    Ok(Value::Object(map))
+                }
+                Value::Array(values) => {
+                    let mut expanded = Vec::with_capacity(values.len());
+                    for value in values {
+                        expanded.push(
+                            self.expand_resource_value(identity, value, depth + 1)
+                                .await?,
+                        );
+                    }
+                    Ok(Value::Array(expanded))
+                }
+                other => Ok(other),
+            }
+        })
+    }
+
     pub(super) async fn get_prompt_value(
         &self,
         identity: &str,
@@ -777,6 +954,30 @@ impl McpRuntime {
 struct SubscriptionControl {
     modern: bool,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn resource_text_page(
+    text: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> (String, bool, Option<usize>) {
+    let lines = text.lines().collect::<Vec<_>>();
+    let total = lines.len();
+    let offset = offset.unwrap_or(1).max(1);
+    let limit = limit
+        .unwrap_or(DEFAULT_RESOURCE_LIMIT)
+        .clamp(1, MAX_RESOURCE_LIMIT);
+    let start = offset.saturating_sub(1).min(total);
+    let end = start.saturating_add(limit).min(total);
+    let mut output = lines[start..end].join("\n");
+    let truncated = end < total;
+    if truncated {
+        output.push_str(&format!(
+            "\n\n[truncated; continue with offset {}]",
+            end + 1
+        ));
+    }
+    (output, truncated, truncated.then_some(end + 1))
 }
 
 #[cfg(test)]

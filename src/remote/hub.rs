@@ -1,3 +1,4 @@
+use crate::plugin::ModelToolImage;
 use crate::remote::protocol::{ExecutorClientMessage, ExecutorServerMessage};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -23,6 +24,12 @@ struct HubInner {
 struct PendingToolCall {
     executor_id: String,
     sender: oneshot::Sender<ExecutorClientMessage>,
+}
+
+#[derive(Debug)]
+pub struct RemoteToolOutput {
+    pub output: String,
+    pub images: Vec<ModelToolImage>,
 }
 
 impl RemoteHub {
@@ -97,7 +104,7 @@ impl RemoteHub {
         arguments: Value,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<RemoteToolOutput> {
         let request_id = Uuid::new_v4().simple().to_string();
         let (sender, receiver) = oneshot::channel();
         self.inner.lock().await.pending_tools.insert(
@@ -127,6 +134,7 @@ impl RemoteHub {
                 match result {
                     Ok(Ok(ExecutorClientMessage::ToolResult {
                         output,
+                        images,
                         failed,
                         outcome_unknown,
                         ..
@@ -137,7 +145,7 @@ impl RemoteHub {
                         if failed {
                             bail!("remote tool failed: {output}")
                         }
-                        Ok(output)
+                        Ok(RemoteToolOutput { output, images })
                     }
                     Ok(Ok(_)) => bail!("unexpected remote tool response"),
                     Ok(Err(_)) => bail!("remote tool response channel closed"),
@@ -204,6 +212,7 @@ mod tests {
                         request_id: request_id.clone(),
                         binding_generation,
                         output: "ok".to_string(),
+                        images: Vec::new(),
                         failed: false,
                         outcome_unknown: false,
                     },
@@ -221,7 +230,57 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(output, "ok");
+        assert_eq!(output.output, "ok");
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_results_carry_images() {
+        let hub = Arc::new(RemoteHub::default());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        hub.register_executor("executor-1", sender).await.unwrap();
+        let worker_hub = hub.clone();
+        let worker = tokio::spawn(async move {
+            let text = receiver.recv().await.unwrap();
+            let message: ExecutorServerMessage = serde_json::from_str(&text).unwrap();
+            let ExecutorServerMessage::ToolCall {
+                request_id,
+                binding_generation,
+                ..
+            } = message
+            else {
+                panic!("expected tool call");
+            };
+            worker_hub
+                .resolve_tool_result(
+                    &request_id,
+                    ExecutorClientMessage::ToolResult {
+                        request_id: request_id.clone(),
+                        binding_generation,
+                        output: "Read image".to_string(),
+                        images: vec![ModelToolImage {
+                            data: "aGVsbG8=".to_string(),
+                            mime_type: "image/png".to_string(),
+                        }],
+                        failed: false,
+                        outcome_unknown: false,
+                    },
+                )
+                .await;
+        });
+        let output = hub
+            .call_tool(
+                "executor-1",
+                1,
+                "read",
+                json!({"path": "pixel.png"}),
+                Duration::from_secs(1),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].mime_type, "image/png");
         worker.await.unwrap();
     }
 

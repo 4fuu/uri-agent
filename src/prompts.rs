@@ -42,7 +42,7 @@ pub fn simple_system_prompt(
     prompt.push_str(
         "\nThe one-line entries above are only an index. The direct tool descriptors sent with this prompt are authoritative for their arguments, side effects, and return values.\n\
          \n\
-         Use `code_exec` when a task needs several tool calls, loops, or intermediate filtering in one JavaScript script. Only values passed to `text(...)`, output from `print`, and a returned value reach you; intermediate tool output stays inside the script. Direct tools are called by name. Script-only functions are native module members called as `module.function(args)`. Use `tool_search(query)` to discover module members and signatures, and `tool_describe(\"module.function\")` inside a script for one exact signature. MCP management operations remain under the `mcp` object.\n\
+         Use `code_exec` for JavaScript tool calls, including direct, script-only, and MCP tools. Before the first `code_exec` call in a task, call `tool_search` once to see the available modules and functions.\n\
          \n\
          Change files with `write` to create or replace a complete file, `edit` for one exact replacement, and `apply_patch` for several hunks or files. Do not perform file edits through shell redirection. Use `code_exec` for repeated mechanical transformations across many files. For an individual edit, use the matching file tool from the previous sentence.\n\
          \n\
@@ -181,8 +181,7 @@ mod tests {
         assert!(!modules.contains("github.search_issues"));
         assert!(!prompt.contains("sessions.list"));
         assert!(!prompt.contains("github.search_issues"));
-        assert!(prompt.contains("module.function(args)"));
-        assert!(prompt.contains("tool_describe(\"module.function\")"));
+        assert!(prompt.contains("call `tool_search` once"));
     }
 
     #[test]

@@ -4,6 +4,7 @@ use super::grep;
 use super::tool_search::describe_catalog;
 use super::{EditableText, atomic_write, normalize_line_endings, resolve_path};
 use crate::config::display_path;
+use crate::image_processing::{ImageKind, PreparedImage, image_note, prepare_image};
 use crate::plugin::{
     ModelTool, ModelToolDescriptor, ModelToolOutput, ModelToolRegistry, Plugin, PluginDownloads,
     PluginHost, ToolCatalog, ToolCatalogCall,
@@ -12,6 +13,8 @@ use crate::process::ProcessTree;
 use crate::retrieval::SearchMode;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -104,7 +107,7 @@ impl ModelTool for ReadTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "read".to_string(),
-            description: "Read a UTF-8 text file with a bounded line range. Relative paths resolve from the startup working directory. Use bash to list directories or inspect binary files.".to_string(),
+            description: "Read a text file or an image.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -124,6 +127,11 @@ impl ModelTool for ReadTool {
         if arguments.path.trim().is_empty() {
             bail!("read path cannot be empty");
         }
+        if arguments.path.starts_with("mcp://") {
+            bail!(
+                "read only handles workspace files and images; use code_exec with server.resources.get(uri) for an MCP resource"
+            );
+        }
         let path = resolve_path(&self.cwd, &arguments.path)?;
         let metadata = fs::metadata(&path)
             .await
@@ -134,37 +142,57 @@ impl ModelTool for ReadTool {
                 display_path(&path)
             );
         }
-        let content = fs::read_to_string(&path)
+        let content = fs::read(&path)
             .await
-            .with_context(|| format!("cannot read {} as UTF-8 text", display_path(&path)))?;
-        let lines = content.lines().collect::<Vec<_>>();
-        let total = lines.len();
-        let offset = arguments.offset.unwrap_or(1).max(1);
-        let limit = arguments
-            .limit
-            .unwrap_or(DEFAULT_READ_LIMIT)
-            .clamp(1, MAX_READ_LIMIT);
-        let start = offset.saturating_sub(1).min(total);
-        let end = start.saturating_add(limit).min(total);
-        let mut output = format!(
-            "{} (lines {}-{} of {})\n",
-            display_path(&path),
-            if total == 0 { 0 } else { start + 1 },
-            end,
-            total
-        );
-        for line in &lines[start..end] {
-            output.push_str(line);
-            output.push('\n');
+            .with_context(|| format!("cannot read {}", display_path(&path)))?;
+        let display = display_path(&path);
+        if ImageKind::detect(&content).is_some() {
+            if arguments.offset.is_some() || arguments.limit.is_some() {
+                bail!("read offset and limit are not supported for images");
+            }
+            let prepared = prepare_image(&content, None)
+                .with_context(|| format!("cannot read image {display}"))?;
+            return Ok(image_output(&display, prepared));
         }
-        if end < total {
-            output.push_str(&format!(
-                "\n[truncated; continue with offset {}]\n",
-                end + 1
-            ));
-        }
-        Ok(output.into())
+        let content = String::from_utf8(content)
+            .with_context(|| format!("cannot read {display} as UTF-8 text"))?;
+        Ok(read_text_page(&display, &content, arguments.offset, arguments.limit).into())
     }
+}
+
+fn image_output(display: &str, prepared: PreparedImage) -> ModelToolOutput {
+    let note = image_note(display, &prepared);
+    ModelToolOutput::with_images(note, vec![prepared.image])
+}
+
+fn read_text_page(
+    display: &str,
+    content: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> String {
+    let lines = content.lines().collect::<Vec<_>>();
+    let total = lines.len();
+    let offset = offset.unwrap_or(1).max(1);
+    let limit = limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT);
+    let start = offset.saturating_sub(1).min(total);
+    let end = start.saturating_add(limit).min(total);
+    let mut output = format!(
+        "{display} (lines {}-{} of {total})\n",
+        if total == 0 { 0 } else { start + 1 },
+        end
+    );
+    for line in &lines[start..end] {
+        output.push_str(line);
+        output.push('\n');
+    }
+    if end < total {
+        output.push_str(&format!(
+            "\n[truncated; continue with offset {}]\n",
+            end + 1
+        ));
+    }
+    output
 }
 
 #[derive(Clone)]
@@ -234,6 +262,94 @@ impl ModelTool for WriteTool {
             arguments.content.len(),
             display_path(&path)
         )
+        .into())
+    }
+}
+
+const MAX_WRITE_BINARY_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct WriteBinaryTool {
+    cwd: PathBuf,
+}
+
+impl WriteBinaryTool {
+    pub(super) fn new(cwd: &Path) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteBinaryArguments {
+    path: String,
+    data: String,
+}
+
+#[async_trait]
+impl ModelTool for WriteBinaryTool {
+    fn descriptor(&self) -> ModelToolDescriptor {
+        ModelToolDescriptor {
+            name: "write_binary".to_string(),
+            description: "Write base64 data to a file atomically, creating parent directories. Use from code_exec to save binary tool output such as an MCP resource. Relative paths resolve from the startup working directory.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path."},
+                    "data": {"type": "string", "description": "Base64-encoded bytes."}
+                },
+                "required": ["path", "data"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
+        let arguments: WriteBinaryArguments = serde_json::from_value(arguments.clone())
+            .context("invalid write_binary tool arguments")?;
+        if arguments.path.trim().is_empty() {
+            bail!("write_binary path cannot be empty");
+        }
+        if arguments.data.len() > MAX_WRITE_BINARY_BYTES.div_ceil(3) * 4 {
+            bail!(
+                "write_binary data is above the {} MiB limit",
+                MAX_WRITE_BINARY_BYTES / (1024 * 1024)
+            );
+        }
+        let bytes = BASE64
+            .decode(&arguments.data)
+            .context("write_binary data is not valid base64")?;
+        if bytes.len() > MAX_WRITE_BINARY_BYTES {
+            bail!(
+                "write_binary data is above the {} MiB limit",
+                MAX_WRITE_BINARY_BYTES / (1024 * 1024)
+            );
+        }
+        let path = resolve_path(&self.cwd, &arguments.path)?;
+        if fs::symlink_metadata(&path)
+            .await
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            bail!(
+                "write_binary paths cannot be symbolic links: {}",
+                display_path(&path)
+            );
+        }
+        if fs::metadata(&path)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            bail!("write_binary path is a directory: {}", display_path(&path));
+        }
+        atomic_write(&path, &bytes).await?;
+        Ok(json!({
+            "path": display_path(&path),
+            "bytes": bytes.len(),
+        })
+        .to_string()
         .into())
     }
 }
@@ -1400,7 +1516,7 @@ impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
         ModelToolDescriptor {
             name: "code_exec".to_string(),
-            description: "Run a JavaScript script that composes tool calls. Direct tools are called by name, such as `read(\"path\")` or `bash(\"command\")`. Script-only functions are native module members called as `module.function(args)`. Use `tool_search(query)` before calling a function you do not know; use `tool_describe(\"module.function\")` inside the script for one exact signature. MCP management operations remain under the `mcp` object. Only values passed to `text(...)`, `print` output, and a returned value reach you; use `JSON.stringify(value)` for JSON text. Intermediate tool output stays inside the script. Scripts run synchronously with bounded loop iterations.".to_string(),
+            description: "Run a JavaScript script that composes tool calls. Direct tools are called by name, such as `read(\"path\")` or `bash(\"command\")`. Script-only functions are native module members called as `module.function(args)`; use `tool_search(query)` to discover them and `tool_describe(\"module.function\")` for a signature. Only values passed to `text(...)`, `print`, or returned reach you; intermediate output stays inside the script. Calls run synchronously; do not use `await`. Scripts have bounded loop iterations.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1520,6 +1636,11 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
         js_name: "write",
         tool_name: "write",
         args: &[("path", JsArgKind::String), ("content", JsArgKind::String)],
+    },
+    DirectFunction {
+        js_name: "write_binary",
+        tool_name: "write_binary",
+        args: &[("path", JsArgKind::String), ("data", JsArgKind::String)],
     },
     DirectFunction {
         js_name: "edit",
@@ -1844,6 +1965,47 @@ fn register_module_functions(
         mcp,
     )?;
 
+    let resource_tools = tools.clone();
+    let resource_stop = stop_output.clone();
+    let resource = native_function!(move |_this, args, context| {
+        let server = js_string(
+            args.first()
+                .ok_or_else(|| js_error("MCP resource server is required"))?,
+            context,
+        )?;
+        let operation = js_string(
+            args.get(1)
+                .ok_or_else(|| js_error("MCP resource operation is required"))?,
+            context,
+        )?;
+        let mut arguments = optional_json_argument(&args[2..], context)?;
+        if operation == "expand" {
+            arguments = json!({
+                "op": "resource_expand",
+                "server": server,
+                "arguments": arguments,
+            });
+        } else {
+            arguments["op"] = json!(match operation.as_str() {
+                "list" => "resource_list",
+                "templates" => "resource_templates",
+                "get" => "resource_read",
+                "subscribe" => "resource_subscribe",
+                "unsubscribe" => "resource_unsubscribe",
+                other => return Err(js_error(format!("unknown MCP resource operation {other}"))),
+            });
+            arguments["server"] = json!(server);
+        }
+        let output = call_tool(&resource_tools, "mcp", arguments)
+            .map_err(|error| js_error(format!("{error:#}")))?;
+        tool_output_to_js_value(output, &resource_stop, context)
+    });
+    context.register_global_builtin_callable(
+        boa_engine::JsString::from("__uat_mcp_resource"),
+        3,
+        resource,
+    )?;
+
     let describe_tools = catalog.clone();
     let describe = native_function!(move |_this, args, context| {
         let name = js_string(
@@ -1889,11 +2051,20 @@ fn module_prelude(catalog: &ToolCatalog) -> String {
         let Some((module, member)) = entry.call.call().split_once('.') else {
             continue;
         };
+        if member.is_empty() {
+            continue;
+        }
         let module = serde_json::to_string(module).unwrap_or_else(|_| "\"\"".to_string());
-        let member = serde_json::to_string(member).unwrap_or_else(|_| "\"\"".to_string());
-        prelude.push_str(&format!(
-            "globalThis[{module}] = globalThis[{module}] || {{}};\n"
-        ));
+        let parts = member.split('.').collect::<Vec<_>>();
+        let mut path = format!("globalThis[{module}]");
+        prelude.push_str(&format!("{path} = {path} || {{}};\n"));
+        for part in &parts[..parts.len() - 1] {
+            let part = serde_json::to_string(part).unwrap_or_else(|_| "\"\"".to_string());
+            prelude.push_str(&format!("{path}[{part}] = {path}[{part}] || {{}};\n"));
+            path.push_str(&format!("[{part}]"));
+        }
+        let member = serde_json::to_string(parts.last().copied().unwrap_or_default())
+            .unwrap_or_else(|_| "\"\"".to_string());
         let body = match &entry.call {
             ToolCatalogCall::Builtin { tool, .. } => format!(
                 "return __uat_tool_value({}, args || {{}});",
@@ -1904,10 +2075,17 @@ fn module_prelude(catalog: &ToolCatalog) -> String {
                 serde_json::to_string(server).unwrap_or_else(|_| "\"\"".to_string()),
                 serde_json::to_string(tool).unwrap_or_else(|_| "\"\"".to_string())
             ),
+            ToolCatalogCall::McpResource {
+                server, operation, ..
+            } => format!(
+                "if (typeof args === \"string\") args = {{ uri: args }}; if (arguments.length > 1) args = Object.assign({{}}, args, arguments[1] || {{}}); return __uat_mcp_resource({}, {}, args || {{}});",
+                serde_json::to_string(server).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(operation).unwrap_or_else(|_| "\"\"".to_string())
+            ),
             ToolCatalogCall::McpOperation { .. } => continue,
         };
         prelude.push_str(&format!(
-            "globalThis[{module}][{member}] = function(args) {{ {body} }};\n"
+            "{path}[{member}] = function(args) {{ {body} }};\n"
         ));
     }
     prelude
@@ -2254,6 +2432,210 @@ mod tests {
                 .unwrap(),
             "alpha\ngamma\n"
         );
+    }
+
+    #[tokio::test]
+    async fn image_reads_return_image_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pixel.png");
+        image::RgbImage::from_pixel(2, 3, image::Rgb([255, 0, 0]))
+            .save(&path)
+            .unwrap();
+
+        let read = ReadTool::new(directory.path());
+        let output = read.execute(&json!({"path": "pixel.png"})).await.unwrap();
+        assert_eq!(output.images().len(), 1);
+        assert_eq!(output.images()[0].mime_type, "image/png");
+        assert!(output.text().contains("Read image"));
+
+        let error = read
+            .execute(&json!({"path": "pixel.png", "offset": 1}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not supported for images"));
+    }
+
+    #[tokio::test]
+    async fn read_rejects_mcp_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let read = ReadTool::new(directory.path());
+        let error = read
+            .execute(&json!({"path": "mcp://docs/file:///notes.txt"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("server.resources.get"));
+    }
+
+    #[tokio::test]
+    async fn write_binary_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = WriteBinaryTool::new(directory.path());
+        let data = BASE64.encode([0u8, 1, 2, 255]);
+        tool.execute(&json!({"path": "assets/blob.bin", "data": data}))
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(directory.path().join("assets/blob.bin"))
+                .await
+                .unwrap(),
+            vec![0, 1, 2, 255]
+        );
+
+        let error = tool
+            .execute(&json!({"path": "assets/bad.bin", "data": "not base64"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("valid base64"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_exec_returns_text_for_images() {
+        let directory = tempfile::tempdir().unwrap();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 255]))
+            .save(directory.path().join("pixel.png"))
+            .unwrap();
+        let mut registry = ModelToolRegistry::new();
+        registry.register(ReadTool::new(directory.path())).unwrap();
+        let registry = Arc::new(registry);
+        let code = CodeExecTool::new(Arc::new(ToolCatalog::new(Vec::new())));
+        code.bind(Arc::downgrade(&registry));
+        let output = code
+            .execute(&json!({
+                "code": "const note = read(\"pixel.png\"); text(note);"
+            }))
+            .await
+            .unwrap();
+        assert!(output.images().is_empty());
+        assert!(output.text().contains("Read image"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_exec_writes_binary_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = ModelToolRegistry::new();
+        registry
+            .register(WriteBinaryTool::new(directory.path()))
+            .unwrap();
+        let registry = Arc::new(registry);
+        let code = CodeExecTool::new(Arc::new(ToolCatalog::new(Vec::new())));
+        code.bind(Arc::downgrade(&registry));
+        code.execute(&json!({
+            "code": "write_binary(\"downloads/blob.bin\", \"AAEC/w==\");"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(directory.path().join("downloads/blob.bin"))
+                .await
+                .unwrap(),
+            vec![0, 1, 2, 255]
+        );
+    }
+
+    #[test]
+    fn module_prelude_builds_nested_resource_functions() {
+        let catalog = ToolCatalog::new(vec![ToolCatalogEntry {
+            name: "docs.resources.get".to_string(),
+            description: "Read a resource.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            module: "docs".to_string(),
+            module_description: "Docs.".to_string(),
+            examples: vec![],
+            script_only: true,
+            call: ToolCatalogCall::McpResource {
+                server: "docs".to_string(),
+                operation: "get".to_string(),
+                call: "docs.resources.get".to_string(),
+            },
+        }]);
+        let prelude = module_prelude(&catalog);
+        assert!(prelude.contains("globalThis[\"docs\"][\"resources\"]"));
+        assert!(prelude.contains("__uat_mcp_resource(\"docs\", \"get\""));
+        assert!(prelude.contains("arguments.length > 1"));
+    }
+
+    struct EchoMcp {
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl ModelTool for EchoMcp {
+        fn descriptor(&self) -> ModelToolDescriptor {
+            ModelToolDescriptor {
+                name: "mcp".to_string(),
+                description: "Echo MCP arguments.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
+            self.calls
+                .lock()
+                .expect("echo mcp calls lock poisoned")
+                .push(arguments.clone());
+            Ok(json!({"untrusted": true, "type": "text", "text": "ok"})
+                .to_string()
+                .into())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resource_wrapper_merges_uri_and_options() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = ModelToolRegistry::new();
+        registry
+            .register(EchoMcp {
+                calls: calls.clone(),
+            })
+            .unwrap();
+        let registry = Arc::new(registry);
+        let catalog = ToolCatalog::new(vec![ToolCatalogEntry {
+            name: "docs.resources.get".to_string(),
+            description: "Read a resource.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
+            output_schema: None,
+            module: "docs".to_string(),
+            module_description: "Docs.".to_string(),
+            examples: vec![],
+            script_only: true,
+            call: ToolCatalogCall::McpResource {
+                server: "docs".to_string(),
+                operation: "get".to_string(),
+                call: "docs.resources.get".to_string(),
+            },
+        }]);
+        let code = CodeExecTool::new(Arc::new(catalog));
+        code.bind(Arc::downgrade(&registry));
+        let output = code
+            .execute(&json!({
+                "code": "const r = docs.resources.get(\"file:///x\", { offset: 2, limit: 3 }); text(r.text);"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(output.text().trim(), "ok");
+        let calls = calls.lock().expect("echo mcp calls lock poisoned");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["op"], "resource_read");
+        assert_eq!(calls[0]["server"], "docs");
+        assert_eq!(calls[0]["uri"], "file:///x");
+        assert_eq!(calls[0]["offset"], 2);
+        assert_eq!(calls[0]["limit"], 3);
     }
 
     #[cfg(unix)]

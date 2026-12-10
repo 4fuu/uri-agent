@@ -43,6 +43,9 @@ struct McpArguments {
     reference: Option<String>,
     argument: Option<String>,
     value: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    raw: Option<bool>,
 }
 
 fn default_mcp_op() -> String {
@@ -65,23 +68,26 @@ fn mcp_tool_descriptor(servers: &[(String, String)]) -> ModelToolDescriptor {
     ModelToolDescriptor {
         name: "mcp".to_string(),
         description: format!(
-            "Script-only Model Context Protocol operations for `code_exec`. {servers} `op` is `call` (default), `list_servers`, `list_tools`, `list_resources`, `list_resource_templates`, `list_prompts`, `read_resource`, `get_prompt`, `task_get`, `task_update`, `task_cancel`, `complete_prompt`, `complete_resource`, `subscribe`, `unsubscribe`, `notifications`, or `describe_server`. Tool, resource, and prompt calls return raw complete, input_required, or task responses for script-controlled retries."
+            "Script-only Model Context Protocol operations for `code_exec`. {servers} `op` is `call` (default), `list_servers`, `list_tools`, `list_resources`, `list_resource_templates`, `list_prompts`, `read_resource`, `resource_read`, `resource_list`, `resource_templates`, `resource_subscribe`, `resource_unsubscribe`, `resource_expand`, `get_prompt`, `task_get`, `task_update`, `task_cancel`, `complete_prompt`, `complete_resource`, `subscribe`, `unsubscribe`, `notifications`, or `describe_server`. Tool, resource, and prompt calls return raw complete, input_required, or task responses for script-controlled retries."
         ),
         parameters: json!({
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["call", "list_servers", "list_tools", "list_resources", "list_resource_templates", "list_prompts", "read_resource", "get_prompt", "task_get", "task_update", "task_cancel", "complete_prompt", "complete_resource", "subscribe", "unsubscribe", "notifications", "describe_server"], "description": "Operation. Default call."},
+                "op": {"type": "string", "enum": ["call", "list_servers", "list_tools", "list_resources", "list_resource_templates", "list_prompts", "read_resource", "resource_read", "resource_list", "resource_templates", "resource_subscribe", "resource_unsubscribe", "resource_expand", "get_prompt", "task_get", "task_update", "task_cancel", "complete_prompt", "complete_resource", "subscribe", "unsubscribe", "notifications", "describe_server"], "description": "Operation. Default call."},
                 "server": {"type": "string", "description": "Configured MCP server name."},
                 "tool": {"type": "string", "description": "Tool name for call."},
                 "arguments": {"type": "object", "description": "Tool argument object for call.", "additionalProperties": true},
-                "uri": {"type": "string", "description": "Resource URI for read_resource."},
+                "uri": {"type": "string", "description": "Resource URI for read_resource or resource_read."},
                 "prompt": {"type": "string", "description": "Prompt name for get_prompt. Put its string arguments in `arguments`."},
                 "inputResponses": {"type": "object", "description": "MRTR responses keyed by input request ID, for call, read_resource, get_prompt, or task_update.", "additionalProperties": true},
                 "requestState": {"type": "string", "description": "Opaque MRTR requestState echoed unchanged on retry."},
                 "taskId": {"type": "string", "description": "Task ID for task_get, task_update, or task_cancel."},
                 "reference": {"type": "string", "description": "Prompt name or resource URI template for completion."},
                 "argument": {"type": "string", "description": "Argument name for completion."},
-                "value": {"type": "string", "description": "Current argument value for completion."}
+                "value": {"type": "string", "description": "Current argument value for completion."},
+                "offset": {"type": "integer", "minimum": 1, "description": "One-based first line for resource_read."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines for resource_read."},
+                "raw": {"type": "boolean", "description": "Return the raw protocol response for resource_read."}
             },
             "required": [],
             "additionalProperties": false
@@ -181,6 +187,76 @@ impl ModelTool for McpTool {
                     "untrusted": true,
                     "server": server,
                     "uri": uri,
+                    "result": result,
+                }))
+            }
+            "resource_read" => {
+                let server = required(arguments.server, "server", "resource_read")?;
+                let uri = required(arguments.uri, "uri", "resource_read")?;
+                json_output(
+                    self.runtime
+                        .resource_read_value(
+                            &server,
+                            uri,
+                            arguments.offset,
+                            arguments.limit,
+                            arguments.raw.unwrap_or(false),
+                        )
+                        .await?,
+                )
+            }
+            "resource_list" => {
+                let server = required(arguments.server, "server", "resource_list")?;
+                let connection = self.runtime.connection(&server).await?;
+                let resources = connection.peer.list_all_resources().await?;
+                let module = codemode_identifier(&server);
+                json_output(json!({
+                    "untrusted": true,
+                    "server": server,
+                    "resources": resources,
+                    "hint": format!(
+                        "Use {module}.resources.get(uri) to read a resource; binary data is returned as base64 and saved with write_binary(path, data)."
+                    ),
+                }))
+            }
+            "resource_templates" => {
+                let server = required(arguments.server, "server", "resource_templates")?;
+                let templates = self.runtime.resource_templates_value(&server).await?;
+                json_output(json!({
+                    "untrusted": true,
+                    "server": server,
+                    "resourceTemplates": templates,
+                }))
+            }
+            "resource_subscribe" => {
+                let server = required(arguments.server, "server", "resource_subscribe")?;
+                let uri = required(arguments.uri, "uri", "resource_subscribe")?;
+                let result = self.runtime.subscribe(&server, uri.clone()).await?;
+                json_output(json!({
+                    "untrusted": true,
+                    "server": server,
+                    "uri": uri,
+                    "result": result,
+                }))
+            }
+            "resource_unsubscribe" => {
+                let server = required(arguments.server, "server", "resource_unsubscribe")?;
+                let uri = required(arguments.uri, "uri", "resource_unsubscribe")?;
+                let result = self.runtime.unsubscribe(&server, uri.clone()).await?;
+                json_output(json!({
+                    "untrusted": true,
+                    "server": server,
+                    "uri": uri,
+                    "result": result,
+                }))
+            }
+            "resource_expand" => {
+                let server = required(arguments.server, "server", "resource_expand")?;
+                let value = arguments.arguments.unwrap_or(Value::Null);
+                let result = self.runtime.expand_resource_links(&server, value).await?;
+                json_output(json!({
+                    "untrusted": true,
+                    "server": server,
                     "result": result,
                 }))
             }
@@ -309,7 +385,7 @@ impl ModelTool for McpTool {
                 }))
             }
             other => bail!(
-                "mcp op must be call, list_servers, list_tools, list_resources, list_resource_templates, list_prompts, read_resource, get_prompt, task_get, task_update, task_cancel, complete_prompt, complete_resource, subscribe, unsubscribe, notifications, or describe_server; got {other:?}"
+                "mcp op must be call, list_servers, list_tools, list_resources, list_resource_templates, list_prompts, read_resource, resource_read, resource_list, resource_templates, resource_subscribe, resource_unsubscribe, resource_expand, get_prompt, task_get, task_update, task_cancel, complete_prompt, complete_resource, subscribe, unsubscribe, notifications, or describe_server; got {other:?}"
             ),
         }
     }
@@ -692,7 +768,126 @@ impl McpRuntime {
                 },
             });
         }
+        if connection
+            .peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.resources.is_some())
+            && !seen.contains("resources")
+        {
+            entries.push(resource_catalog_entry(
+                &server.name,
+                &module,
+                &config.description,
+                "list",
+                "List the resources exposed by this MCP server, with each resource's name, URI, MIME type, and description. The result ends with a hint for text and binary content; binary resources are returned as base64 by server.resources.get(uri) and saved with write_binary(path, data).",
+                empty_schema(),
+                format!("{module}.resources.list()"),
+            ));
+            entries.push(resource_catalog_entry(
+                &server.name,
+                &module,
+                &config.description,
+                "templates",
+                "List the resource URI templates exposed by this MCP server. Fill one with mcp.complete_resource(server, template, argument, value).",
+                empty_schema(),
+                format!("{module}.resources.templates()"),
+            ));
+            entries.push(resource_catalog_entry(
+                &server.name,
+                &module,
+                &config.description,
+                "get",
+                "Get one MCP resource. Text results carry text, bytes, and, when paged, truncated and nextOffset; offset and limit use the same line rules as the file read tool. A binary result carries base64 data, mimeType, and bytes; save it with write_binary(path, data). An image result carries base64 data and a note; save it with write_binary(path, data), then read the downloaded file. Set raw to true for the untouched complete, input_required, or task response. Every result carries untrusted: true.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "uri": {"type": "string", "description": "Resource URI, exactly as the server lists it."},
+                        "offset": {"type": "integer", "minimum": 1, "description": "One-based first line of a text resource. Default 1."},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines of a text resource. Default 400; maximum 2000."},
+                        "raw": {"type": "boolean", "description": "Return the untouched protocol response instead of normalized content."}
+                    },
+                    "required": ["uri"],
+                    "additionalProperties": false
+                }),
+                format!(r#"{module}.resources.get("file:///repo/README.md")"#),
+            ));
+            entries.push(resource_catalog_entry(
+                &server.name,
+                &module,
+                &config.description,
+                "subscribe",
+                "Subscribe to updates for one resource. Drain queued resource_updated events with mcp.notifications(server).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "uri": {"type": "string", "description": "Resource URI, exactly as the server lists it."}
+                    },
+                    "required": ["uri"],
+                    "additionalProperties": false
+                }),
+                format!(r#"{module}.resources.subscribe("file:///repo/README.md")"#),
+            ));
+            entries.push(resource_catalog_entry(
+                &server.name,
+                &module,
+                &config.description,
+                "unsubscribe",
+                "Stop updates for one resource.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "uri": {"type": "string", "description": "Resource URI, exactly as the server lists it."}
+                    },
+                    "required": ["uri"],
+                    "additionalProperties": false
+                }),
+                format!(r#"{module}.resources.unsubscribe("file:///repo/README.md")"#),
+            ));
+            entries.push(resource_catalog_entry(
+                &server.name,
+                &module,
+                &config.description,
+                "expand",
+                "Replace resource_link blocks in a tool result with their contents. A text link becomes a resource with text; an image link becomes a resource with base64 data and a note. A link that cannot be read keeps its block and gains an error field.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "value": {"description": "Tool result JSON to walk."}
+                    },
+                    "required": ["value"],
+                    "additionalProperties": false
+                }),
+                format!("{module}.resources.expand(result)"),
+            ));
+        }
         Ok(entries)
+    }
+}
+
+fn resource_catalog_entry(
+    server: &str,
+    module: &str,
+    module_description: &str,
+    member: &str,
+    description: &str,
+    parameters: Value,
+    example: String,
+) -> ToolCatalogEntry {
+    let call = format!("{module}.resources.{member}");
+    ToolCatalogEntry {
+        name: call.clone(),
+        module: module.to_string(),
+        module_description: module_description.to_string(),
+        description: description.to_string(),
+        parameters,
+        output_schema: None,
+        examples: vec![example],
+        script_only: true,
+        call: ToolCatalogCall::McpResource {
+            server: server.to_string(),
+            operation: member.to_string(),
+            call,
+        },
     }
 }
 

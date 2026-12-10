@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 pub const WORKSPACE_TOOLS: &[&str] = &[
     "read",
     "write",
+    "write_binary",
     "edit",
     "bash",
     "grep",
@@ -70,6 +71,6 @@ impl ModelTool for RemoteTool {
                 cancel,
             )
             .await?;
-        Ok(ModelToolOutput::new(output))
+        Ok(ModelToolOutput::with_images(output.output, output.images))
     }
 }

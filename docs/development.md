@@ -69,11 +69,15 @@ trait ModelTool {
 }
 ```
 
-Tool results are text. Direct tools do not inject binary or media content into
-model history. MCP keeps binary content as base64 text inside `code_exec`; it
-enters model history only if the script returns it. `code_exec` calls the same
-registry through internal dispatch, so a tool cannot behave differently in a
-script. MCP is registered but excluded from the direct model tool selection.
+Tool results are text plus optional images. A direct `read` returns a supported
+image as text plus an image content block; binary non-image content stays base64
+or a local file path. `code_exec` calls the same registry through internal
+dispatch, so a tool cannot behave differently in a script, but scripts cannot
+attach images. `write_binary(path, data)` saves base64 data to a workspace file;
+download an MCP image with `server.resources.get`, write it, then `read` the file
+to attach it. The runtime drops image blocks when the active model does not
+accept image input, and replay replaces stored tool-result images with a text
+placeholder. MCP is registered but excluded from the direct model tool selection.
 
 Each session freezes one `ToolCatalog` before registering `code_exec` and
 `tool_search`. The prompt's module index, signature lookups, generated JavaScript
@@ -112,7 +116,7 @@ the active model does not advertise image input.
   authorization.
 - `uat serve` refuses a non-loopback bind without `UAT_HTTP_TOKEN`.
 - ACP stdout carries only JSON-RPC; v1/v2 adapters share UAT sessions and never replace the runtime.
-- MCP calls return raw complete/input-required/task responses; scripts own retry, polling, and cancellation policy.
+- MCP calls return raw complete/input-required/task responses; `server.resources.get` returns normalized text, image, or binary parts. Scripts own retry, polling, and cancellation policy.
 
 ## Verification
 

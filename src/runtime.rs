@@ -7,12 +7,14 @@ use crate::model::{
     looks_like_cerebras_bodyless_overflow, looks_like_context_overflow, model_retry_delay,
     model_retry_policy, model_retry_reason,
 };
-use crate::plugin::ModelToolRegistry;
+use crate::plugin::{ModelToolImage, ModelToolRegistry};
 use crate::session::{ContextHint, EventKind, PendingInput, Session};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use rig::completion::{FinishReason, ToolDefinition, Usage};
-use rig::message::{AssistantContent, Message, Text, ToolCall, ToolResultContent, UserContent};
+use rig::message::{
+    AssistantContent, ImageMediaType, Message, Text, ToolCall, ToolResultContent, UserContent,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -1237,6 +1239,7 @@ impl AgentRuntime {
                             skipped.clone(),
                             "Error: tool call was not executed because the session was archived"
                                 .to_string(),
+                            Vec::new(),
                             true,
                         )
                         .await?;
@@ -1479,7 +1482,10 @@ impl AgentRuntime {
         backend: &dyn ModelBackend,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
     ) -> Result<ModelResponse> {
-        let request = self.build_model_request().await?;
+        let mut request = self.build_model_request().await?;
+        if !backend.accepts_image_input() {
+            strip_tool_result_images(&mut request.history);
+        }
         let (deltas, mut receiver) = mpsc::unbounded_channel();
         let completion = backend.complete(request, deltas);
         tokio::pin!(completion);
@@ -1563,7 +1569,7 @@ impl AgentRuntime {
     async fn execute_tool(
         &self,
         call: ToolCall,
-        _backend: &dyn ModelBackend,
+        backend: &dyn ModelBackend,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
     ) -> Result<(String, Option<TurnCancellation>, bool)> {
         let name = call.function.name.clone();
@@ -1606,18 +1612,25 @@ impl AgentRuntime {
             watcher_task.abort();
             outcome
         };
-        let (output, failed, stop_turn) = match result {
+        let (mut output, mut images, failed, stop_turn) = match result {
             Ok(output) => {
                 let stop_turn = output.stops_turn();
-                (output.into_text(), false, stop_turn)
+                let (output, images) = output.into_parts();
+                (output, images, false, stop_turn)
             }
             Err(error) => (
                 truncate_tool_output(format!("Error: {error:#}")),
+                Vec::new(),
                 true,
                 false,
             ),
         };
-        self.persist_tool_result(call, output, failed).await?;
+        if !images.is_empty() && !backend.accepts_image_input() {
+            output.push_str("\n[Image omitted: the active model does not accept image input.]\n");
+            images.clear();
+        }
+        self.persist_tool_result(call, output, images, failed)
+            .await?;
         self.refresh_context_estimate().await;
         Ok((String::new(), cancellation, stop_turn))
     }
@@ -1626,16 +1639,14 @@ impl AgentRuntime {
         &self,
         call: ToolCall,
         output: String,
+        images: Vec<ModelToolImage>,
         failed: bool,
     ) -> Result<()> {
         let name = call.function.name.clone();
         let call_id = call.id.to_string();
-        let result = UserContent::tool_result_for(
-            call.id,
-            call.provider,
-            name.clone(),
-            vec![ToolResultContent::Text(Text::new(output.clone()))],
-        );
+        let mut content = vec![ToolResultContent::Text(Text::new(output.clone()))];
+        content.extend(images.into_iter().filter_map(tool_image_content));
+        let result = UserContent::tool_result_for(call.id, call.provider, name.clone(), content);
         self.session
             .append_batch(vec![
                 EventKind::ToolResult {
@@ -1786,6 +1797,41 @@ fn truncate_tool_output(output: String) -> String {
         &output[..head],
         &output[tail_start..]
     )
+}
+
+fn strip_tool_result_images(history: &mut [Message]) {
+    for message in history {
+        let Message::User { content } = message else {
+            continue;
+        };
+        for item in content {
+            let UserContent::ToolResult(result) = item else {
+                continue;
+            };
+            for block in &mut result.content {
+                if matches!(block, ToolResultContent::Image(_)) {
+                    *block = ToolResultContent::Text(Text::new(
+                        "[Image omitted: the active model does not accept image input.]",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn tool_image_content(image: ModelToolImage) -> Option<ToolResultContent> {
+    let media_type = match image.mime_type.as_str() {
+        "image/jpeg" => ImageMediaType::JPEG,
+        "image/png" => ImageMediaType::PNG,
+        "image/gif" => ImageMediaType::GIF,
+        "image/webp" => ImageMediaType::WEBP,
+        _ => return None,
+    };
+    Some(ToolResultContent::image_base64(
+        image.data,
+        Some(media_type),
+        None,
+    ))
 }
 
 #[cfg(test)]

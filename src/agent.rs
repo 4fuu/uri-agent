@@ -843,6 +843,7 @@ impl AgentHost {
             &mut model_tools,
             self.inner.environment.clone(),
         ))?;
+        crate::builtins::register_hidden_tools(&mut model_tools, &self.inner.cwd)?;
         for name in WORKSPACE_TOOLS {
             if let Some(tool) = model_tools.tool(name) {
                 model_tools.replace(RemoteTool::new(

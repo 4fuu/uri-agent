@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod config;
 pub mod context_meter;
 pub mod execute;
+mod image_processing;
 pub mod model;
 pub mod oauth;
 pub mod plugin;
