@@ -16,7 +16,7 @@ JavaScript `code_exec`、持久笔记、语义搜索、MCP 模块，以及以文
 > [!NOTE]
 > 旧的 URI/protocol 实现保留在
 > [`legacy/uri-protocol`](https://github.com/4fuu/uri-agent/tree/legacy/uri-protocol)
-> 分支，最后版本为 `2026.1030.0`。
+> 分支，最后版本为 `2026.1030.0`。该版本是带终端界面的编码 Agent。
 
 ## 核心功能
 

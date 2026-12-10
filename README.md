@@ -17,7 +17,8 @@ callers own file and process composition.
 > [!NOTE]
 > The previous URI/protocol implementation is preserved on the
 > [`legacy/uri-protocol`](https://github.com/4fuu/uri-agent/tree/legacy/uri-protocol)
-> branch. Its last version is `2026.1030.0`.
+> branch. Its last version is `2026.1030.0`; that version was a coding agent
+> with a terminal UI.
 
 ## Features
 
