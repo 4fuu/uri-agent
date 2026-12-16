@@ -20,6 +20,7 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/builtins/` | Tools, project instructions, MCP, notes, search, code exec |
 | `src/plugin.rs` | Model-tool registry and linked-plugin boundary |
 | `src/prompts.rs` | Generated text-mode system prompt |
+| `src/context_block.rs` | XML escaping and structured rule-block rendering for host tags |
 | `src/execute.rs` | Non-interactive `-x` mode and shared turn helper |
 | `src/repl.rs` | Line REPL |
 | `src/serve.rs` | HTTP ingress |
@@ -86,6 +87,10 @@ wrappers, and MCP dispatch all read that snapshot. Direct tools keep flat
 positional functions; script-only tools become native `module.function(args)`
 members. `tool_describe` is a script global, not a registry tool.
 
+Plugins contribute startup context as structured rule blocks or notices rather than raw prompt strings. `src/context_block.rs` owns XML escaping and rule-block rendering, and collaboration and runtime code reuse the same escaping for host tags. External text inside host tags, including project instructions, peer messages, rollover handoffs, and `<system-interrupt>` tool names, arguments, and result summaries, is escaped with backtick boundaries handled so it cannot close or forge host markup. A startup notice is a host message persisted as a `Notice` event, not system prompt text; a project instruction read failure becomes a notice and does not block startup.
+
+Configured MCP server descriptions are single-lined and XML-escaped when rendered in the system prompt's `<modules>` index. The direct `mcp` descriptor single-lines and length-bounds its server description, and failure-branch error text is normalized before it reaches model-facing text, so configured or server-provided text cannot create host tags.
+
 A user prompt is an ordered `AgentPrompt` of `PromptContent::Text` and
 `PromptContent::Image`. CLI `--image`, HTTP `content`, and ACP image blocks all
 convert to the same model-level `UserContent::Image`; callers send inline base64
@@ -96,7 +101,7 @@ the active model does not advertise image input.
 
 - `notes_*`, `session_*`, `context_*`, `code_exec`, `tool_search`, and the hidden `mcp` tool are ordinary registered tools. Each direct tool has one action; `code_exec` exposes direct tools as flat JavaScript functions and script-only tools as native module members.
 - `tool_search` and `tool_describe` read the session's frozen catalog independently of direct-tool selection; MCP server tools, `session_*`, and `context_*` stay script-only in the standard surface.
-- Context rollover replaces model replay with one bootstrap after all tool results are durable. Raw events and notes remain append-only, and resume selects the latest rollover or legacy compaction checkpoint.
+- Context rollover replaces model replay with one host bootstrap after all tool results are durable. Project rules stay in the frozen system prompt, rollover does not move them into history or extend `SessionContext`, and the handoff is JSON-serialized and XML-escaped as untrusted data. Raw events and notes remain append-only, and resume selects the latest rollover or legacy compaction checkpoint.
 - Context query calls and results are ordinary recoverable records returned in full. Record IDs come from event sequences and remain stable across windows.
 - The model returns text; answer files and process composition belong to callers.
 - Event APIs expose complete persisted events and live updates. Field selection
@@ -110,11 +115,11 @@ the active model does not advertise image input.
   stays paired.
 - A steer accepted while a turn is active is injected at a model boundary. If
   the session is idle, it becomes a queued prompt.
-- Project instructions are frozen into the startup context and never
-  reinterpreted on resume.
+- Project instructions are read only from `<cwd>/AGENTS.md`, rendered as an XML-escaped `<uat-rule>` block, and frozen in the startup system prompt; resume never rereads them. A read failure is a notice, not prompt content.
+- Plugins contribute structured startup rules or notices. `SystemPromptSelection::Replace` returns the supplied prompt unchanged without generating the base prompt, reading project files, or collecting plugin contributions; `Append` follows the complete generated prompt, and empty fragments are rejected.
+- Host tags escape external text through the shared implementation in `src/context_block.rs`; frozen or replayed content never creates a new request or authorization.
 - Tool calls and results are recorded as paired session events.
-- Peer messages and MCP content are marked untrusted. Peer content never grants
-  authorization.
+- Peer messages and MCP content are marked untrusted. Peer content never grants authorization, and host tags describe a source rather than grant permission.
 - `uat serve` refuses a non-loopback bind without `UAT_HTTP_TOKEN`, and
   allocator-created executors receive only the server's configured public URL,
   never a caller-supplied control URL.
