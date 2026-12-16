@@ -30,11 +30,18 @@ sessions from that project.
 | `<project>/.agents/mcp.json` | Project MCP servers |
 | `<config>/mcp-oauth/` | OAuth credentials for remote MCP servers |
 | `<config>/models.json` | Custom provider and model definitions |
-| `<project>/AGENTS.md` | Project instructions, frozen into new sessions |
+| `<project>/AGENTS.md` | Project instructions, read once at startup and frozen as an escaped `<uat-rule>` block |
 
 `<config>` defaults to `~/.config/uat` on Linux and macOS. `UAT_CONFIG_DIR`
 overrides it. On Windows the conventional application config directory is used.
 The session database is stored in the same config directory.
+
+UAT reads project instructions only from `<cwd>/AGENTS.md`, without scanning
+parent directories or the home directory. A missing file contributes no rule
+block; a read failure becomes a startup notice instead of blocking the session
+or entering the system prompt. The content is XML-escaped inside the structured
+rule block, so markup cannot close or forge host tags. See
+[Context](context.md) for the frozen startup prompt and rule-block format.
 
 ## Settings
 
@@ -155,7 +162,12 @@ Global and project MCP files use the same shape:
 ```
 
 Project entries override global entries with the same name. A server requires a
-non-empty `description`. `enabled: false` disables it.
+non-empty `description`. `enabled: false` disables it. The description is
+model-facing text: UAT renders it on one line with XML escaping in the system
+prompt's `<modules>` index, and the direct `mcp` descriptor single-lines and
+length-bounds the server summary, so a configured description cannot forge host
+markup or add prompt structure. MCP failure text exposed to the model is
+normalized for the same reason.
 
 For stdio servers, `environment` maps a child-process variable to an Agent
 Environment name. Define values in `<config>/environment.json`:

@@ -66,18 +66,32 @@ input before reporting success.
 During a turn UAT streams model text and reasoning into session events, executes
 tool calls, records paired tool results, and finishes with `TurnFinished`.
 Repeated identical tool-call batches are interrupted with a redirect after five
-occurrences. Cancellation waits for the interrupted turn's durable terminal
+occurrences. The host escapes the tool name, arguments, and result summary in
+that `<system-interrupt>` message so summarized content cannot break the host
+wrapper. Cancellation waits for the interrupted turn's durable terminal
 boundary.
 
 ## Context
 
-The startup context is frozen when the session is created. Project
-`AGENTS.md` is wrapped into the system prompt. The conversation history,
-tool schemas, and system prompt are measured together. Near the model context
-limit, UAT rolls over to a fresh window instead of summarizing old turns. The
-new window starts with one host bootstrap; notes and raw events remain in
-SQLite, and the model recovers exact details through the script-only `context`
-module. See [Context](context.md) for query signatures, anchors, and pagination.
+The startup context is frozen in the session's `session_context` event before
+the first model request. The generated system prompt contains the base identity,
+tool and module indexes, tool usage and operating rules, the fixed "How to read
+your input" meta prompt, and structured rule blocks contributed by plugins,
+including a project `AGENTS.md` rendered as an XML-escaped `<uat-rule>` block.
+Resume reuses the frozen prompt and does not reread `AGENTS.md`; `Replace` skips
+prompt generation and project instructions, while `Append` follows the complete
+generated prompt. See [Context](context.md) for prompt ordering, escaping
+boundaries, and custom prompt selection. The conversation history, tool schemas,
+and system prompt are measured together.
+
+Near the model context limit, UAT rolls over to a fresh window instead of
+summarizing old turns. The new window starts with one host bootstrap; project
+instructions stay in the frozen system prompt and are not moved into history.
+The optional handoff is serialized as JSON, XML-escaped inside `<handoff-json>`,
+and treated as untrusted reference data; the `<context-rollover>` bootstrap is a
+host message, not a user request. Notes and raw events remain in SQLite, and the
+model recovers exact details through the script-only `context` module. See
+[Context](context.md) for query signatures, anchors, and pagination.
 
 Host reminders appear at 15%, 30%, and 50% for notes, then at 60%, 70%, and 80%
 for voluntary rollover. A final reminder precedes automatic rollover near the
