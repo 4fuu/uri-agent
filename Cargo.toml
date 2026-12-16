@@ -1,6 +1,6 @@
 [package]
 name = "uat"
-version = "2026.1210.1"
+version = "2026.1216.0"
 edition = "2024"
 publish = false
 autobins = false
