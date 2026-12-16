@@ -201,8 +201,9 @@ text, so scripts can filter or combine results before printing them.
 - `context.rollover({ handoff? })` requests a fresh window after all tool results
   in the current response are durable. It returns `requested`, the current and
   next window IDs, and the durability condition. The handoff is limited to
-  4,096 estimated tokens, serialized as JSON, and XML-escaped inside the host
-  bootstrap's `<handoff-json>` element as untrusted reference data; the
+  4,096 estimated tokens, measured on the final JSON-serialized and XML-escaped
+  text inside `<handoff-json>`, and an over-limit handoff is rejected before it
+  is enqueued. The serialized handoff is untrusted reference data; the
   `<context-rollover>` bootstrap is a host message, not a user request.
 - `context.index()` reports the private semantic history index.
   `context.reindex()` rebuilds it from recoverable records.
@@ -249,9 +250,11 @@ when the session's direct-tool selection hides them, so the system prompt,
 same callable surface. The system prompt's `<modules>` index renders module
 descriptions, including MCP server descriptions, on one line with XML escaping;
 the direct `mcp` descriptor single-lines and length-bounds its server
-description, and MCP failure text exposed to the model is normalized so
-configured or server-provided text cannot forge host markup. MCP server tools
-appear as native calls such as `github.search_issues({ query: "crash" })`;
+description, and catalog MCP failure text is single-lined and length-limited.
+Configured MCP server names are length-validated at configuration entry. These
+bounds apply to those structured fields; `tool_search` and `tool_describe`
+results remain untrusted tool output, not system prompt structure. MCP server
+tools appear as native calls such as `github.search_issues({ query: "crash" })`;
 original MCP names remain accepted by lookup even when punctuation is normalized
 to underscores in JavaScript. Direct calls and the `code_exec` global
 `tool_search(query)` return the same text.

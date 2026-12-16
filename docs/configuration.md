@@ -162,12 +162,13 @@ Global and project MCP files use the same shape:
 ```
 
 Project entries override global entries with the same name. A server requires a
-non-empty `description`. `enabled: false` disables it. The description is
-model-facing text: UAT renders it on one line with XML escaping in the system
-prompt's `<modules>` index, and the direct `mcp` descriptor single-lines and
-length-bounds the server summary, so a configured description cannot forge host
-markup or add prompt structure. MCP failure text exposed to the model is
-normalized for the same reason.
+non-empty `description`. `enabled: false` disables it. Server names are
+validated at MCP configuration entry and limited to 100 characters. The
+description is model-facing: the system prompt's `<modules>` index renders module
+descriptions on one line with XML escaping, and the direct `mcp` descriptor
+single-lines and length-bounds its server summary. In the catalog, MCP failure
+text is single-lined and length-limited. These field-level bounds do not make
+other tool output trusted.
 
 For stdio servers, `environment` maps a child-process variable to an Agent
 Environment name. Define values in `<config>/environment.json`:
