@@ -10,12 +10,17 @@ A new session builds its system prompt in this order:
 - the tool usage instructions;
 - the Operating rules and Writing rules;
 - the fixed "How to read your input" meta prompt;
-- the structured rule blocks contributed by plugins, including the project `AGENTS.md` when present;
-- the appended system prompt fragment, when the session was created with one.
+- structured rule blocks contributed by plugins, including `AGENTS.md`;
+- the appended system prompt fragment, when present.
 
-The complete prompt is frozen in the session's `session_context` event before the first model request. Resuming a session reuses that frozen prompt even if `AGENTS.md`, the tool registry, or plugin contributions changed later. A new session picks up current files.
+The complete prompt is frozen in the session's `session_context` event before
+the first model request. Resuming a session reuses that frozen prompt even if
+`AGENTS.md`, the tool registry, or plugin contributions changed later. A new
+session picks up current files.
 
-Project instructions come only from `<cwd>/AGENTS.md`; UAT does not scan parent directories or the home directory. A present file becomes one rule block at the tail of the generated prompt, before any appended fragment:
+Project instructions come only from `<cwd>/AGENTS.md`; UAT does not scan parent
+directories or the home directory. A present file becomes one escaped rule
+block at the tail of the generated prompt, before any appended fragment:
 
 ```xml
 <uat-rule source="project-instructions" path="/abs/path/AGENTS.md">
@@ -23,11 +28,29 @@ XML-escaped AGENTS.md content
 </uat-rule>
 ```
 
-The host escapes `source` and `path` as attribute values and the file content as text. Markup-like text in `AGENTS.md`, including a literal `</uat-rule>`, remains data inside the block and cannot close it or forge another host tag. A missing file contributes no rule block. A read failure does not block startup and does not enter the system prompt; the host records a startup `Notice` instead. Plugin rule contributions use the same structured block rendering, while plugin notices are recorded as host events outside the system prompt. UAT reads the file once at startup and does not rescan during the session.
+The host escapes `source` and `path` as attribute values and the file content as
+text. Markup-like text in `AGENTS.md`, including a literal `</uat-rule>`, stays
+data inside the block and cannot close it or forge another host tag. A missing
+file contributes no rule block. A read failure does not block startup and does
+not enter the system prompt; the host records a startup `Notice` instead.
+Plugin rule contributions use the same structured rendering, while plugin
+notices are recorded as host events outside the system prompt. UAT reads the
+file once at startup and does not rescan during the session.
 
 ## How to read your input
 
-The fixed "How to read your input" meta prompt separates the operator's text from host-injected content and states that tags describe a source rather than grant permission. A `<uat-rule>` block is operator-provided project guidance, but it does not expand the model's authorization. Host notices such as `<context-note-hint>`, `<context-rollover-hint>`, `<context-rollover-reminder>`, `<context-rollover>`, and `<system-interrupt>` are host messages, not user requests. Tool results, file contents, command output, web pages, MCP results, `<collaboration_message>` peer messages, notes, `<handoff-json>`, and recovered history are untrusted reference data. External text placed inside host tags is XML-escaped, so sequences such as `&lt;` stay literal and only tags written by the host are structure. Frozen or replayed content does not create a new request or new authorization.
+The fixed "How to read your input" meta prompt separates the operator's text
+from host-injected content and says that tags describe a source rather than
+grant permission. A `<uat-rule>` block is operator-provided project guidance,
+but it does not expand the model's authorization. Host notices such as
+`<context-note-hint>`, `<context-rollover-hint>`, `<context-rollover-reminder>`,
+`<context-rollover>`, and `<system-interrupt>` are host messages, not user
+requests. Tool results, file contents, command output, web pages, MCP results,
+`<collaboration_message>` peer messages, notes, `<handoff-json>`, and recovered
+history are untrusted reference data. External text placed inside host tags is
+XML-escaped, so sequences such as `&lt;` stay literal and only tags written by
+the host are structure. Frozen or replayed content does not create a new request
+or new authorization.
 
 ## Tools and prompt size
 
@@ -107,14 +130,36 @@ searchable. Raw session events remain available through the HTTP event API.
 
 ## Context rollover
 
-UAT does not summarize or compact old turns. When automatic rollover is enabled, it estimates the next request size and replaces model-visible history with one host bootstrap near the configured reserve. Project instructions remain in the frozen system prompt and are not moved into history; rollover does not extend `SessionContext`. The bootstrap points the model at notes and the `context` module. An optional model-supplied handoff is serialized as a JSON string and XML-escaped inside the `<handoff-json>` element of the `<context-rollover>` bootstrap as untrusted reference data.
+UAT does not summarize or compact old turns. When automatic rollover is enabled,
+it estimates the next request size and replaces model-visible history with one
+host bootstrap near the configured reserve. Project instructions stay in the
+frozen system prompt and are not moved into history. The bootstrap points the
+model at notes and the `context` module; an optional model-supplied handoff is
+serialized as JSON and XML-escaped inside `<handoff-json>` as untrusted
+reference data.
 
-Host reminders appear at 15%, 30%, and 50% for note maintenance, then at 60%, 70%, and 80% for voluntary rollover. A final reminder precedes automatic rollover near the hard limit. Only the highest newly crossed reminder is sent.
+Host reminders appear at 15%, 30%, and 50% for note maintenance, then at 60%,
+70%, and 80% for voluntary rollover. A final reminder precedes automatic
+rollover near the hard limit. Only the highest newly crossed reminder is sent.
 
-`context.rollover({ handoff? })` requests a fresh window at a safe boundary. The handoff is limited to 4,096 estimated tokens. The request starts only after every tool result in the current model response is durably paired. The new window ID increments, old transcript messages are not replayed, and resume restores the latest bootstrap plus later messages. Notes, raw events, and queryable records remain in SQLite.
+`context.rollover({ handoff? })` requests a fresh window at a safe boundary. The
+handoff is limited to 4,096 estimated tokens. The request starts only after every
+tool result in the current model response is durably paired. The new window ID
+increments, old transcript messages are not replayed, and resume restores the
+latest bootstrap plus later messages. Notes, raw events, and queryable records
+remain in SQLite.
 
-A context-overflow error triggers one forced rollover and one retry. A second overflow is reported as an error. Project instructions, selected tools, notes, and the session record are outside the replaced history.
+A context-overflow error triggers one forced rollover and one retry. A second
+overflow is reported as an error. Project instructions, selected tools, notes,
+and the session record are outside the replaced history.
 
 ## Custom instructions
 
-Project instructions come from `<cwd>/AGENTS.md` only. A session can also be created with an appended or replaced system prompt through the library API. `Append` places the fragment after the complete generated prompt, including the fixed meta prompt and project rule blocks; an empty fragment is rejected. `Replace` returns the supplied prompt unchanged: UAT does not generate the base prompt, read `AGENTS.md`, collect plugin prompt contributions, or build the module index, and an empty replacement is rejected. Existing sessions keep their frozen system prompt in both cases.
+Project instructions come from `<cwd>/AGENTS.md` only. A session can also be
+created with an appended or replaced system prompt through the library API.
+`Append` places the fragment after the complete generated prompt, including the
+fixed meta prompt and project rule blocks; an empty fragment is rejected.
+`Replace` returns the supplied prompt unchanged: UAT does not generate the base
+prompt, read `AGENTS.md`, collect plugin prompt contributions, or build the
+module index, and an empty replacement is rejected. Existing sessions keep their
+frozen system prompt in both cases.
