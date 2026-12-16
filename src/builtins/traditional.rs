@@ -1145,7 +1145,7 @@ impl ModelTool for ContextTool {
                 "types": context_types_property()
             }),
             ContextOperation::Rollover => json!({
-                "handoff": {"type": "string", "description": "Optional untrusted handoff, at most 4096 estimated tokens."}
+                "handoff": {"type": "string", "description": "Optional untrusted handoff, at most 4096 estimated tokens after JSON serialization and XML escaping."}
             }),
         };
         let required = match self.op {
