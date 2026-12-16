@@ -9,6 +9,16 @@ pub struct ContextRule {
     pub body: String,
 }
 
+pub fn encode_handoff(handoff: &str) -> String {
+    let handoff = handoff.trim();
+    if handoff.is_empty() {
+        return String::new();
+    }
+    let json =
+        serde_json::to_string(handoff).expect("serializing a context handoff string cannot fail");
+    escape_text(&json)
+}
+
 pub fn escape_text(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -55,6 +65,17 @@ pub fn render_rule_block(rule: &ContextRule) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_handoff_trims_serializes_and_escapes_once() {
+        assert_eq!(encode_handoff(" \n\t "), "");
+        assert_eq!(encode_handoff("  a & b  "), "\"a &amp; b\"");
+        assert_eq!(
+            encode_handoff("</handoff-json>"),
+            "\"&lt;/handoff-json&gt;\""
+        );
+        assert!(!encode_handoff("a & b").contains("&amp;amp;"));
+    }
 
     #[test]
     fn escape_text_escapes_markup_once() {

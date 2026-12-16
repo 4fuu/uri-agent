@@ -14,7 +14,7 @@ use crate::plugin::{
 };
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use config::EffectiveServer;
+use config::{EffectiveServer, MCP_SERVER_NAME_MAX_CHARS};
 use runtime::McpRuntime;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,7 +49,6 @@ struct McpArguments {
     raw: Option<bool>,
 }
 
-const MCP_SERVER_NAME_MAX_CHARS: usize = 100;
 const MCP_SERVER_DESCRIPTION_MAX_CHARS: usize = 200;
 const MCP_ERROR_MAX_CHARS: usize = 200;
 
@@ -1065,6 +1064,13 @@ mod tests {
         );
         assert!(!descriptor.description.contains("</modules>"));
         assert!(!descriptor.description.contains(&"x".repeat(300)));
+        let long_name = mcp_tool_descriptor(&[("n".repeat(500), "desc".to_string())]);
+        assert!(
+            long_name
+                .description
+                .contains(&format!("{}…", "n".repeat(100)))
+        );
+        assert!(!long_name.description.contains(&"n".repeat(101)));
     }
 
     #[test]
@@ -1125,6 +1131,58 @@ mod tests {
         assert!(entry.description.starts_with("MCP server is unavailable:"));
         assert!(!entry.description.contains('\n'));
         assert!(entry.description.chars().count() < 400);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn overly_long_mcp_server_name_stays_out_of_catalog_and_prompt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let config = temporary.path().join("config");
+        let project = temporary.path().join("project");
+        tokio::fs::create_dir_all(&config).await.unwrap();
+        tokio::fs::create_dir_all(project.join(".agents"))
+            .await
+            .unwrap();
+        let long_name = "a".repeat(50_000);
+        let servers = serde_json::Map::from_iter([(
+            long_name.clone(),
+            json!({
+                "description": "Valid description",
+                "transport": "stdio",
+                "command": "uat-missing-command-for-test"
+            }),
+        )]);
+        tokio::fs::write(
+            project.join(PROJECT_CONFIG),
+            json!({"servers": servers}).to_string(),
+        )
+        .await
+        .unwrap();
+        let environment = Arc::new(
+            crate::config::AgentEnvironment::load(&config)
+                .await
+                .unwrap(),
+        );
+        let store = McpConfigStore::new(&project, &config);
+        let runtime = Arc::new(McpRuntime::new(store, PluginEnvironment::new(environment)));
+        let entries = runtime.catalog_entries().await.unwrap();
+        assert!(entries.iter().all(|entry| entry.module != long_name));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.module.chars().count() <= MCP_SERVER_NAME_MAX_CHARS)
+        );
+        let modules = crate::plugin::ToolCatalog::new(entries)
+            .script_modules()
+            .into_iter()
+            .map(|module| crate::prompts::PromptModule {
+                name: module.name,
+                description: module.description,
+            })
+            .collect::<Vec<_>>();
+        let prompt = crate::prompts::simple_system_prompt(&[], &modules, &[]);
+        assert!(!prompt.contains(&long_name));
+        assert!(!prompt.contains(&"a".repeat(200)));
         runtime.shutdown().await;
     }
 }

@@ -12,6 +12,20 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const PROJECT_CONFIG: &str = ".agents/mcp.json";
 pub(crate) const GLOBAL_CONFIG: &str = "mcp.json";
+pub(super) const MCP_SERVER_NAME_MAX_CHARS: usize = 100;
+
+fn validate_server_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        bail!("MCP server name cannot be empty");
+    }
+    if name.chars().count() > MCP_SERVER_NAME_MAX_CHARS {
+        bail!(
+            "MCP server name cannot exceed {} characters",
+            MCP_SERVER_NAME_MAX_CHARS
+        );
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct McpServerConfig {
     pub(super) description: String,
@@ -57,9 +71,7 @@ pub(super) enum McpTransportConfig {
 
 impl McpServerConfig {
     pub(super) fn validate(&self, name: &str) -> Result<()> {
-        if name.trim().is_empty() {
-            bail!("MCP server name cannot be empty");
-        }
+        validate_server_name(name)?;
         if self.description.trim().is_empty() {
             bail!("MCP server {name:?} requires a description");
         }
@@ -122,9 +134,7 @@ impl McpServerConfig {
     }
 
     pub(super) fn validate_session(&self, name: &str) -> Result<()> {
-        if name.trim().is_empty() {
-            bail!("MCP server name cannot be empty");
-        }
+        validate_server_name(name)?;
         if self.oauth.is_some()
             && !matches!(self.transport, McpTransportConfig::StreamableHttp { .. })
         {
@@ -243,9 +253,7 @@ impl McpConfigStore {
         name: &str,
         config: Value,
     ) -> Result<()> {
-        if name.trim().is_empty() {
-            bail!("MCP server name cannot be empty");
-        }
+        validate_server_name(name)?;
         let parsed: McpServerConfig = serde_json::from_value(config.clone())
             .with_context(|| format!("invalid MCP server configuration for {name:?}"))?;
         parsed.validate(name)?;
@@ -504,4 +512,74 @@ fn template_references_environment(template: &str) -> bool {
     template
         .find("${")
         .is_some_and(|start| template[start + 2..].find('}').is_some_and(|end| end > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn long_server_names_are_rejected_in_both_validation_modes() {
+        let long = "a".repeat(MCP_SERVER_NAME_MAX_CHARS + 1);
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "description": "Test server",
+            "transport": "stdio",
+            "command": "test-server"
+        }))
+        .unwrap();
+        assert!(
+            config
+                .validate(&long)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot exceed")
+        );
+        assert!(
+            config
+                .validate_session(&long)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot exceed")
+        );
+        let raw = json!({
+            "description": "Test server",
+            "transport": "stdio",
+            "command": "test-server"
+        });
+        for value_mode in [McpValueMode::EnvironmentReferences, McpValueMode::Literal] {
+            let server = EffectiveServer {
+                name: long.clone(),
+                raw: raw.clone(),
+                value_mode,
+            };
+            let error = server.parse().unwrap_err();
+            assert!(format!("{error:#}").contains("cannot exceed"));
+        }
+        let boundary = "a".repeat(MCP_SERVER_NAME_MAX_CHARS);
+        config.validate(&boundary).unwrap();
+        config.validate_session(&boundary).unwrap();
+    }
+
+    #[tokio::test]
+    async fn long_server_names_are_rejected_when_saving_configuration() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = McpConfigStore::new(
+            &temporary.path().join("project"),
+            &temporary.path().join("config"),
+        );
+        let long = "a".repeat(MCP_SERVER_NAME_MAX_CHARS + 1);
+        let config = json!({
+            "description": "Test server",
+            "transport": "stdio",
+            "command": "test-server"
+        });
+        for scope in [ConfigScope::Project, ConfigScope::Global] {
+            let error = store
+                .set_server(scope, &long, config.clone())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("cannot exceed"));
+        }
+    }
 }

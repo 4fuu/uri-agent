@@ -6,6 +6,7 @@ use crate::builtins::history::{
     ConversationRecord, RecordType, RecordTypes, WindowRange, conversation_records,
     parse_record_id, record_id, records_around, validate_anchor, window_ranges,
 };
+use crate::context_block::encode_handoff;
 use crate::context_meter::{self, ContextAccuracy, ContextUsage};
 use crate::retrieval::{
     ConversationDocument, CorpusCatalog, IndexSpec, IndexState, LiveCorpus, SearchFilter,
@@ -138,7 +139,8 @@ impl ContextState {
         if !self.inner.rollover_enabled.load(Ordering::Acquire) {
             bail!("context rollover is disabled");
         }
-        if context_meter::estimate_text_tokens(handoff) > context_meter::MAX_HANDOFF_TOKENS {
+        let handoff = encode_handoff(handoff);
+        if context_meter::estimate_text_tokens(&handoff) > context_meter::MAX_HANDOFF_TOKENS {
             bail!(
                 "context rollover handoff exceeds {} estimated tokens",
                 context_meter::MAX_HANDOFF_TOKENS
@@ -148,7 +150,7 @@ impl ContextState {
         if pending.is_some() {
             bail!("a context rollover is already requested");
         }
-        *pending = Some(handoff.to_string());
+        *pending = Some(handoff);
         Ok("Context rollover requested. It will start after all tool results from this response are durably recorded.".to_string())
     }
 
@@ -1630,9 +1632,10 @@ mod tests {
                 .unwrap()
                 .contains("durably recorded")
         );
+        let expected = crate::context_block::encode_handoff("continue");
         assert_eq!(
             state.take_rollover_request().await.as_deref(),
-            Some("continue")
+            Some(expected.as_str())
         );
         assert!(state.take_rollover_request().await.is_none());
         assert!(
@@ -1640,6 +1643,45 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn rollover_handoff_budget_uses_the_encoded_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = Session::open_at(
+            directory.path().join("sessions.db"),
+            Some("rollover-budget"),
+            directory.path(),
+            "test",
+            "model",
+            crate::session::SessionContext {
+                system_prompt: "system".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let state = ContextState::new(session);
+
+        let error = state
+            .request_rollover(&"&".repeat(14_336))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds"));
+        assert!(state.take_rollover_request().await.is_none());
+        assert!(state.request_rollover(&"&".repeat(2_867)).await.is_err());
+
+        let accepted = "  a & b  ";
+        state.request_rollover(accepted).await.unwrap();
+        let pending = state.take_rollover_request().await.unwrap();
+        assert_eq!(pending, "\"a &amp; b\"");
+        assert_eq!(pending, crate::context_block::encode_handoff(accepted));
+        assert!(!pending.contains("&amp;amp;"));
+
+        state.request_rollover(" \n").await.unwrap();
+        assert_eq!(state.take_rollover_request().await.unwrap(), "");
+
+        state.request_rollover(&"&".repeat(2_866)).await.unwrap();
+        assert!(state.take_rollover_request().await.is_some());
     }
 
     #[test]
