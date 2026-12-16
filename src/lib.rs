@@ -5,6 +5,7 @@ pub mod auth;
 pub mod builtins;
 pub mod catalog;
 pub mod config;
+pub mod context_block;
 pub mod context_meter;
 pub mod execute;
 mod image_processing;

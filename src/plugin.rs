@@ -4,6 +4,7 @@
 //! silently.
 
 use crate::config::AgentEnvironment;
+use crate::context_block::ContextRule;
 use crate::tool_download::BinaryDownloader;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -708,6 +709,12 @@ impl<'a> PluginHost<'a> {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StartupContribution {
+    Rule(ContextRule),
+    Notice(String),
+}
+
 #[async_trait]
 pub trait Plugin: Send + Sync {
     fn model_tool_descriptors(&self) -> Vec<ModelToolDescriptor> {
@@ -718,11 +725,7 @@ pub trait Plugin: Send + Sync {
         Ok(())
     }
 
-    fn system_prompt_fragments(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn startup_notices(&self) -> Vec<String> {
+    fn startup_contributions(&self) -> Vec<StartupContribution> {
         Vec::new()
     }
 
@@ -764,18 +767,10 @@ impl PluginRegistry {
         Ok(descriptors)
     }
 
-    pub fn system_prompt_fragments(&self) -> Result<Vec<String>> {
-        Ok(self
-            .plugins
-            .iter()
-            .flat_map(|plugin| plugin.system_prompt_fragments())
-            .collect())
-    }
-
-    pub fn startup_notices(&self) -> Vec<String> {
+    pub fn startup_contributions(&self) -> Vec<StartupContribution> {
         self.plugins
             .iter()
-            .flat_map(|plugin| plugin.startup_notices())
+            .flat_map(|plugin| plugin.startup_contributions())
             .collect()
     }
 

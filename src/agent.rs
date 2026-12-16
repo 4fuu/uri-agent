@@ -7,7 +7,9 @@ use crate::catalog::ThinkingLevel;
 use crate::config::AgentEnvironment;
 use crate::config::ConfigManager;
 use crate::model::configured_backend;
-use crate::plugin::{ModelToolRegistry, PluginHost, PluginRegistry, ToolCatalog};
+use crate::plugin::{
+    ModelToolRegistry, PluginHost, PluginRegistry, StartupContribution, ToolCatalog,
+};
 use crate::prompts::{PromptEntry, PromptModule};
 use crate::remote::ControlPlane;
 use crate::remote::tools::{RemoteTool, WORKSPACE_TOOLS};
@@ -854,7 +856,6 @@ impl AgentHost {
             self.inner.manager.directory(),
             &options.extra_mcp,
         );
-        let startup_notices = plugins.startup_notices();
         let active = self
             .inner
             .manager
@@ -931,7 +932,7 @@ impl AgentHost {
         code_exec.bind(Arc::downgrade(&model_tools));
         let plugins = Arc::new(plugins);
 
-        let mut startup_notices = startup_notices;
+        let mut startup_notices = Vec::new();
         startup_notices.extend(self.inner.catalog.warnings().await);
         let (backend, limits, configuration_warning) = resolve_session_backend(
             &active,
@@ -988,7 +989,27 @@ struct AgentInitializer {
 }
 
 impl AgentInitializer {
-    fn render_prompt(&self, spec: &AgentSpec) -> Result<String> {
+    fn render_prompt(&self, spec: &AgentSpec) -> Result<(String, Vec<String>)> {
+        match &spec.system_prompt {
+            SystemPromptSelection::Replace(prompt) => {
+                if prompt.trim().is_empty() {
+                    anyhow::bail!("replacement system prompt cannot be empty");
+                }
+                return Ok((prompt.clone(), Vec::new()));
+            }
+            SystemPromptSelection::Append(fragment) if fragment.trim().is_empty() => {
+                anyhow::bail!("system prompt append cannot be empty");
+            }
+            _ => {}
+        }
+        let mut rules = Vec::new();
+        let mut notices = Vec::new();
+        for contribution in self.plugins.startup_contributions() {
+            match contribution {
+                StartupContribution::Rule(rule) => rules.push(rule),
+                StartupContribution::Notice(notice) => notices.push(notice),
+            }
+        }
         let tools = self
             .model_tools
             .descriptors_for(capability_names(&spec.tools))?
@@ -1007,22 +1028,13 @@ impl AgentInitializer {
                 description: module.description,
             })
             .collect::<Vec<_>>();
-        let fragments = self.plugins.system_prompt_fragments()?;
-        let generated = crate::prompts::simple_system_prompt(&tools, &modules, &fragments);
+        let generated = crate::prompts::simple_system_prompt(&tools, &modules, &rules);
         match &spec.system_prompt {
-            SystemPromptSelection::Inherit => Ok(generated),
+            SystemPromptSelection::Inherit => Ok((generated, notices)),
             SystemPromptSelection::Append(fragment) => {
-                if fragment.trim().is_empty() {
-                    anyhow::bail!("system prompt append cannot be empty");
-                }
-                Ok(format!("{generated}\n\n{fragment}"))
+                Ok((format!("{generated}\n\n{fragment}"), notices))
             }
-            SystemPromptSelection::Replace(prompt) => {
-                if prompt.trim().is_empty() {
-                    anyhow::bail!("replacement system prompt cannot be empty");
-                }
-                Ok(prompt.clone())
-            }
+            SystemPromptSelection::Replace(_) => unreachable!("replacement prompt returns early"),
         }
     }
 }
@@ -1034,24 +1046,31 @@ impl RuntimeInitializer for AgentInitializer {
         let spec = self.session.spec().await;
         self.model_tools.select(capability_names(&spec.tools))?;
         let prompt = if new_session {
-            let prompt = self.render_prompt(&spec)?;
+            let (prompt, plugin_notices) = self.render_prompt(&spec)?;
             self.session
                 .initialize_context(SessionContext {
                     system_prompt: prompt.clone(),
                 })
                 .await?;
+            let notices = plugin_notices
+                .into_iter()
+                .chain(self.startup_notices.clone());
+            for text in notices {
+                self.session.append(EventKind::Notice { text }).await?;
+            }
             prompt
         } else {
-            self.session.context().await.system_prompt
+            let prompt = self.session.context().await.system_prompt;
+            for text in self.startup_notices.clone() {
+                self.session.append(EventKind::Notice { text }).await?;
+            }
+            prompt
         };
-        for text in self.startup_notices.clone() {
-            self.session.append(EventKind::Notice { text }).await?;
-        }
         Ok(prompt)
     }
 
     async fn render_system_prompt(&self, spec: &AgentSpec) -> Result<Option<String>> {
-        Ok(Some(self.render_prompt(spec)?))
+        Ok(Some(self.render_prompt(spec)?.0))
     }
 }
 
@@ -1059,7 +1078,56 @@ impl RuntimeInitializer for AgentInitializer {
 mod tests {
     use super::*;
     use crate::catalog::ThinkingLevel;
+    use crate::context_block::{ContextRule, PROJECT_INSTRUCTIONS_SOURCE};
+    use crate::plugin::Plugin;
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingPlugin {
+        calls: Arc<AtomicUsize>,
+        rule: Option<ContextRule>,
+        notice: Option<String>,
+    }
+
+    impl Plugin for CountingPlugin {
+        fn startup_contributions(&self) -> Vec<StartupContribution> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut contributions = Vec::new();
+            if let Some(rule) = &self.rule {
+                contributions.push(StartupContribution::Rule(rule.clone()));
+            }
+            if let Some(notice) = &self.notice {
+                contributions.push(StartupContribution::Notice(notice.clone()));
+            }
+            contributions
+        }
+    }
+
+    async fn deferred_test_session(directory: &Path, id: &str) -> Session {
+        Session::open_at_deferred(
+            directory.join("sessions.db"),
+            Some(id),
+            directory,
+            "provider",
+            "model",
+        )
+        .await
+        .unwrap()
+    }
+
+    fn test_initializer(
+        session: Session,
+        plugins: PluginRegistry,
+        startup_notices: Vec<String>,
+    ) -> AgentInitializer {
+        AgentInitializer {
+            session,
+            plugins: Arc::new(plugins),
+            model_tools: Arc::new(ModelToolRegistry::new()),
+            catalog: Arc::new(ToolCatalog::default()),
+            startup_notices,
+        }
+    }
 
     fn spec() -> AgentSpec {
         AgentSpec::root(
@@ -1121,5 +1189,185 @@ mod tests {
         ]);
         assert_eq!(mixed.text, "inspect");
         assert_eq!(mixed.content.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn replace_prompt_returns_verbatim_without_reading_project_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_directory = directory.path().join("config");
+        std::fs::create_dir_all(&config_directory).unwrap();
+        std::fs::create_dir(directory.path().join("AGENTS.md")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut plugins = crate::builtins::plugins_with_mcp(
+            directory.path(),
+            &config_directory,
+            &Default::default(),
+        );
+        plugins.add(CountingPlugin {
+            calls: calls.clone(),
+            rule: Some(ContextRule {
+                source: PROJECT_INSTRUCTIONS_SOURCE.to_string(),
+                path: None,
+                body: "rule".to_string(),
+            }),
+            notice: Some("notice".to_string()),
+        });
+        let session = deferred_test_session(directory.path(), "replace").await;
+        let initializer = test_initializer(session, plugins, Vec::new());
+
+        let (prompt, notices) = initializer
+            .render_prompt(&spec().replace_system_prompt("exact replacement"))
+            .unwrap();
+        assert_eq!(prompt, "exact replacement");
+        assert!(notices.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        assert!(
+            initializer
+                .render_prompt(&spec().replace_system_prompt(" \n"))
+                .is_err()
+        );
+        assert!(
+            initializer
+                .render_prompt(&spec().append_system_prompt(" \n"))
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn append_prompt_follows_generated_rules_and_inherit_includes_guidance() {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut plugins = PluginRegistry::new();
+        plugins.add(CountingPlugin {
+            calls: calls.clone(),
+            rule: Some(ContextRule {
+                source: "test".to_string(),
+                path: Some("/work/rule.md".to_string()),
+                body: "Body".to_string(),
+            }),
+            notice: None,
+        });
+        let session = deferred_test_session(directory.path(), "append").await;
+        let initializer = test_initializer(session, plugins, Vec::new());
+
+        let (appended, notices) = initializer
+            .render_prompt(&spec().append_system_prompt("Operator fragment."))
+            .unwrap();
+        assert!(notices.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(appended.contains("How to read your input:"));
+        assert!(
+            appended
+                .contains("<uat-rule source=\"test\" path=\"/work/rule.md\">\nBody\n</uat-rule>")
+        );
+        assert!(appended.ends_with("Operator fragment."));
+        assert!(
+            appended.find("</uat-rule>").unwrap() < appended.find("Operator fragment.").unwrap()
+        );
+
+        let (inherited, _) = initializer.render_prompt(&spec()).unwrap();
+        assert!(inherited.contains("How to read your input:"));
+        assert!(inherited.contains("<uat-rule source=\"test\" path=\"/work/rule.md\">"));
+        assert!(!inherited.contains("Operator fragment."));
+    }
+
+    #[tokio::test]
+    async fn new_session_collects_contributions_once_and_emits_notices() {
+        let directory = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut plugins = PluginRegistry::new();
+        plugins.add(CountingPlugin {
+            calls: calls.clone(),
+            rule: Some(ContextRule {
+                source: "test".to_string(),
+                path: None,
+                body: "Frozen rule".to_string(),
+            }),
+            notice: Some("plugin notice".to_string()),
+        });
+        let session = deferred_test_session(directory.path(), "initialize").await;
+        let initializer =
+            test_initializer(session.clone(), plugins, vec!["startup notice".to_string()]);
+        let prompt = initializer.initialize().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(prompt.contains("Frozen rule"));
+        assert_eq!(session.context().await.system_prompt, prompt);
+        let notices = session
+            .snapshot()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Notice { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notices, ["plugin notice", "startup notice"]);
+    }
+
+    #[tokio::test]
+    async fn resumed_session_reuses_frozen_prompt_without_contributions() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("sessions.db");
+        let first = Session::open_at_deferred(
+            database.clone(),
+            Some("resumed"),
+            directory.path(),
+            "provider",
+            "model",
+        )
+        .await
+        .unwrap();
+        let frozen = test_initializer(first.clone(), PluginRegistry::new(), Vec::new())
+            .initialize()
+            .await
+            .unwrap();
+        assert!(frozen.contains("How to read your input:"));
+        first.persist().await.unwrap();
+        drop(first);
+
+        std::fs::create_dir(directory.path().join("AGENTS.md")).unwrap();
+        let config_directory = directory.path().join("config");
+        std::fs::create_dir_all(&config_directory).unwrap();
+        let resumed = Session::open_at(
+            database,
+            Some("resumed"),
+            directory.path(),
+            "provider",
+            "model",
+            SessionContext {
+                system_prompt: "changed".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let plugins = crate::builtins::plugins_with_mcp(
+            directory.path(),
+            &config_directory,
+            &Default::default(),
+        );
+        let prompt = test_initializer(
+            resumed.clone(),
+            plugins,
+            vec!["startup warning".to_string()],
+        )
+        .initialize()
+        .await
+        .unwrap();
+        assert_eq!(prompt, frozen);
+        assert_eq!(resumed.context().await.system_prompt, frozen);
+        let notices = resumed
+            .snapshot()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Notice { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notices, ["startup warning"]);
     }
 }
