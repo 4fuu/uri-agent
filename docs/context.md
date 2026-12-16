@@ -19,8 +19,11 @@ the first model request. Resuming a session reuses that frozen prompt even if
 session picks up current files.
 
 Project instructions come only from `<cwd>/AGENTS.md`; UAT does not scan parent
-directories or the home directory. A present file becomes one escaped rule
-block at the tail of the generated prompt, before any appended fragment:
+directories or the home directory. For an allocator-created remote session,
+project instructions and project configuration are read in the control-plane
+session cwd, not the executor cwd assigned by the allocator. A present,
+non-blank file becomes one escaped rule block at the tail of the generated
+prompt, before any appended fragment:
 
 ```xml
 <uat-rule source="project-instructions" path="/abs/path/AGENTS.md">
@@ -31,8 +34,9 @@ XML-escaped AGENTS.md content
 The host escapes `source` and `path` as attribute values and the file content as
 text. Markup-like text in `AGENTS.md`, including a literal `</uat-rule>`, stays
 data inside the block and cannot close it or forge another host tag. A missing
-file contributes no rule block. A read failure does not block startup and does
-not enter the system prompt; the host records a startup `Notice` instead.
+or blank file contributes no rule block. A read failure does not block startup
+and does not enter the system prompt; the host records a startup `Notice`
+instead.
 Plugin rule contributions use the same structured rendering, while plugin
 notices are recorded as host events outside the system prompt. UAT reads the
 file once at startup and does not rescan during the session.
@@ -143,15 +147,17 @@ Host reminders appear at 15%, 30%, and 50% for note maintenance, then at 60%,
 rollover near the hard limit. Only the highest newly crossed reminder is sent.
 
 `context.rollover({ handoff? })` requests a fresh window at a safe boundary. The
-handoff is limited to 4,096 estimated tokens. The request starts only after every
-tool result in the current model response is durably paired. The new window ID
-increments, old transcript messages are not replayed, and resume restores the
-latest bootstrap plus later messages. Notes, raw events, and queryable records
-remain in SQLite.
+handoff is limited to 4,096 estimated tokens, measured on the final text after
+JSON serialization and XML escaping inside `<handoff-json>`; an over-limit
+handoff is rejected before the rollover is requested. The request starts only
+after every tool result in the current model response is durably paired. The new
+window ID increments, old transcript messages are not replayed, and resume
+restores the latest bootstrap plus later messages. Notes, raw events, and
+queryable records remain in SQLite.
 
-A context-overflow error triggers one forced rollover and one retry. A second
-overflow is reported as an error. Project instructions, selected tools, notes,
-and the session record are outside the replaced history.
+When rollover is enabled, a context-overflow error triggers one forced rollover
+and one retry; a second overflow is reported as an error. Project instructions,
+selected tools, notes, and the session record are outside the replaced history.
 
 ## Custom instructions
 
@@ -160,6 +166,7 @@ created with an appended or replaced system prompt through the library API.
 `Append` places the fragment after the complete generated prompt, including the
 fixed meta prompt and project rule blocks; an empty fragment is rejected.
 `Replace` returns the supplied prompt unchanged: UAT does not generate the base
-prompt, read `AGENTS.md`, collect plugin prompt contributions, or build the
-module index, and an empty replacement is rejected. Existing sessions keep their
-frozen system prompt in both cases.
+prompt, produce project rule blocks or plugin prompt contributions, or render the
+prompt's module index; runtime setup still initializes plugins and the MCP
+catalog. An empty replacement is rejected. Existing sessions keep their frozen
+system prompt in both cases.

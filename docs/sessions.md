@@ -79,9 +79,10 @@ tool and module indexes, tool usage and operating rules, the fixed "How to read
 your input" meta prompt, and structured rule blocks contributed by plugins,
 including a project `AGENTS.md` rendered as an XML-escaped `<uat-rule>` block.
 Resume reuses the frozen prompt and does not reread `AGENTS.md`; `Replace` skips
-prompt generation and project instructions, while `Append` follows the complete
-generated prompt. See [Context](context.md) for prompt ordering, escaping
-boundaries, and custom prompt selection. The conversation history, tool schemas,
+the generated prompt and project rule blocks, while runtime setup still
+initializes plugins and the MCP catalog; `Append` follows the complete generated
+prompt. See [Context](context.md) for prompt ordering, escaping boundaries, and
+custom prompt selection. The conversation history, tool schemas,
 and system prompt are measured together.
 
 Near the model context limit, UAT rolls over to a fresh window instead of
@@ -432,6 +433,6 @@ session keeps it offline until the HTTP unarchive operation is called.
 ## Failures and retries
 
 Transient model failures (rate limits, network errors, server errors, timeouts,
-and conflicts) retry with bounded delays. Context-overflow errors trigger one
-forced rollover and retry. Tool failures are recorded as failed tool results
-and do not crash the session.
+and conflicts) retry with bounded delays. When rollover is enabled,
+context-overflow errors trigger one forced rollover and a retry. Tool failures
+are recorded as failed tool results and do not crash the session.
