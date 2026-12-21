@@ -6,7 +6,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-6ed2c2.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 UAT 是一个极简、方便脚本编排的编码 Agent。它把传统文件和 shell 工具与
 JavaScript `code_exec`、持久笔记、语义搜索、MCP 模块，以及以文本为主的 CLI、HTTP

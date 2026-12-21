@@ -2,7 +2,7 @@ class UriAgent < Formula
   desc "Text-only coding agent with traditional tools and codemode"
   homepage "https://github.com/4fuu/uri-agent"
   version "2026.1216.0"
-  license "MIT"
+  license "LicenseRef-MITNC-1.0"
   depends_on arch: :arm64
 
   on_macos do

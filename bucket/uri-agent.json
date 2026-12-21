@@ -2,7 +2,7 @@
     "version": "2026.1216.0",
     "description": "Text-only coding agent with traditional tools and codemode",
     "homepage": "https://github.com/4fuu/uri-agent",
-    "license": "MIT",
+    "license": "LicenseRef-MITNC-1.0",
     "notes": "The native retrieval runtime, dictionaries, and embedding model are bundled in the installation directory.",
     "architecture": {
         "64bit": {

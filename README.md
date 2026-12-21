@@ -6,7 +6,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-6ed2c2.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 UAT is a small, script-composable coding agent. It combines traditional file and
 shell tools with JavaScript `code_exec`, durable notes, semantic search, MCP

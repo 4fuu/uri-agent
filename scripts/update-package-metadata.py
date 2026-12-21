@@ -58,7 +58,7 @@ def formula(version: str, checksums: dict[str, str]) -> str:
   desc "Text-only coding agent with traditional tools and codemode"
   homepage "{REPOSITORY}"
   version "{version}"
-  license "MIT"
+  license "LicenseRef-MITNC-1.0"
   depends_on arch: :arm64
 
   on_macos do
@@ -85,7 +85,7 @@ def scoop_manifest(version: str, checksums: dict[str, str]) -> dict[str, object]
         "version": version,
         "description": "Text-only coding agent with traditional tools and codemode",
         "homepage": REPOSITORY,
-        "license": "MIT",
+        "license": "LicenseRef-MITNC-1.0",
         "notes": "The native retrieval runtime, dictionaries, and embedding model are bundled in the installation directory.",
         "architecture": {
             "64bit": {
