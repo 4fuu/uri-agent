@@ -1,24 +1,38 @@
 # Using UAT as a Rust library
 
-UAT is a Rust library and the `uat` command-line binary in one package. External
-Rust programs can depend on it with `default-features = false` and enable only
-the subsystems they need. When `retrieval` is not enabled, linking your binary
-never requires `libzvec_c_api`.
+UAT's core is a reusable Rust library crate named **`uat-core`** (imported in
+Rust as `uat_core`), and the `uat` command-line binary is a separate package in
+the same Cargo workspace. External Rust programs depend on `uat-core` with
+`default-features = false` and enable only the subsystems they need. When
+`retrieval` is not enabled, linking your binary never requires
+`libzvec_c_api`.
+
+## Packages and licenses
+
+| Package | Directory | Rust crate name | License | What it contains |
+| --- | --- | --- | --- | --- |
+| `uat-core` | `crates/uat-core/` | `uat_core` (by default) | **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`) | All library modules: models, tools, `code_exec`, MCP, sessions, agent runtime |
+| `uat` | repository root | `uat` (lib re-export + CLI `bin`) | **MITNC-1.0** (`LICENSE`) | The `uat` CLI binary (`src/main.rs`) and a thin `pub use uat_core::*` compatibility re-export |
 
 > [!IMPORTANT]
-> - UAT is not published to crates.io (`publish = false`). Depend on it by git
->   URL with a tag or commit, and pin `Cargo.lock` in your application.
-> - This repository is licensed under **MIT + NO CLAUDE License (MITNC-1.0)**,
->   which restricts Anthropic, its affiliates, and related excluded parties and
->   requires those terms to flow down to redistributed and derivative works.
->   Because Rust links library code statically into your executable, read
->   [`LICENSE`](../LICENSE) before depending on `uat` for distribution.
+> - **Depend on `uat-core`, not the root `uat` package**, for permissive library
+>   licensing. `uat-core` is dual-licensed `MIT OR Apache-2.0` (standard SPDX,
+>   no NO CLAUDE restriction). The root `uat` package and the prebuilt `uat` CLI
+>   binary remain under MIT + NO CLAUDE License (MITNC-1.0), which restricts
+>   excluded parties and flows down to derivative works.
+> - Both packages are `publish = false` (not on crates.io). Depend on `uat-core`
+>   via git with an exact `tag` or `rev` and commit your `Cargo.lock`.
+> - Both packages share the same `YYYY.MDD.REVISION` version number.
+> - Preferring `use uat_core::...` with permissive licensing? Alias the package in
+>   `Cargo.toml`: `uat = { package = "uat-core", git = "...", tag = "..." }`.
+>   The root package `uat` is *not* MIT-licensed — never point a permissive
+>   dependency at it without the `package = "uat-core"` alias.
 
 ## Adding the dependency
 
 ```toml
 [dependencies]
-uat = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1216.0", default-features = false, features = ["agent", "code-exec"] }
+uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 tokio-util = "0.7"
 async-trait = "0.1"
@@ -26,20 +40,22 @@ anyhow = "1"
 serde_json = "1"
 ```
 
-Pin an exact `tag` or `rev`. UAT versions use calendar numbering such as
-`2026.1216.0`, which Cargo reads as semver major `2026`; a loose semver range
-can select a later calendar release with breaking Rust API changes.
+Pin an exact `tag` or `rev`. UAT versions use calendar numbering such as `2026.1230.0`, which Cargo reads
+as semver major `2026`; a loose semver range can select a later calendar release
+with breaking Rust API changes.
 
 You do not need a direct `rig` dependency to implement `ModelBackend` or read
-messages: message, tool, and completion types are re-exported from `uat::model`
+messages: message, tool, and completion types are re-exported from `uat_core::model`
 (`Message`, `UserContent`, `AssistantContent`, `ToolCall`, `ToolCallId`,
-`ToolFunction`, `ToolDefinition`, `Usage`, `FinishReason`, and `uat::model::rig`
+`ToolFunction`, `ToolDefinition`, `Usage`, `FinishReason`, and `uat_core::model::rig`
 for anything else).
 
 ## Cargo features
 
-`default = ["cli", "retrieval"]` reproduces the complete `uat` binary and all
-existing CLI, HTTP, ACP, and remote-executor entry points.
+`default = ["cli", "retrieval"]` on `uat-core` includes every subsystem used by
+the `uat` CLI (and `cli` compiles the CLI config/types/execute helpers). The root
+package `uat` forwards the same feature names to `uat-core` and is what builds
+the `uat` executable.
 
 | Feature | Enables | Pulls in | Default |
 | --- | --- | --- | --- |
@@ -53,9 +69,9 @@ existing CLI, HTTP, ACP, and remote-executor entry points.
 | `acp` | ACP v1/v2 stdio adapter | `agent`, `agent-client-protocol` | Via `cli` |
 | `cli` | Clap `Cli` parsing, `Config::load`, REPL, `-x` execute, `serve`, ACP, MCP OAuth | `agent`, `serve`, `acp`, `mcp`, `code-exec`, `clap` | Via `default` |
 
-`[[bin]]` requires the `cli` feature (`required-features = ["cli"]`), so library
-dependencies that disable default features never build or require the `uat`
-binary.
+`uat-core` has no `[[bin]]` target (`autobins = false`), and the root `uat`
+package's binary target has `required-features = ["cli"]`. Library dependencies
+on `uat-core` never build or link the `uat` CLI binary.
 
 When `retrieval` is disabled:
 - `notes_*` tools, context records, windows, anchors, exact `context` search, and
@@ -75,8 +91,8 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use uat::code_exec::CodeExecRunner;
-use uat::plugin::{
+use uat_core::code_exec::CodeExecRunner;
+use uat_core::plugin::{
     ModelTool, ModelToolDescriptor, ModelToolOutput, ToolCatalogCall, ToolCatalogEntry,
     ToolCatalogSource,
 };
@@ -185,7 +201,7 @@ How `CodeExecRunner` behaves:
   caller-provided scripts to run.
 
 If you only want Rust-side tool dispatch without Boa, build a registry with
-`uat::tools::standard_tool_registry(cwd)` and call
+`uat_core::tools::standard_tool_registry(cwd)` and call
 `registry.dispatch("read", &json!({"path": "..."}))` (or
 `dispatch_with_cancel` with a `CancellationToken`). Script-only tools such as
 `write_binary` (and `session_*` / `context_*` in an `AgentHost` session) return
@@ -201,7 +217,7 @@ without creating or modifying `settings.json`, `auth.json`, or
 ```rust
 use anyhow::Result;
 use tokio::sync::mpsc;
-use uat::model::{
+use uat_core::model::{
     AssistantContent, DirectModelBuilder, Message, ModelBackend, ModelFailureKind, ModelRequest,
     model_failure_kind,
 };
@@ -264,7 +280,7 @@ Notes on `DirectModelBuilder`:
 - `ModelFailureKind` classifies failures from both `DirectModelBuilder` and
   `configured_backend` (`ContextOverflow`, `RateLimit`, `Timeout`, `Network`,
   `Server`, `Authentication`, `Quota`, `Client`, etc.). Use
-  `uat::model::model_failure(&err)` for HTTP status, retry-after, phase, and
+  `uat_core::model::model_failure(&err)` for HTTP status, retry-after, phase, and
   provider request ID.
 
 ## 3. Embedding a full agent (`AgentHost`)
@@ -276,9 +292,9 @@ isolate sessions and fallback configuration from the `uat` CLI.
 ```rust
 use anyhow::Result;
 use std::sync::Arc;
-use uat::agent::{AgentHost, AgentSpec, TurnOutcome};
-use uat::catalog::{ModelLimits, ThinkingLevel};
-use uat::model::ModelBackend;
+use uat_core::agent::{AgentHost, AgentSpec, TurnOutcome};
+use uat_core::catalog::{ModelLimits, ThinkingLevel};
+use uat_core::model::ModelBackend;
 
 async fn run_agent(
     project_dir: &std::path::Path,

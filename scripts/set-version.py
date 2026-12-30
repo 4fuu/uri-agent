@@ -41,12 +41,14 @@ def main() -> None:
     version = sys.argv[1]
     validate_version(version)
 
-    replace_once("Cargo.toml", r'^version = "\d+\.\d+\.\d+"$', f'version = "{version}"')
-    replace_once(
-        "Cargo.lock",
-        rf'^(name = "uat"\nversion = ")\d+\.\d+\.\d+("$)',
-        rf'\g<1>{version}\g<2>',
-    )
+    for manifest in ("Cargo.toml", "crates/uat-core/Cargo.toml"):
+        replace_once(manifest, r'^version = "\d+\.\d+\.\d+"$', f'version = "{version}"')
+    for package in ("uat", "uat-core"):
+        replace_once(
+            "Cargo.lock",
+            rf'^(name = "{re.escape(package)}"\nversion = ")\d+\.\d+\.\d+("$)',
+            rf'\g<1>{version}\g<2>',
+        )
 
     subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],

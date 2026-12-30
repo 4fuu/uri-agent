@@ -2,26 +2,32 @@ use anyhow::{Result, bail};
 use std::fmt::Write as _;
 
 const DOCUMENTS: &[(&str, &str)] = &[
-    ("README.md", include_str!("../../docs/README.md")),
+    ("README.md", include_str!("../../../../docs/README.md")),
     (
         "authentication.md",
-        include_str!("../../docs/authentication.md"),
+        include_str!("../../../../docs/authentication.md"),
     ),
     (
         "configuration.md",
-        include_str!("../../docs/configuration.md"),
+        include_str!("../../../../docs/configuration.md"),
     ),
-    ("context.md", include_str!("../../docs/context.md")),
-    ("development.md", include_str!("../../docs/development.md")),
+    ("context.md", include_str!("../../../../docs/context.md")),
+    (
+        "development.md",
+        include_str!("../../../../docs/development.md"),
+    ),
     (
         "installation.md",
-        include_str!("../../docs/installation.md"),
+        include_str!("../../../../docs/installation.md"),
     ),
-    ("library.md", include_str!("../../docs/library.md")),
-    ("executors.md", include_str!("../../docs/executors.md")),
-    ("tools.md", include_str!("../../docs/tools.md")),
-    ("release.md", include_str!("../../docs/release.md")),
-    ("sessions.md", include_str!("../../docs/sessions.md")),
+    ("library.md", include_str!("../../../../docs/library.md")),
+    (
+        "executors.md",
+        include_str!("../../../../docs/executors.md"),
+    ),
+    ("tools.md", include_str!("../../../../docs/tools.md")),
+    ("release.md", include_str!("../../../../docs/release.md")),
+    ("sessions.md", include_str!("../../../../docs/sessions.md")),
 ];
 
 /// Render the `uat docs` output: the topic listing when `topic` is

@@ -84,9 +84,9 @@ jobs:
       - name: Prepare fixed retrieval assets
         run: python3 scripts/prepare-retrieval-assets.py --target x86_64-unknown-linux-gnu --output "$ZVEC_LIB_DIR"
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo test
-      - run: cargo check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo check --workspace
 
   build:
     needs: validate
@@ -140,7 +140,7 @@ jobs:
           UAT_TEST_RETRIEVAL_ASSETS: ${{ runner.temp }}/stage
           ZVEC_LIB_DIR: ${{ runner.temp }}/stage
           LD_LIBRARY_PATH: ${{ runner.temp }}/stage
-        run: cargo test --locked --package uat --lib retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
+        run: cargo test --locked --package uat-core --lib retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
       - name: Build Linux binary against target glibc ceiling
         if: runner.os == 'Linux'
         shell: bash
@@ -164,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="$RUNNER_TEMP/stage"
-          cp "target/$TARGET/release/uat" LICENSE README.md README.zh-CN.md "$STAGE/"
+          cp "target/$TARGET/release/uat" LICENSE LICENSE-MIT LICENSE-APACHE README.md README.zh-CN.md "$STAGE/"
           if [[ "$RUNNER_OS" == Linux ]]; then
             patchelf --set-rpath '$ORIGIN' "$STAGE/uat"
             patchelf --print-rpath "$STAGE/uat" | grep -Fx '$ORIGIN'
@@ -197,7 +197,7 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           $stage = Join-Path $env:RUNNER_TEMP "stage"
-          Copy-Item "target/$env:TARGET/release/uat.exe", "LICENSE", "README.md", "README.zh-CN.md" -Destination $stage
+          Copy-Item "target/$env:TARGET/release/uat.exe", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "README.md", "README.zh-CN.md" -Destination $stage
           python scripts/prepare-retrieval-assets.py --target $env:TARGET --output $stage --verify-only
           Remove-Item "$stage/zvec_c_api.lib"
           $output = & "$stage/uat.exe" --version

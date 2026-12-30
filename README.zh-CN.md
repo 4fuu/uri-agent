@@ -6,7 +6,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![Library license: MIT OR Apache-2.0](https://img.shields.io/badge/library-MIT%20OR%20Apache--2.0-blue.svg)](crates/uat-core/README.md) [![CLI license: MITNC-1.0](https://img.shields.io/badge/CLI-MITNC--1.0-red.svg)](LICENSE)
 
 UAT 是一个极简、方便脚本编排的编码 Agent。它把传统文件和 shell 工具与
 JavaScript `code_exec`、持久笔记、语义搜索、MCP 模块，以及以文本为主的 CLI、HTTP
@@ -69,10 +69,11 @@ uat -x "总结这个仓库"
 
 ## 作为 Rust 库使用
 
-通过 git 依赖和 Cargo features 将 UAT 嵌入其他 Rust 项目：
+通过 `uat-core` crate（`use uat_core::...`）和 Cargo features 将 UAT 嵌入其他
+Rust 项目：
 
 ```toml
-uat = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1216.0", default-features = false, features = ["agent", "code-exec"] }
+uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
 ```
 
 - `default-features = false` 提供工具/插件组合、`ModelBackend` trait 和上下文
@@ -82,10 +83,13 @@ uat = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1216.0", default
   和 `AgentHandle::run_turn`。
 - 不启用 `retrieval` 时无需链接 `libzvec_c_api`；默认 features
   （`["cli", "retrieval"]`）保持 `uat` 二进制行为不变。
+- **许可证**：`uat-core` 采用 `MIT OR Apache-2.0` 双许可
+  （`crates/uat-core/LICENSE-MIT`、`LICENSE-APACHE`）；`uat` CLI 包和二进制
+  仍采用 MITNC-1.0（`LICENSE`）。如果希望继续写 `use uat::...` 并保留宽松
+  许可，请在依赖里写别名 `uat = { package = "uat-core", git = "...", ... }`。
 
 完整 feature 表、代码示例和隔离规则见
-[作为 Rust 库使用](docs/library.md)。请注意 MITNC-1.0 条款对链接 UAT 的衍生
-作品同样具有约束效力（见 `LICENSE`）。
+[作为 Rust 库使用](docs/library.md)。
 
 ## 安全与状态
 

@@ -1,15 +1,15 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use uat::context_meter::{
+use uat_core::context_meter::{
     RolloverSettings, context_usage, estimate_text_tokens, should_rollover_usage,
 };
-use uat::model::{
+use uat_core::model::{
     AssistantContent, FinishReason, ModelBackend, ModelDelta, ModelFailure, ModelFailureKind,
     ModelRequest, ModelResponse, model_failure_kind,
 };
-use uat::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput};
-use uat::tools::standard_tool_registry;
+use uat_core::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput};
+use uat_core::tools::standard_tool_registry;
 
 struct AddTool;
 

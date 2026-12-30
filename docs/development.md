@@ -6,10 +6,17 @@ tools are registered by built-in plugins and the linked MCP provider.
 
 ## Module map
 
-| Path | Ownership |
+Workspace layout (`uat-core` is MIT OR Apache-2.0; root package `uat` is the MITNC-1.0 CLI):
+
+- Root `Cargo.toml` and `src/` belong to package `uat` (MITNC-1.0): `src/main.rs`
+  is the `uat` CLI binary entry point, and `src/lib.rs` is a compatibility
+  `pub use uat_core::*` re-export.
+- `crates/uat-core/` is package `uat-core` (Rust import `uat_core`, MIT OR
+  Apache-2.0) and owns all library code, features, and unit tests.
+
+| Path (under `crates/uat-core/` unless noted) | Ownership |
 | --- | --- |
-| `src/main.rs` | CLI dispatch: docs, models, REPL, execute, serve, ACP, MCP OAuth |
-| `src/lib.rs` | Crate root: feature-gated module exposure for library consumers |
+| `src/lib.rs` | Library crate root (`uat_core`): feature-gated module exposure |
 | `src/types.rs` | Pure prompt, spec, capability, session-choice, and thinking types shared across layers |
 | `src/environment.rs` | Agent Environment (`AgentEnvironment`), including in-memory mode |
 | `src/tools.rs` | Reusable workspace, apply-patch, and MCP tool plugin factories |
@@ -17,9 +24,9 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/prelude.rs` | Common library traits and types re-exported in one place |
 | `src/config.rs` | CLI, layered settings, credentials, Agent Environment, MCP paths |
 | `src/catalog.rs` | Model catalog, provider discovery, model limits |
-| `src/model/` | Provider HTTP/WebSocket transports and retry/failure rules |
-| `src/agent.rs` | `AgentHost`, services, tool selection, startup context |
-| `src/runtime.rs` | Turn loop, tool dispatch, steering queue, context rollover |
+| `src/model/` | Provider HTTP/WebSocket transports, direct builder, retry/failure rules |
+| `src/agent.rs` and `src/agent/` | `AgentHost`, `AgentHostBuilder`, services, tool selection, startup context |
+| `src/runtime.rs` | Turn loop, tool dispatch, steering queue, context rollover, `run_turn` completion |
 | `src/session.rs` | Append-only SQLite sessions, replay, usage, rollover and notes events |
 | `src/context_meter.rs` | Context measurement, token estimates, and rollover thresholds |
 | `src/builtins/history.rs` | Stable conversation records, window ranges, and anchors |
@@ -33,8 +40,9 @@ tools are registered by built-in plugins and the linked MCP provider.
 | `src/auth.rs` | HTTP authentication, administrator token, scoped API tokens |
 | `src/remote/` | SQLite control-plane state, allocator/executor WSS, stdio adapter bridge, remote tool routing |
 | `src/acp.rs` | ACP v1/v2 stdio adapter over the ordinary session runtime |
-| `src/retrieval/` | Local semantic code and conversation indexes |
+| `src/retrieval/` | Local semantic code and conversation indexes (`retrieval` feature) |
 | `src/tool_download.rs` | Download and verify ripgrep and binary assets |
+| Root `src/main.rs` | CLI dispatch: docs, models, REPL, execute, serve, ACP, MCP OAuth (package `uat`, MITNC-1.0) |
 
 ## Native retrieval assets
 
@@ -58,7 +66,7 @@ exercise the native retrieval path:
 ```bash
 UAT_TEST_RETRIEVAL_ASSETS="$stage" ZVEC_LIB_DIR="$stage" \
   LD_LIBRARY_PATH="$stage${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  cargo test --locked --package uat --lib \
+  cargo test --locked --package uat-core --lib \
   retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
 ```
 
@@ -150,15 +158,16 @@ the active model does not advertise image input.
 Use stable Rust:
 
 ```bash
-cargo fmt --check
-cargo check
-cargo test --lib
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 The full suite has one ignored test that needs staged retrieval assets:
 
 ```bash
-cargo test --locked --package uat --lib \
+cargo test --locked --package uat-core --lib \
   retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
 ```
 
@@ -173,7 +182,7 @@ cargo build --bin uat
 For allocator, executor, binding, or WSS changes, run the remote integration tests:
 
 ```bash
-cargo test --lib remote::
+cargo test --package uat-core --lib remote::
 ```
 
 Start the HTTP server and exercise `GET /v1/health`, `POST /v1/sessions`, `POST /v1/messages`, and
@@ -184,16 +193,29 @@ Tests must not require live credentials or network access. Unset provider API
 keys when the environment has them, because model-listing tests can otherwise
 see extra runnable providers.
 
-### Library feature boundaries
+### Library feature boundaries and license separation
 
-`Cargo.toml` exposes `model`, `agent`, `code-exec`, `mcp`, `retrieval`, `serve`,
-`acp`, and `cli` features; `default = ["cli", "retrieval"]` builds the full CLI
-with identical behavior to earlier releases. Keep `zvec-rust`, `zvec-rust-sys`,
-`tokenizers`, `safetensors`, `half`, and `ignore` reachable only through
-`retrieval` so `default-features = false` consumers never link
-`libzvec_c_api`. Keep shared pure types in `src/types.rs` and
-`AgentEnvironment` in `src/environment.rs` so base modules never need `config`
-or `agent` types.
+Library features live on package `uat-core` (`crates/uat-core/Cargo.toml`) and
+are exposed as Rust crate `uat_core`: `model`, `agent`, `code-exec`, `mcp`,
+`retrieval`, `serve`, `acp`, and `cli`, with `default = ["cli", "retrieval"]`.
+Root package `uat` forwards the same feature names to `uat-core` and builds the
+`uat` binary via `required-features = ["cli"]`. Both packages share the same
+`YYYY.MDD.REVISION` version (`scripts/set-version.py` updates both manifests
+and `Cargo.lock`), and both remain `publish = false` (consumed via git).
+
+License boundary:
+- `crates/uat-core/` is licensed **MIT OR Apache-2.0** (`LICENSE-MIT`,
+  `LICENSE-APACHE` inside that directory, SPDX `license = "MIT OR Apache-2.0"`).
+- Root package `uat` is licensed **MITNC-1.0** (`LICENSE`).
+- New reusable/library code belongs in `crates/uat-core/`. Root `src/` holds only
+  CLI dispatch (`src/main.rs`) and the compatibility re-export (`src/lib.rs`).
+  Do not move MITNC-1.0-only logic into `uat-core`.
+
+Keep `zvec-rust`, `zvec-rust-sys`, `tokenizers`, `safetensors`, `half`, and
+`ignore` reachable only through `retrieval` so `default-features = false`
+consumers never link `libzvec_c_api`. Keep shared pure types in `src/types.rs`
+and `AgentEnvironment` in `src/environment.rs` so base modules never need
+`config` or `agent` types.
 
 Run the library feature matrix and external consumer fixtures (no zvec assets
 required; runs with `LD_LIBRARY_PATH` unset and isolated config directories):

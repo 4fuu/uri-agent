@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use uat::code_exec::CodeExecRunner;
-use uat::plugin::{
+use uat_core::code_exec::CodeExecRunner;
+use uat_core::plugin::{
     ModelTool, ModelToolDescriptor, ModelToolOutput, ToolCatalogCall, ToolCatalogEntry,
     ToolCatalogSource,
 };

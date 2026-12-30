@@ -4498,6 +4498,17 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 name = "uat"
 version = "2026.1216.0"
 dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "tokio",
+ "uat-core",
+]
+
+[[package]]
+name = "uat-core"
+version = "2026.1216.0"
+dependencies = [
  "agent-client-protocol",
  "anyhow",
  "async-trait",

@@ -6,7 +6,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![Library license: MIT OR Apache-2.0](https://img.shields.io/badge/library-MIT%20OR%20Apache--2.0-blue.svg)](crates/uat-core/README.md) [![CLI license: MITNC-1.0](https://img.shields.io/badge/CLI-MITNC--1.0-red.svg)](LICENSE)
 
 UAT is a small, script-composable coding agent. It combines traditional file and
 shell tools with JavaScript `code_exec`, durable notes, semantic search, MCP
@@ -81,10 +81,11 @@ contract.
 
 ## Use as a Rust library
 
-Embed UAT in another Rust project with a git dependency and Cargo features:
+Embed UAT in another Rust project via the `uat-core` crate (`use uat_core::...`)
+and Cargo features:
 
 ```toml
-uat = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1216.0", default-features = false, features = ["agent", "code-exec"] }
+uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
 ```
 
 - `default-features = false` provides tool/plugin composition, the `ModelBackend`
@@ -94,10 +95,13 @@ uat = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1216.0", default
   and `AgentHandle::run_turn`.
 - Omitting `retrieval` removes the `libzvec_c_api` link requirement; default
   features (`["cli", "retrieval"]`) keep the `uat` binary unchanged.
+- **Licenses**: `uat-core` is `MIT OR Apache-2.0` (`crates/uat-core/LICENSE-MIT`,
+  `LICENSE-APACHE`). The `uat` CLI package and binary remain under MITNC-1.0
+  (`LICENSE`). To write `use uat::...` under the permissive license, alias the
+  dependency as `uat = { package = "uat-core", git = "...", ... }`.
 
 See [Using UAT as a Rust library](docs/library.md) for the full feature table,
-examples, and isolation rules. Note that MITNC-1.0 terms flow down to works that
-link UAT (`LICENSE`).
+examples, and isolation rules.
 
 ## Security and status
 

@@ -20,7 +20,7 @@ working session. This directory owns the detailed behavior.
 
 - `uat --help` defines the command-line interface.
 - `uat docs [<topic>]` lists or prints the documents embedded in this binary.
-- The model-tool schemas in `src/builtins/` define exact tool arguments.
+- The model-tool schemas in `crates/uat-core/src/builtins/` define exact tool arguments.
 - [README.md](README.md) is the index.
 
 ## Documentation rules

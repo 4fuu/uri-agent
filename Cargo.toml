@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/uat-core"]
+default-members = [".", "crates/uat-core"]
+resolver = "3"
+
 [package]
 name = "uat"
 version = "2026.1216.0"
@@ -10,7 +15,7 @@ repository = "https://github.com/4fuu/uri-agent"
 readme = "README.md"
 keywords = ["ai", "agent", "terminal", "coding"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["src/**", "docs/**", "Cargo.lock", "LICENSE", "README.md", "README.zh-CN.md"]
+include = ["src/**", "Cargo.toml", "LICENSE", "README.md", "README.zh-CN.md"]
 
 [[bin]]
 name = "uat"
@@ -19,70 +24,23 @@ required-features = ["cli"]
 
 [features]
 default = ["cli", "retrieval"]
-model = ["dep:tokio-tungstenite", "dep:bytes", "dep:getrandom"]
-agent = ["model", "dep:tokio-rusqlite"]
-code-exec = ["dep:boa_engine"]
-mcp = ["model", "dep:rmcp", "dep:jsonschema"]
-retrieval = ["dep:zvec-rust", "dep:zvec-rust-sys", "dep:tokenizers", "dep:safetensors", "dep:half", "dep:ignore"]
-serve = ["agent", "mcp", "dep:axum"]
-acp = ["agent", "dep:agent-client-protocol"]
-cli = ["agent", "serve", "acp", "mcp", "code-exec", "dep:clap"]
+model = ["uat-core/model"]
+agent = ["uat-core/agent"]
+code-exec = ["uat-core/code-exec"]
+mcp = ["uat-core/mcp"]
+retrieval = ["uat-core/retrieval"]
+serve = ["uat-core/serve"]
+acp = ["uat-core/acp"]
+cli = ["uat-core/cli", "dep:anyhow", "dep:clap", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
-agent-client-protocol = { version = "=5.6.1", features = ["stdio", "unstable_protocol_v2"], optional = true }
-anyhow = "1"
-async-trait = "0.1"
-axum = { version = "0.8", features = ["ws"], optional = true }
-base64 = "0.23"
-bytes = { version = "1", optional = true }
-chrono = { version = "0.4", features = ["serde"] }
+uat-core = { path = "crates/uat-core", default-features = false }
+anyhow = { version = "1", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
-dirs = "7"
-flate2 = "1"
-form_urlencoded = "1"
-fs2 = "0.4"
-futures-util = "0.3"
-getrandom = { version = "0.4", optional = true }
-half = { version = "=2.7.1", optional = true }
-http = "1"
-ignore = { version = "0.4", optional = true }
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
-jsonschema = { version = "=0.64.0", default-features = false, optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["brotli", "deflate", "gzip", "json", "rustls"] }
-rig = { package = "rig-core", version = "=0.42.0" }
-rmcp = { version = "=3.12.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "auth"], optional = true }
-boa_engine = { version = "=0.22.0", default-features = false, optional = true }
-safetensors = { version = "=0.8.0", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-tar = "0.4"
-tempfile = "3"
-tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"], optional = true }
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
-tokio-util = { version = "0.7", features = ["rt"] }
-tokio-rusqlite = { version = "0.8", features = ["bundled"], optional = true }
-unicode-segmentation = "1"
-uuid = { version = "1", features = ["serde", "v4", "v7"] }
-zip = { version = "8", default-features = false, features = ["deflate"] }
-zvec-rust = { version = "=0.7.0", optional = true }
-# The sys crate must track the zvec-rust pin and the ZVEC_VERSION in
-# scripts/prepare-retrieval-assets.py so the linked library matches the
-# prebuilt native assets shipped in release archives.
-zvec-rust-sys = { version = "=0.7.0", optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-clipboard-win = { version = "5.4", features = ["std"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"], optional = true }
 
 [lints.rust]
-# aws-lc-sys (pulled in by reqwest's rustls feature) marks its jitterentropy
-# symbols dllexport on Windows, so MSVC link.exe prints a localized
-# "Creating library" notice when linking the binary. The output is benign.
 linker_messages = "allow"
 
 [profile.release]

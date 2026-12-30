@@ -4,13 +4,13 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use uat::agent::{AgentHost, AgentSpec, TurnOutcome};
-use uat::catalog::ModelLimits;
-use uat::model::{
+use uat_core::agent::{AgentHost, AgentSpec, TurnOutcome};
+use uat_core::catalog::ModelLimits;
+use uat_core::model::{
     AssistantContent, FinishReason, Message, ModelBackend, ModelDelta, ModelRequest, ModelResponse,
     ToolCall, ToolCallId, ToolFunction,
 };
-use uat::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost};
+use uat_core::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost};
 
 struct CountPlugin;
 

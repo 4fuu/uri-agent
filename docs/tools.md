@@ -4,7 +4,7 @@ UAT exposes traditional tools by name, `tool_search` for on-demand signatures,
 and a `code_exec` tool for composing them. Script-only tools are native module
 members called as `module.function(args)`. MCP server tools and the `sessions`
 and `context` modules are available only inside `code_exec`. Tool schemas are
-registered by `src/builtins/` and are the exact argument contract.
+registered by `crates/uat-core/src/builtins/` and are the exact argument contract.
 
 The workspace tools can run locally or through an allocator-created remote executor. Routing happens below the model-facing schema, so `code_exec` and direct tool calls keep the same contract. On a remote session, relative paths resolve from the executor cwd; absolute paths reach anything the executor process can access. See [Allocators and executors](executors.md).
 

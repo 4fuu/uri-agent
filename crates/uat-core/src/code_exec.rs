@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// Only expose tools you trust the script to use.
 ///
 /// ```no_run
-/// use uat::code_exec::CodeExecRunner;
+/// use uat_core::code_exec::CodeExecRunner;
 /// # async fn example() -> anyhow::Result<()> {
 /// let runner = CodeExecRunner::builder().workspace_tools(".").build().await?;
 /// let output = runner.run(r#"return read("Cargo.toml", 1, 5);"#).await?;
@@ -70,8 +70,8 @@ impl CodeExecRunner {
 ///
 /// ```no_run
 /// # async fn example() -> anyhow::Result<()> {
-/// let tools = uat::tools::standard_tool_registry(std::path::Path::new("."))?;
-/// let runner = uat::code_exec::CodeExecRunner::from_registry(tools)
+/// let tools = uat_core::tools::standard_tool_registry(std::path::Path::new("."))?;
+/// let runner = uat_core::code_exec::CodeExecRunner::from_registry(tools)
 ///     .tool_search(false).build().await?;
 /// # Ok(()) }
 /// ```

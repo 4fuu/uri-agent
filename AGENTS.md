@@ -8,6 +8,18 @@ entry point; detailed contracts belong to the linked documents.
 UAT is a script-composable Rust coding agent. It registers a
 small set of ordinary tools and a `code_exec` tool:
 
+This repository is a Cargo workspace with two packages and two licenses:
+
+- `crates/uat-core/` — package `uat-core` (Rust crate `uat_core`), the reusable
+  library, licensed **MIT OR Apache-2.0**. All library modules, tools, session
+  runtime, models, and library tests belong here.
+- Root package `uat` (`src/main.rs` CLI binary and `src/lib.rs` compatibility
+  re-export of `uat_core`) — the CLI package, licensed **MITNC-1.0** (`LICENSE`).
+
+Keep library behavior in `crates/uat-core/`; only CLI entry dispatch belongs in
+root `src/`. Do not mix MITNC-1.0-only code into `uat-core` or place library code
+in the root package.
+
 ```text
 read(path, offset?, limit?)
 write(path, content)
@@ -90,7 +102,9 @@ make them consistent.
 Use stable Rust. Add focused tests beside changed behavior, then run the checks
 required by [`docs/development.md#verification`](docs/development.md#verification).
 Tests must not require live credentials or network access. Unset provider API
-keys before running model-listing tests if the shell has them.
+keys before running model-listing tests if the shell has them. Run
+`scripts/check-library-features.sh` when changing `uat-core` features, module
+gates, or library dependencies.
 
 For documentation-only changes, run the embedded-docs tests and verify that
 `uat docs` lists the updated document set. The full Rust suite is unnecessary

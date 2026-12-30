@@ -25,7 +25,7 @@ pub fn workspace_plugins(cwd: &Path) -> PluginRegistry {
 /// This leaves catalog-dependent `code_exec` and `tool_search` to the runner.
 ///
 /// ```
-/// let tools = uat::tools::standard_tool_registry(std::path::Path::new("."))?;
+/// let tools = uat_core::tools::standard_tool_registry(std::path::Path::new("."))?;
 /// assert!(tools.tool("read").is_some());
 /// # Ok::<(), anyhow::Error>(())
 /// ```

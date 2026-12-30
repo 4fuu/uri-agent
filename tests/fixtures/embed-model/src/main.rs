@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use uat::model::{
+use uat_core::model::{
     AssistantContent, DirectModelBuilder, Message, ModelBackend, ModelDelta, ModelFailureKind,
     ModelRequest, model_failure_kind,
 };
