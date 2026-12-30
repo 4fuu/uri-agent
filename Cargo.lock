@@ -4480,7 +4480,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uat"
-version = "2026.1230.0"
+version = "2026.1230.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "uat-core"
-version = "2026.1230.0"
+version = "2026.1230.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",

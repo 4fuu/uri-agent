@@ -73,10 +73,10 @@ uat -x "总结这个仓库"
 Rust 项目：
 
 ```toml
-uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
+uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", features = ["agent", "code-exec"] }
 ```
 
-- `uat-core` 现在默认不开启任何可选功能。基础库提供工具和插件组合、`ModelBackend` trait 和上下文计量。上面示例中的旧标签仍默认启用 `cli` 和 `retrieval`，请保留 `default-features = false`。
+- `uat-core` 默认不开启任何可选功能。基础库提供工具和插件组合、`ModelBackend` trait 和上下文计量。
 - `code-exec` 增加 `CodeExecRunner` 和 `code_exec` 工具；`model` 增加
   `DirectModelBuilder` 和 `ModelFailureKind`；`agent` 增加 `AgentHostBuilder`
   和 `AgentHandle::run_turn`。

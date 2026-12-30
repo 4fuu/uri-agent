@@ -2,8 +2,8 @@
 
 UAT's core is a reusable Rust library crate named **`uat-core`** (imported in
 Rust as `uat_core`), and the `uat` command-line binary is a separate package in
-the same Cargo workspace. External Rust programs depend on `uat-core` with
-`default-features = false` and enable only the subsystems they need. When
+the same Cargo workspace. External Rust programs depend on `uat-core` and
+enable only the subsystems they need. When
 `retrieval` is not enabled, linking your binary never requires
 `libzvec_c_api`.
 
@@ -32,7 +32,7 @@ the same Cargo workspace. External Rust programs depend on `uat-core` with
 
 ```toml
 [dependencies]
-uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
+uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", features = ["agent", "code-exec"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 tokio-util = "0.7"
 async-trait = "0.1"
@@ -54,7 +54,7 @@ for anything else).
 
 `uat-core` enables no optional features by default. The root `uat` package still enables `cli` and `retrieval` and forwards them to `uat-core`. Cargo combines features across dependents, so use `cargo tree -p uat-core` in this repository to inspect the library alone.
 
-When upgrading from `v2026.1230.0`, explicitly enable the features you use. Set `features = ["cli", "retrieval"]` to restore the previous library defaults. Keep `default-features = false` in the example above because it pins the older tag.
+When upgrading from `v2026.1230.0`, explicitly enable the features you use. Set `features = ["cli", "retrieval"]` to restore the previous library defaults.
 
 The CLI package owns the embedded documentation. `uat docs` and `uat::builtins::docs_output` are unchanged. `uat_core::builtins::docs_output` is no longer available. Applications using only the permissively licensed library can link to the [documentation index](https://github.com/4fuu/uri-agent/tree/main/docs) instead.
 

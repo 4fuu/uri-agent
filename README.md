@@ -85,10 +85,10 @@ Embed UAT in another Rust project via the `uat-core` crate (`use uat_core::...`)
 and Cargo features:
 
 ```toml
-uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
+uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", features = ["agent", "code-exec"] }
 ```
 
-- `uat-core` now enables no optional features by default. The base library provides tool/plugin composition, the `ModelBackend` trait, and context metering. Keep `default-features = false` for the tag above, which still enables `cli` and `retrieval` by default.
+- `uat-core` enables no optional features by default. The base library provides tool/plugin composition, the `ModelBackend` trait, and context metering.
 - `code-exec` adds `CodeExecRunner` and the `code_exec` tool; `model` adds
   `DirectModelBuilder` and `ModelFailureKind`; `agent` adds `AgentHostBuilder`
   and `AgentHandle::run_turn`.
