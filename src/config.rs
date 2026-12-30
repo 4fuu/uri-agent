@@ -846,11 +846,11 @@ impl ActiveSettings {
 }
 
 #[derive(Clone, Default)]
-struct InvocationOverrides {
-    provider: Option<String>,
-    model: Option<String>,
-    api_key: Option<String>,
-    thinking: Option<ThinkingLevel>,
+pub(crate) struct InvocationOverrides {
+    pub(crate) provider: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) api_key: Option<String>,
+    pub(crate) thinking: Option<ThinkingLevel>,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
@@ -1005,7 +1005,7 @@ struct PreparedConfigReload {
 }
 
 impl ConfigManager {
-    async fn load(
+    pub(crate) async fn load(
         directory: PathBuf,
         cwd: &Path,
         catalog: Arc<ModelCatalog>,

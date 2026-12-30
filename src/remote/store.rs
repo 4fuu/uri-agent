@@ -163,6 +163,7 @@ impl ControlPlane {
         })
     }
 
+    #[cfg(feature = "serve")]
     pub(crate) fn connection(&self) -> Connection {
         self.connection.clone()
     }

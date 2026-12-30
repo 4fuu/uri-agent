@@ -1,5 +1,10 @@
 //! Session hosts, model resolution, and the minimal simple-mode service graph.
 
+mod builder;
+pub use crate::runtime::{TurnOutcome, TurnResult};
+pub use builder::AgentHostBuilder;
+use tokio_util::sync::CancellationToken;
+
 use crate::builtins::collaboration::CollaborationState;
 use crate::builtins::context::ContextState;
 use crate::catalog::ModelLimits;
@@ -23,7 +28,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -71,6 +76,37 @@ impl AgentHandle {
 
     pub async fn spec(&self) -> AgentSpec {
         self.instance.services.runtime.session().spec().await
+    }
+
+    /// Wait for existing work to settle, then run one exclusive turn without printing.
+    pub async fn run_turn(&self, prompt: impl Into<AgentPrompt>) -> Result<TurnResult> {
+        self.run_turn_with_options(prompt, |_| {}, CancellationToken::new())
+            .await
+    }
+
+    /// Report progress for this submission only. Cancellation waits for its durable terminal
+    /// boundary and returns an error; cancelling while waiting leaves earlier work alone.
+    pub async fn run_turn_with_options(
+        &self,
+        prompt: impl Into<AgentPrompt>,
+        progress: impl FnMut(String) + Send,
+        cancellation: CancellationToken,
+    ) -> Result<TurnResult> {
+        let runtime = &self.services().runtime;
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("the turn was cancelled"),
+            _ = runtime.wait_until_idle() => {}
+        }
+        self.ensure_open().await?;
+        crate::execute::drive_turn(
+            runtime,
+            prompt.into(),
+            runtime.session().subscribe(),
+            progress,
+            cancellation,
+        )
+        .await
     }
 
     pub async fn submit(&self, text: impl Into<String>, kind: SubmitKind) -> Result<u64> {
@@ -199,7 +235,17 @@ impl AgentHandle {
 }
 
 struct AgentHostInner {
-    manager: Arc<ConfigManager>,
+    manager: tokio::sync::OnceCell<Arc<ConfigManager>>,
+    config_dir: PathBuf,
+    database_path: PathBuf,
+    factory: Option<builder::BackendFactory>,
+    extra_plugins: PluginRegistry,
+    builtin_plugins: bool,
+    local_tools_only: bool,
+    #[cfg(feature = "mcp")]
+    mcp_enabled: bool,
+    #[cfg(feature = "mcp")]
+    extra_mcp: BTreeMap<String, serde_json::Value>,
     environment: Arc<AgentEnvironment>,
     catalog: Arc<crate::catalog::ModelCatalog>,
     control: Arc<ControlPlane>,
@@ -215,18 +261,27 @@ pub struct AgentHost {
 }
 
 impl AgentHost {
+    /// Configure storage, plugins, and model resolution for an embedded host.
+    pub fn builder() -> AgentHostBuilder {
+        AgentHostBuilder::new()
+    }
+
     pub async fn new(
         manager: Arc<ConfigManager>,
         environment: Arc<AgentEnvironment>,
         catalog: Arc<crate::catalog::ModelCatalog>,
         cwd: PathBuf,
     ) -> Result<Self> {
-        let cwd = cwd.canonicalize()?;
-        let control = Arc::new(ControlPlane::open(&cwd).await?);
-        Self::with_control(manager, environment, catalog, cwd, control)
+        Self::builder()
+            .config_manager(manager)
+            .environment(environment)
+            .catalog(catalog)
+            .working_directory(cwd)
+            .build()
+            .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "serve"))]
     pub(crate) async fn new_with_control(
         manager: Arc<ConfigManager>,
         environment: Arc<AgentEnvironment>,
@@ -234,29 +289,46 @@ impl AgentHost {
         cwd: PathBuf,
         control: Arc<ControlPlane>,
     ) -> Result<Self> {
-        let cwd = cwd.canonicalize()?;
-        Self::with_control(manager, environment, catalog, cwd, control)
+        Self::builder()
+            .config_manager(manager)
+            .environment(environment)
+            .catalog(catalog)
+            .working_directory(cwd)
+            .control_plane(control)
+            .build()
+            .await
     }
 
-    fn with_control(
-        manager: Arc<ConfigManager>,
-        environment: Arc<AgentEnvironment>,
-        catalog: Arc<crate::catalog::ModelCatalog>,
-        cwd: PathBuf,
-        control: Arc<ControlPlane>,
-    ) -> Result<Self> {
-        Ok(Self {
-            inner: Arc::new(AgentHostInner {
-                manager,
-                environment,
-                catalog,
-                control,
-                cwd,
-                active: Mutex::new(HashMap::new()),
-                open_lock: Mutex::new(()),
-                name_lock: Mutex::new(()),
-            }),
-        })
+    /// SQLite file used by this host's sessions.
+    pub fn session_database_path(&self) -> &Path {
+        &self.inner.database_path
+    }
+
+    /// List persisted root sessions for this project, including archived sessions.
+    pub async fn sessions(&self) -> Result<Vec<crate::session::SessionSummary>> {
+        Session::list_at_database(self.session_database_path(), &self.inner.cwd).await
+    }
+
+    /// Read a stored session spec without opening a runtime.
+    pub async fn persisted_session_spec(&self, id: &str) -> Result<Option<AgentSpec>> {
+        Session::persisted_spec_at_database(self.session_database_path(), id, &self.inner.cwd).await
+    }
+
+    async fn manager(&self) -> Result<&Arc<ConfigManager>> {
+        self.inner
+            .manager
+            .get_or_try_init(|| async {
+                tokio::fs::create_dir_all(&self.inner.config_dir).await?;
+                ConfigManager::load(
+                    self.inner.config_dir.clone(),
+                    &self.inner.cwd,
+                    self.inner.catalog.clone(),
+                    Default::default(),
+                )
+                .await
+                .map(Arc::new)
+            })
+            .await
     }
 
     pub fn control(&self) -> Arc<ControlPlane> {
@@ -271,13 +343,14 @@ impl AgentHost {
         self.inner.control.mutation_lock.clone().lock_owned().await
     }
 
-    #[doc(hidden)]
+    /// Create a session with `None`, open a specific ID, or use `Some("latest")` for the
+    /// most recently updated root in this project (creating one if none exists).
     pub async fn open_root(&self, requested: Option<&str>, spec: AgentSpec) -> Result<AgentHandle> {
         self.open_root_with_options(requested, spec, AgentOpenOptions::default())
             .await
     }
 
-    #[doc(hidden)]
+    /// Like [`Self::open_root`], with per-session MCP overrides for newly opened runtimes.
     pub async fn open_root_with_options(
         &self,
         requested: Option<&str>,
@@ -291,6 +364,7 @@ impl AgentHost {
     /// Open a new root session and persist its prepared startup context even
     /// before the first user message. HTTP session creation uses this so a
     /// remote executor binding can be recorded immediately.
+    #[cfg(feature = "serve")]
     pub(crate) async fn create_root_session(
         &self,
         requested: Option<&str>,
@@ -329,7 +403,13 @@ impl AgentHost {
         resume_pending: bool,
     ) -> Result<AgentHandle> {
         let _open = self.inner.open_lock.lock().await;
-        let session = Session::open_deferred(requested, &self.inner.cwd, spec).await?;
+        let session = Session::open_at_database(
+            self.session_database_path(),
+            requested,
+            &self.inner.cwd,
+            spec,
+        )
+        .await?;
         let restored = session.spec().await;
         validate_spec(&restored)?;
         if restored.parent_session_id.is_some() || restored.depth() != ROOT_AGENT_DEPTH {
@@ -611,6 +691,25 @@ fn validate_spec(spec: &AgentSpec) -> Result<()> {
 }
 
 impl AgentHost {
+    fn builtin_plugins(&self, options: &AgentOpenOptions) -> PluginRegistry {
+        if !self.inner.builtin_plugins {
+            return PluginRegistry::new();
+        }
+        #[cfg(feature = "mcp")]
+        if self.inner.mcp_enabled {
+            let mut servers = self.inner.extra_mcp.clone();
+            servers.extend(options.extra_mcp.clone());
+            return crate::builtins::plugins_with_mcp(
+                &self.inner.cwd,
+                &self.inner.config_dir,
+                &servers,
+            );
+        }
+        #[cfg(not(feature = "mcp"))]
+        let _ = options;
+        crate::builtins::plugins_without_mcp(&self.inner.cwd)
+    }
+
     async fn build_services(
         &self,
         session: Session,
@@ -619,35 +718,42 @@ impl AgentHost {
         let context_state = ContextState::new(session.clone());
         let spec = session.spec().await;
         let collaboration_state = CollaborationState::new(session.clone(), self.clone());
-        #[cfg(feature = "mcp")]
-        let plugins = crate::builtins::plugins_with_mcp(
-            &self.inner.cwd,
-            self.inner.manager.directory(),
-            &options.extra_mcp,
-        );
-        #[cfg(not(feature = "mcp"))]
-        let plugins = {
-            let _ = options;
-            crate::builtins::plugins_without_mcp(&self.inner.cwd)
+        let mut plugins = self.builtin_plugins(options);
+        plugins.extend_from(&self.inner.extra_plugins);
+        let custom = match &self.inner.factory {
+            Some(factory) => factory(spec.clone()).await?,
+            None => None,
         };
-        let active = self
-            .inner
-            .manager
-            .for_session(&spec.provider, &spec.model, spec.thinking)
-            .await?;
+        let mut startup_notices = self.inner.catalog.warnings().await;
+        let (backend, limits, compaction) = if let Some((backend, limits)) = custom {
+            (Some(backend), limits, Default::default())
+        } else {
+            let manager = self.manager().await?;
+            let active = manager
+                .for_session(&spec.provider, &spec.model, spec.thinking)
+                .await?;
+            let (backend, limits, warning) =
+                resolve_session_backend(&active, &self.inner.catalog, session.id(), manager).await;
+            startup_notices.extend(warning);
+            (backend, limits, active.compaction)
+        };
         let mut model_tools = ModelToolRegistry::new();
         plugins.install(&mut PluginHost::new(
             &mut model_tools,
             self.inner.environment.clone(),
         ))?;
-        crate::builtins::register_hidden_tools(&mut model_tools, &self.inner.cwd)?;
-        for name in WORKSPACE_TOOLS {
-            if let Some(tool) = model_tools.tool(name) {
-                model_tools.replace(RemoteTool::new(
-                    tool,
-                    session.id(),
-                    self.inner.control.clone(),
-                ))?;
+        if self.inner.builtin_plugins {
+            crate::builtins::register_hidden_tools(&mut model_tools, &self.inner.cwd)?;
+        }
+        if !self.inner.local_tools_only {
+            for name in WORKSPACE_TOOLS {
+                if let Some(tool) = model_tools.tool(name) {
+                    model_tools.replace(RemoteTool::new(
+                        tool,
+                        session.id(),
+                        self.inner.control.clone(),
+                    ))?;
+                }
             }
         }
         model_tools.register(crate::builtins::traditional::SessionTool::list(
@@ -709,18 +815,6 @@ impl AgentHost {
         code_exec.bind(Arc::downgrade(&model_tools));
         let plugins = Arc::new(plugins);
 
-        let mut startup_notices = Vec::new();
-        startup_notices.extend(self.inner.catalog.warnings().await);
-        let (backend, limits, configuration_warning) = resolve_session_backend(
-            &active,
-            &self.inner.catalog,
-            session.id(),
-            &self.inner.manager,
-        )
-        .await;
-        if let Some(warning) = configuration_warning {
-            startup_notices.push(warning);
-        }
         let model_ready = backend.is_some();
         let context_window = limits.context_window;
         let initializer = Arc::new(AgentInitializer {
@@ -739,7 +833,7 @@ impl AgentHost {
             context_state,
         ));
         runtime.set_mutation_lock(self.inner.control.mutation_lock.clone());
-        runtime.set_rollover_settings(active.compaction).await;
+        runtime.set_rollover_settings(compaction).await;
         runtime.set_max_output_tokens(spec.max_output_tokens).await;
         Ok(AgentServices {
             runtime,

@@ -16,21 +16,18 @@
 use crate::agent::{AgentHandle, AgentHost, AgentPrompt, AgentSpec, PromptContent};
 use crate::config::Config;
 use crate::prompts;
-use crate::runtime::{AgentRuntime, TurnOutcome};
+use crate::runtime::{AgentRuntime, TurnOutcome, TurnResult};
 use crate::session::{EventKind, SessionChoice, SessionUpdate};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-/// Cadence for waiting on a resumed session's recovered pending input.
-const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Progress lines stay readable anywhere: event payloads collapse onto one
 /// line bounded well inside a wide terminal row.
 const PROGRESS_LINE_LIMIT: usize = 200;
@@ -271,13 +268,15 @@ async fn run_agent(agent: &AgentHandle, prompt: &AgentPrompt, jsonl: bool) -> Re
     if runtime.turn_running().await {
         eprintln!("waiting for recovered input to settle");
     }
+    let idle = runtime.wait_until_idle();
+    tokio::pin!(idle);
     loop {
-        drain_updates(&mut updates);
-        if !runtime.turn_running().await {
-            break;
+        tokio::select! {
+            _ = &mut idle => break,
+            Ok(update) = updates.recv() => report_update(update, &mut stderr_line),
         }
-        tokio::time::sleep(SETTLE_POLL_INTERVAL).await;
     }
+    drain_updates(&mut updates);
     let after = runtime.session().latest_sequence().await?.unwrap_or(0);
     let cancellation = CancellationToken::new();
     let interrupt = cancellation.clone();
@@ -328,6 +327,7 @@ fn report_update(update: SessionUpdate, progress: &mut impl FnMut(String)) {
 /// change, model retry, notice, or error. `cancellation` interrupts the turn;
 /// the runner then keeps waiting until the interrupted turn settles, so
 /// cancelled process trees are reaped before it returns a failure.
+#[cfg(feature = "cli")]
 pub(crate) async fn run_turn(
     runtime: &Arc<AgentRuntime>,
     prompt: &str,
@@ -348,10 +348,22 @@ pub(crate) async fn run_turn(
 pub(crate) async fn run_turn_prompt(
     runtime: &Arc<AgentRuntime>,
     prompt: AgentPrompt,
+    updates: broadcast::Receiver<SessionUpdate>,
+    progress: impl FnMut(String),
+    cancellation: CancellationToken,
+) -> Result<Option<String>> {
+    Ok(drive_turn(runtime, prompt, updates, progress, cancellation)
+        .await?
+        .text)
+}
+
+pub(crate) async fn drive_turn(
+    runtime: &Arc<AgentRuntime>,
+    prompt: AgentPrompt,
     mut updates: broadcast::Receiver<SessionUpdate>,
     mut progress: impl FnMut(String),
     cancellation: CancellationToken,
-) -> Result<Option<String>> {
+) -> Result<TurnResult> {
     let mutation = runtime.session_mutation_lock().await;
     let session = runtime.session().clone();
     let mut completions = runtime.subscribe_turn_completions();
@@ -390,16 +402,22 @@ pub(crate) async fn run_turn_prompt(
                 if cancelling {
                     bail!("the turn was cancelled");
                 }
-                return match completion.outcome {
-                    TurnOutcome::Completed => Ok(Some(
+                let text = match completion.outcome {
+                    TurnOutcome::Completed => Some(
                         session.last_assistant_text().await.ok_or_else(|| {
                             anyhow!("the turn finished without an assistant answer")
                         })?,
-                    )),
-                    TurnOutcome::Archived => Ok(None),
+                    ),
+                    TurnOutcome::Archived => None,
                     TurnOutcome::Cancelled => bail!("the turn was cancelled"),
                     TurnOutcome::Failed(error) => bail!("{error}"),
                 };
+                return Ok(TurnResult {
+                    submission_id,
+                    session_id: session.id().to_owned(),
+                    outcome: completion.outcome,
+                    text,
+                });
             }
             _ = cancellation.cancelled(), if !cancelling => {
                 cancelling = true;

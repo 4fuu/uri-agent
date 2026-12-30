@@ -246,6 +246,15 @@ pub struct TurnCompletion {
     pub outcome: TurnOutcome,
 }
 
+/// A settled submission. Archiving ends the turn without assistant text.
+#[derive(Clone, Debug)]
+pub struct TurnResult {
+    pub submission_id: u64,
+    pub session_id: String,
+    pub outcome: TurnOutcome,
+    pub text: Option<String>,
+}
+
 #[derive(Clone)]
 struct PendingMessageEntry {
     persistent_id: Option<i64>,
@@ -561,6 +570,24 @@ impl AgentRuntime {
             .await
             .as_ref()
             .is_some_and(|turn| !turn.handle.is_finished())
+    }
+
+    /// Wait for the current worker, including any queued turns it picks up, to exit.
+    pub async fn wait_until_idle(&self) {
+        loop {
+            let worker = {
+                let active = self.active_turn.lock().await;
+                let Some(turn) = active.as_ref() else { return };
+                turn.cancel.clone()
+            };
+            // Only the worker holds the receiver. It needs active_turn while draining input.
+            worker.closed().await;
+            let mut active = self.active_turn.lock().await;
+            if let Some(turn) = active.take_if(|turn| turn.cancel.same_channel(&worker)) {
+                let _ = turn.handle.await;
+                return;
+            }
+        }
     }
 
     pub(crate) fn collaboration_snapshot(&self) -> (bool, usize) {
