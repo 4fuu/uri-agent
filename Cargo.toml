@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "uat"
-version = "2026.1216.0"
+version = "2026.1230.0"
 edition = "2024"
 publish = false
 autobins = false
