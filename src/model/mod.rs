@@ -18,7 +18,7 @@ mod failure;
 mod pi_messages;
 #[cfg(feature = "model")]
 mod request_transform;
-#[cfg(feature = "model")]
+#[cfg(any(feature = "agent", all(test, feature = "model")))]
 mod retry;
 #[cfg(feature = "model")]
 mod rig_backend;
@@ -32,8 +32,10 @@ use crate::config::{ActiveSettings, ConfigManager};
 use anyhow::Result;
 use async_trait::async_trait;
 pub use rig;
-pub use rig::completion::{FinishReason, ToolDefinition, Usage};
-pub use rig::message::{AssistantContent, Message, UserContent};
+pub use rig::completion::{CompletionError, FinishReason, ToolDefinition, Usage};
+pub use rig::message::{
+    AssistantContent, Message, ToolCall, ToolCallId, ToolFunction, ToolResultContent, UserContent,
+};
 #[cfg(feature = "model")]
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -41,7 +43,8 @@ use tokio::sync::mpsc;
 #[cfg(feature = "model")]
 pub(crate) use crate::model::antigravity::{ensure_antigravity_version, generation_user_agent};
 #[cfg(feature = "model")]
-pub(crate) use failure::{ModelFailure, ModelFailureKind, ModelFailurePhase};
+pub use direct::{DirectModelBackend, DirectModelBuilder};
+pub use failure::{ModelFailure, ModelFailureKind, ModelFailurePhase};
 #[cfg(feature = "agent")]
 pub(crate) use failure::{looks_like_cerebras_bodyless_overflow, looks_like_context_overflow};
 #[cfg(any(feature = "agent", all(test, feature = "model")))]
@@ -63,6 +66,42 @@ pub struct ModelRequest {
     pub tools: Vec<ToolDefinition>,
     pub estimated_context: usize,
     pub max_output_tokens: Option<usize>,
+}
+
+impl ModelRequest {
+    pub fn new(system: impl Into<String>, history: Vec<Message>) -> Self {
+        let system = system.into();
+        let estimated_context = crate::context_meter::estimate_tokens(&system, &history);
+        Self {
+            system,
+            history,
+            tools: Vec::new(),
+            estimated_context,
+            max_output_tokens: None,
+        }
+    }
+
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = tools;
+        self.estimated_context =
+            crate::context_meter::estimate_request_tokens(&self.system, &self.history, &self.tools);
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, max: usize) -> Self {
+        self.max_output_tokens = Some(max);
+        self
+    }
+}
+
+pub fn model_failure(error: &anyhow::Error) -> Option<&ModelFailure> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ModelFailure>())
+}
+
+pub fn model_failure_kind(error: &anyhow::Error) -> Option<ModelFailureKind> {
+    model_failure(error).map(ModelFailure::kind)
 }
 
 pub struct ModelResponse {

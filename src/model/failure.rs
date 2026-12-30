@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum ModelFailureKind {
+pub enum ModelFailureKind {
     ContextOverflow,
     RateLimit,
     Timeout,
@@ -21,14 +21,14 @@ pub(crate) enum ModelFailureKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ModelFailurePhase {
+pub enum ModelFailurePhase {
     Request,
     Stream,
     Response,
 }
 
 #[derive(Debug)]
-pub(crate) struct ModelFailure {
+pub struct ModelFailure {
     kind: ModelFailureKind,
     phase: ModelFailurePhase,
     status: Option<http::StatusCode>,
@@ -75,23 +75,23 @@ impl ModelFailure {
         }
     }
 
-    pub(crate) fn kind(&self) -> ModelFailureKind {
+    pub fn kind(&self) -> ModelFailureKind {
         self.kind
     }
 
-    pub(crate) fn phase(&self) -> ModelFailurePhase {
+    pub fn phase(&self) -> ModelFailurePhase {
         self.phase
     }
 
-    pub(crate) fn status(&self) -> Option<http::StatusCode> {
+    pub fn status(&self) -> Option<http::StatusCode> {
         self.status
     }
 
-    pub(crate) fn retry_after(&self) -> Option<Duration> {
+    pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
     }
 
-    pub(crate) fn provider_request_id(&self) -> Option<&str> {
+    pub fn provider_request_id(&self) -> Option<&str> {
         self.provider_request_id.as_deref()
     }
 }

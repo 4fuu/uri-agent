@@ -1,6 +1,11 @@
-use super::{ModelFailure, ModelFailureKind, ModelFailurePhase};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use super::ModelFailureKind;
+#[cfg(feature = "agent")]
+use super::{ModelFailure, ModelFailurePhase};
+use std::time::Duration;
+#[cfg(feature = "agent")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "agent")]
 pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
@@ -66,6 +71,7 @@ pub(crate) fn model_retry_policy(kind: ModelFailureKind) -> Option<ModelRetryPol
     }
 }
 
+#[cfg(feature = "agent")]
 pub(crate) fn model_retry_delay(
     failure: &ModelFailure,
     policy: ModelRetryPolicy,
@@ -96,6 +102,7 @@ pub(crate) fn model_retry_delay(
         .min(policy.max_delay)
 }
 
+#[cfg(feature = "agent")]
 pub(crate) fn model_retry_reason(failure: &ModelFailure, policy: ModelRetryPolicy) -> String {
     let phase = match failure.phase() {
         ModelFailurePhase::Request => "request",
@@ -116,4 +123,23 @@ pub(crate) fn model_retry_reason(failure: &ModelFailure, policy: ModelRetryPolic
         reason.push_str(&format!("; request id {request_id}"));
     }
     reason
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_policy_retries_with_capped_backoff() {
+        let policy = model_retry_policy(ModelFailureKind::RateLimit).unwrap();
+        assert_eq!(policy.max_retries, 20);
+        assert_eq!(policy.base_delay, Duration::from_secs(1));
+        assert_eq!(policy.max_delay, Duration::from_secs(30));
+        assert_eq!(policy.reason, "rate limit");
+    }
+
+    #[test]
+    fn authentication_failures_are_not_retried() {
+        assert!(model_retry_policy(ModelFailureKind::Authentication).is_none());
+    }
 }
