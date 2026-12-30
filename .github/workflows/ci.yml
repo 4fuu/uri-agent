@@ -77,7 +77,7 @@ jobs:
       - name: Run platform-sensitive tests
         shell: bash
         run: |
-          cargo test --package uat-core --lib -- \
+          cargo test --package uat-core --all-features --lib -- \
             --skip 'catalog::' \
             --skip 'compaction::tests' \
             --skip 'keymap::tests' \

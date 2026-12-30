@@ -11,13 +11,11 @@ pub(crate) mod mcp;
 mod project;
 pub(crate) mod tool_search;
 pub(crate) mod traditional;
-mod uat_docs;
 
 #[cfg(feature = "mcp")]
 pub use mcp::authorize_oauth;
 #[cfg(feature = "cli")]
 pub(crate) use mcp::{GLOBAL_CONFIG as MCP_GLOBAL_CONFIG, PROJECT_CONFIG as MCP_PROJECT_CONFIG};
-pub use uat_docs::docs_output;
 
 use crate::environment::display_path;
 use crate::plugin::{Plugin, PluginRegistry};

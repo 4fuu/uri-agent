@@ -76,13 +76,11 @@ Rust 项目：
 uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
 ```
 
-- `default-features = false` 提供工具/插件组合、`ModelBackend` trait 和上下文
-  计量能力，且不会链接 zvec。
+- `uat-core` 现在默认不开启任何可选功能。基础库提供工具和插件组合、`ModelBackend` trait 和上下文计量。上面示例中的旧标签仍默认启用 `cli` 和 `retrieval`，请保留 `default-features = false`。
 - `code-exec` 增加 `CodeExecRunner` 和 `code_exec` 工具；`model` 增加
   `DirectModelBuilder` 和 `ModelFailureKind`；`agent` 增加 `AgentHostBuilder`
   和 `AgentHandle::run_turn`。
-- 不启用 `retrieval` 时无需链接 `libzvec_c_api`；默认 features
-  （`["cli", "retrieval"]`）保持 `uat` 二进制行为不变。
+- 只有 `retrieval` 需要链接 `libzvec_c_api`。根包 `uat` 仍默认启用 `cli` 和 `retrieval`。
 - **许可证**：`uat-core` 采用 `MIT OR Apache-2.0` 双许可
   （`crates/uat-core/LICENSE-MIT`、`LICENSE-APACHE`）；`uat` CLI 包和二进制
   仍采用 MITNC-1.0（`LICENSE`）。如果希望继续写 `use uat::...` 并保留宽松

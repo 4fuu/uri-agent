@@ -140,7 +140,7 @@ jobs:
           UAT_TEST_RETRIEVAL_ASSETS: ${{ runner.temp }}/stage
           ZVEC_LIB_DIR: ${{ runner.temp }}/stage
           LD_LIBRARY_PATH: ${{ runner.temp }}/stage
-        run: cargo test --locked --package uat-core --lib retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
+        run: cargo test --locked --package uat-core --all-features --lib retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
       - name: Build Linux binary against target glibc ceiling
         if: runner.os == 'Linux'
         shell: bash

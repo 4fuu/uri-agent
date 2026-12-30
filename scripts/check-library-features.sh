@@ -19,7 +19,7 @@ core=(-p uat-core)
 tree_has() {
   local pattern="$1"
   shift
-  cargo tree --locked "${core[@]}" "$@" --prefix none | grep -Eq "$pattern"
+  cargo tree --locked "${core[@]}" "$@" --prefix none | grep -E "$pattern" >/dev/null
 }
 
 assert_absent() {
@@ -45,6 +45,7 @@ assert_present() {
 
 echo "== Checking dependency-graph isolation on uat-core =="
 no_default=(--no-default-features)
+diff -u <(cargo tree --locked "${core[@]}") <(cargo tree --locked "${core[@]}" "${no_default[@]}")
 assert_absent '(^| )zvec-rust ' "default-features = false" "${no_default[@]}"
 assert_absent '(^| )boa_engine ' "default-features = false" "${no_default[@]}"
 assert_absent '(^| )tokio-rusqlite ' "default-features = false" "${no_default[@]}"
@@ -66,6 +67,9 @@ assert_absent '(^| )axum ' "features = [agent,code-exec]" "${agent_ce_args[@]}"
 assert_absent '(^| )rmcp ' "features = [agent,code-exec]" "${agent_ce_args[@]}"
 assert_absent '(^| )clap ' "features = [agent,code-exec]" "${agent_ce_args[@]}"
 assert_absent '(^| )agent-client-protocol ' "features = [agent,code-exec]" "${agent_ce_args[@]}"
+
+echo "== Verifying the standalone uat-core archive =="
+cargo package --locked --allow-dirty "${core[@]}"
 
 echo "== Checking uat-core feature matrix (--locked) =="
 for features in "" model code-exec mcp retrieval agent "agent,code-exec" serve acp cli; do

@@ -10,7 +10,7 @@ Workspace layout (`uat-core` is MIT OR Apache-2.0; root package `uat` is the MIT
 
 - Root `Cargo.toml` and `src/` belong to package `uat` (MITNC-1.0): `src/main.rs`
   is the `uat` CLI binary entry point, and `src/lib.rs` is a compatibility
-  `pub use uat_core::*` re-export.
+  re-export that also exposes the CLI's embedded documents (`src/uat_docs.rs`).
 - `crates/uat-core/` is package `uat-core` (Rust import `uat_core`, MIT OR
   Apache-2.0) and owns all library code, features, and unit tests.
 
@@ -66,7 +66,7 @@ exercise the native retrieval path:
 ```bash
 UAT_TEST_RETRIEVAL_ASSETS="$stage" ZVEC_LIB_DIR="$stage" \
   LD_LIBRARY_PATH="$stage${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  cargo test --locked --package uat-core --lib \
+  cargo test --locked --package uat-core --all-features --lib \
   retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
 ```
 
@@ -167,7 +167,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 The full suite has one ignored test that needs staged retrieval assets:
 
 ```bash
-cargo test --locked --package uat-core --lib \
+cargo test --locked --package uat-core --all-features --lib \
   retrieval::tests::bundled_assets_rebuild_and_search -- --ignored --exact
 ```
 
@@ -182,7 +182,7 @@ cargo build --bin uat
 For allocator, executor, binding, or WSS changes, run the remote integration tests:
 
 ```bash
-cargo test --package uat-core --lib remote::
+cargo test --package uat-core --all-features --lib remote::
 ```
 
 Start the HTTP server and exercise `GET /v1/health`, `POST /v1/sessions`, `POST /v1/messages`, and
@@ -197,8 +197,8 @@ see extra runnable providers.
 
 Library features live on package `uat-core` (`crates/uat-core/Cargo.toml`) and
 are exposed as Rust crate `uat_core`: `model`, `agent`, `code-exec`, `mcp`,
-`retrieval`, `serve`, `acp`, and `cli`, with `default = ["cli", "retrieval"]`.
-Root package `uat` forwards the same feature names to `uat-core` and builds the
+`retrieval`, `serve`, `acp`, and `cli`, with `default = []`.
+Root package `uat` defaults to `cli` and `retrieval`, forwards the same feature names to `uat-core` and builds the
 `uat` binary via `required-features = ["cli"]`. Both packages share the same
 `YYYY.MDD.REVISION` version (`scripts/set-version.py` updates both manifests
 and `Cargo.lock`), and both remain `publish = false` (consumed via git).
@@ -208,7 +208,7 @@ License boundary:
   `LICENSE-APACHE` inside that directory, SPDX `license = "MIT OR Apache-2.0"`).
 - Root package `uat` is licensed **MITNC-1.0** (`LICENSE`).
 - New reusable/library code belongs in `crates/uat-core/`. Root `src/` holds only
-  CLI dispatch (`src/main.rs`) and the compatibility re-export (`src/lib.rs`).
+  CLI dispatch (`src/main.rs`), embedded CLI docs (`src/uat_docs.rs`) and the compatibility re-export (`src/lib.rs`).
   Do not move MITNC-1.0-only logic into `uat-core`.
 
 Keep `zvec-rust`, `zvec-rust-sys`, `tokenizers`, `safetensors`, `half`, and
@@ -217,7 +217,7 @@ consumers never link `libzvec_c_api`. Keep shared pure types in `src/types.rs`
 and `AgentEnvironment` in `src/environment.rs` so base modules never need
 `config` or `agent` types.
 
-Run the library feature matrix and external consumer fixtures (no zvec assets
+Run the standalone Cargo package verification, library feature matrix and external consumer fixtures (no zvec assets
 required; runs with `LD_LIBRARY_PATH` unset and isolated config directories):
 
 ```bash

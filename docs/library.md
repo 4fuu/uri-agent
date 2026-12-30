@@ -52,16 +52,17 @@ for anything else).
 
 ## Cargo features
 
-`default = ["cli", "retrieval"]` on `uat-core` includes every subsystem used by
-the `uat` CLI (and `cli` compiles the CLI config/types/execute helpers). The root
-package `uat` forwards the same feature names to `uat-core` and is what builds
-the `uat` executable.
+`uat-core` enables no optional features by default. The root `uat` package still enables `cli` and `retrieval` and forwards them to `uat-core`. Cargo combines features across dependents, so use `cargo tree -p uat-core` in this repository to inspect the library alone.
 
-| Feature | Enables | Pulls in | Default |
+When upgrading from `v2026.1230.0`, explicitly enable the features you use. Set `features = ["cli", "retrieval"]` to restore the previous library defaults. Keep `default-features = false` in the example above because it pins the older tag.
+
+The CLI package owns the embedded documentation. `uat docs` and `uat::builtins::docs_output` are unchanged. `uat_core::builtins::docs_output` is no longer available. Applications using only the permissively licensed library can link to the [documentation index](https://github.com/4fuu/uri-agent/tree/main/docs) instead.
+
+| Feature | Enables | Pulls in | Enabled by default in root `uat` |
 | --- | --- | --- | --- |
 | *(none)* | `ModelTool`, `ModelToolRegistry`, `Plugin`, `PluginRegistry`, `ModelBackend` trait, workspace tools (`read`, `write`, `edit`, `bash`, `grep`, `apply_patch`), `context_meter`, `AgentEnvironment` (including `in_memory()`), `prompts`, `context_block` | No zvec, SQLite, Boa, MCP, or HTTP-server dependencies | Yes (base of every build) |
-| `model` | Provider model catalog, OAuth, and `configured_backend` plus `DirectModelBuilder` / `DirectModelBackend` | `tokio-tungstenite`, `bytes`, `getrandom` | Via `agent` |
-| `agent` | SQLite `Session`, `AgentRuntime`, `AgentHost`, `AgentHostBuilder`, `AgentHandle::run_turn`, remote tool routing | `model`, `tokio-rusqlite` | Via `cli` |
+| `model` | Provider model catalog, OAuth, and `configured_backend` plus `DirectModelBuilder` / `DirectModelBackend` | `tokio-tungstenite`, `bytes`, `getrandom`, `chrono`, `futures-util` | Via `agent` |
+| `agent` | SQLite `Session`, `AgentRuntime`, `AgentHost`, `AgentHostBuilder`, `AgentHandle::run_turn`, remote tool routing | `model`, `tokio-rusqlite`, Tokio standard I/O and signals | Via `cli` |
 | `code-exec` | `code_exec` tool, `CodeExecTool`, `CodeExecRunner`, `tool_search` | `boa_engine` | Via `cli` |
 | `mcp` | MCP client plugin and MCP modules inside `code_exec` | `model`, `rmcp`, `jsonschema` | Via `cli` / `serve` |
 | `retrieval` | `semantic_search` and semantic/hybrid `context` search backed by zvec | `zvec-rust`, `zvec-rust-sys`, `tokenizers`, `safetensors`, `half`, `ignore`; **links `libzvec_c_api` at link time** | Yes |

@@ -5,3 +5,10 @@
 //! package (MIT OR Apache-2.0) and import `uat_core` directly.
 
 pub use uat_core::*;
+
+mod uat_docs;
+
+pub mod builtins {
+    pub use crate::uat_docs::docs_output;
+    pub use uat_core::builtins::*;
+}

@@ -19,8 +19,9 @@ the `uat` CLI binary and is licensed under MITNC-1.0. Depend on `uat-core` (and
 
 ## Using it
 
+The library enables no optional features by default. Only `retrieval` requires `libzvec_c_api`.
 See the repository's [library guide](https://github.com/4fuu/uri-agent/blob/main/docs/library.md)
-for Cargo features (`default-features = false` avoids linking `libzvec_c_api`),
+for Cargo features and
 `CodeExecRunner`, `DirectModelBuilder`, and `AgentHostBuilder` examples.
 
 `uat-core` is not published to crates.io (`publish = false`); depend on it via

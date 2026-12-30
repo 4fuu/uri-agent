@@ -88,13 +88,11 @@ and Cargo features:
 uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.0", default-features = false, features = ["agent", "code-exec"] }
 ```
 
-- `default-features = false` provides tool/plugin composition, the `ModelBackend`
-  trait, and context metering without linking zvec.
+- `uat-core` now enables no optional features by default. The base library provides tool/plugin composition, the `ModelBackend` trait, and context metering. Keep `default-features = false` for the tag above, which still enables `cli` and `retrieval` by default.
 - `code-exec` adds `CodeExecRunner` and the `code_exec` tool; `model` adds
   `DirectModelBuilder` and `ModelFailureKind`; `agent` adds `AgentHostBuilder`
   and `AgentHandle::run_turn`.
-- Omitting `retrieval` removes the `libzvec_c_api` link requirement; default
-  features (`["cli", "retrieval"]`) keep the `uat` binary unchanged.
+- Only `retrieval` requires `libzvec_c_api`. The root `uat` package still enables `cli` and `retrieval` by default.
 - **Licenses**: `uat-core` is `MIT OR Apache-2.0` (`crates/uat-core/LICENSE-MIT`,
   `LICENSE-APACHE`). The `uat` CLI package and binary remain under MITNC-1.0
   (`LICENSE`). To write `use uat::...` under the permissive license, alias the

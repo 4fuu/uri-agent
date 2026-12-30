@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-uat-core = { path = "../../../crates/uat-core", default-features = false }
+uat-core = { path = "../../../crates/uat-core" }
 anyhow = "1"
 async-trait = "0.1"
 serde_json = "1"
