@@ -1,15 +1,20 @@
+#[cfg(feature = "agent")]
 use super::collaboration::{self, CollaborationState};
+#[cfg(feature = "agent")]
 use super::context::{self, ContextSearchMode, ContextState, HistorySearchArgs, UserSearchArgs};
 use super::grep;
+#[cfg(feature = "code-exec")]
 use super::tool_search::describe_catalog;
 use super::{EditableText, atomic_write, normalize_line_endings, resolve_path};
-use crate::config::display_path;
+use crate::environment::display_path;
 use crate::image_processing::{ImageKind, PreparedImage, image_note, prepare_image};
 use crate::plugin::{
-    ModelTool, ModelToolDescriptor, ModelToolOutput, ModelToolRegistry, Plugin, PluginDownloads,
-    PluginHost, ToolCatalog, ToolCatalogCall,
+    ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginDownloads, PluginHost,
 };
+#[cfg(feature = "code-exec")]
+use crate::plugin::{ModelToolRegistry, ToolCatalog, ToolCatalogCall};
 use crate::process::ProcessTree;
+#[cfg(feature = "retrieval")]
 use crate::retrieval::SearchMode;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -19,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(feature = "code-exec")]
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::fs;
@@ -33,19 +39,20 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Traditional coding tools for the simple mode. They operate on the same
 /// working directory and process boundary as the rest of the session.
-pub(super) struct TraditionalToolsPlugin {
+pub(crate) struct TraditionalToolsPlugin {
     cwd: PathBuf,
     sanitize_environment: bool,
 }
 
 impl TraditionalToolsPlugin {
-    pub(super) fn new(cwd: &Path) -> Self {
+    pub(crate) fn new(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
             sanitize_environment: false,
         }
     }
 
+    #[cfg(feature = "serve")]
     pub(super) fn new_sanitized(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
@@ -62,6 +69,7 @@ impl Plugin for TraditionalToolsPlugin {
             EditTool::new(&self.cwd).descriptor(),
             BashTool::new(&self.cwd, self.sanitize_environment).descriptor(),
             search_descriptor(SearchToolKind::Grep),
+            #[cfg(feature = "retrieval")]
             search_descriptor(SearchToolKind::Semantic),
         ]
     }
@@ -75,6 +83,7 @@ impl Plugin for TraditionalToolsPlugin {
         let downloads = host.downloads()?;
         host.model_tools
             .register(SearchTool::grep(&self.cwd, downloads.clone()))?;
+        #[cfg(feature = "retrieval")]
         host.model_tools
             .register(SearchTool::semantic_search(&self.cwd, downloads))?;
         Ok(())
@@ -274,7 +283,7 @@ pub(super) struct WriteBinaryTool {
 }
 
 impl WriteBinaryTool {
-    pub(super) fn new(cwd: &Path) -> Self {
+    pub(crate) fn new(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
         }
@@ -531,6 +540,7 @@ impl ModelTool for BashTool {
 #[derive(Clone, Copy)]
 enum SearchToolKind {
     Grep,
+    #[cfg(feature = "retrieval")]
     Semantic,
 }
 
@@ -551,6 +561,7 @@ fn search_descriptor(kind: SearchToolKind) -> ModelToolDescriptor {
                 "additionalProperties": false
             }),
         },
+        #[cfg(feature = "retrieval")]
         SearchToolKind::Semantic => ModelToolDescriptor {
             name: "semantic_search".to_string(),
             description: "Search readable text files by concept, including code, documentation, and configuration. Uses local hybrid retrieval and returns ranked fragments. Binary, non-UTF-8, and files larger than 1 MiB are skipped. Relative roots resolve from the startup working directory.".to_string(),
@@ -585,6 +596,7 @@ impl SearchTool {
         }
     }
 
+    #[cfg(feature = "retrieval")]
     fn semantic_search(cwd: &Path, downloads: PluginDownloads) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
@@ -612,6 +624,7 @@ impl ModelTool for SearchTool {
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
         let tool = match self.kind {
             SearchToolKind::Grep => "grep",
+            #[cfg(feature = "retrieval")]
             SearchToolKind::Semantic => "semantic_search",
         };
         let arguments: SearchArguments = serde_json::from_value(arguments.clone())
@@ -631,6 +644,7 @@ impl ModelTool for SearchTool {
             )
             .await
             .map(Into::into),
+            #[cfg(feature = "retrieval")]
             SearchToolKind::Semantic => grep::semantic_search(
                 &self.cwd,
                 root,
@@ -645,6 +659,7 @@ impl ModelTool for SearchTool {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Clone, Copy)]
 enum NotesOperation {
     List,
@@ -654,6 +669,7 @@ enum NotesOperation {
     Delete,
 }
 
+#[cfg(feature = "agent")]
 impl NotesOperation {
     fn name(self) -> &'static str {
         match self {
@@ -666,12 +682,14 @@ impl NotesOperation {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Clone)]
 pub(crate) struct NotesTool {
     state: ContextState,
     op: NotesOperation,
 }
 
+#[cfg(feature = "agent")]
 impl NotesTool {
     pub(crate) fn list(state: ContextState) -> Self {
         Self {
@@ -709,6 +727,7 @@ impl NotesTool {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NotesArguments {
@@ -719,6 +738,7 @@ struct NotesArguments {
     limit: Option<usize>,
 }
 
+#[cfg(feature = "agent")]
 #[async_trait]
 impl ModelTool for NotesTool {
     fn descriptor(&self) -> ModelToolDescriptor {
@@ -803,6 +823,7 @@ impl ModelTool for NotesTool {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Clone, Copy)]
 enum ContextOperation {
     Status,
@@ -820,6 +841,7 @@ enum ContextOperation {
     Reindex,
 }
 
+#[cfg(feature = "agent")]
 impl ContextOperation {
     fn name(self) -> &'static str {
         match self {
@@ -880,12 +902,14 @@ impl ContextOperation {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Clone)]
 pub(crate) struct ContextTool {
     state: ContextState,
     op: ContextOperation,
 }
 
+#[cfg(feature = "agent")]
 impl ContextTool {
     pub(crate) fn status(state: ContextState) -> Self {
         Self {
@@ -979,10 +1003,12 @@ impl ContextTool {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyArguments {}
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextUsersArguments {
@@ -990,6 +1016,7 @@ struct ContextUsersArguments {
     limit: Option<usize>,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextSearchUsersArguments {
@@ -1000,6 +1027,7 @@ struct ContextSearchUsersArguments {
     limit: Option<usize>,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextHistoryArguments {
@@ -1009,6 +1037,7 @@ struct ContextHistoryArguments {
     types: Option<Vec<String>>,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextSearchArguments {
@@ -1021,6 +1050,7 @@ struct ContextSearchArguments {
     limit: Option<usize>,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextAroundArguments {
@@ -1030,6 +1060,7 @@ struct ContextAroundArguments {
     types: Option<Vec<String>>,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextRecordArguments {
@@ -1038,12 +1069,14 @@ struct ContextRecordArguments {
     limit: Option<usize>,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextNoteArguments {
     id: String,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextNoteContextArguments {
@@ -1054,12 +1087,14 @@ struct ContextNoteContextArguments {
     types: Option<Vec<String>>,
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextRolloverArguments {
     handoff: Option<String>,
 }
 
+#[cfg(feature = "agent")]
 fn context_schema(properties: Value, required: Value) -> Value {
     json!({
         "type": "object",
@@ -1069,6 +1104,7 @@ fn context_schema(properties: Value, required: Value) -> Value {
     })
 }
 
+#[cfg(feature = "agent")]
 fn context_types_property() -> Value {
     json!({
         "type": "array",
@@ -1081,6 +1117,7 @@ fn context_types_property() -> Value {
     })
 }
 
+#[cfg(feature = "agent")]
 fn context_mode_property() -> Value {
     json!({
         "type": "string",
@@ -1089,6 +1126,7 @@ fn context_mode_property() -> Value {
     })
 }
 
+#[cfg(feature = "agent")]
 #[async_trait]
 impl ModelTool for ContextTool {
     fn descriptor(&self) -> ModelToolDescriptor {
@@ -1280,10 +1318,12 @@ impl ModelTool for ContextTool {
     }
 }
 
+#[cfg(feature = "agent")]
 fn required_field(value: Option<String>, field: &str, tool: &str) -> Result<String> {
     value.ok_or_else(|| anyhow::anyhow!("{tool} requires `{field}`"))
 }
 
+#[cfg(feature = "agent")]
 #[derive(Clone, Copy)]
 enum SessionOperation {
     Send,
@@ -1293,6 +1333,7 @@ enum SessionOperation {
     Restore,
 }
 
+#[cfg(feature = "agent")]
 impl SessionOperation {
     fn name(self) -> &'static str {
         match self {
@@ -1315,12 +1356,14 @@ impl SessionOperation {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Clone)]
 pub(crate) struct SessionTool {
     state: CollaborationState,
     op: SessionOperation,
 }
 
+#[cfg(feature = "agent")]
 impl SessionTool {
     pub(crate) fn send(state: CollaborationState) -> Self {
         Self {
@@ -1358,6 +1401,7 @@ impl SessionTool {
     }
 }
 
+#[cfg(feature = "agent")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionArguments {
@@ -1369,6 +1413,7 @@ struct SessionArguments {
     in_reply_to: Option<String>,
 }
 
+#[cfg(feature = "agent")]
 #[async_trait]
 impl ModelTool for SessionTool {
     fn descriptor(&self) -> ModelToolDescriptor {
@@ -1483,34 +1528,38 @@ impl ModelTool for SessionTool {
     }
 }
 
+#[cfg(feature = "code-exec")]
 /// Runs model-written JavaScript scripts against the same tool registry. Only
 /// the script's `text(...)` and `print` output and its returned value reach the
 /// model.
 #[derive(Clone)]
-pub(crate) struct CodeExecTool {
+pub struct CodeExecTool {
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
     catalog: Arc<ToolCatalog>,
 }
 
+#[cfg(feature = "code-exec")]
 impl CodeExecTool {
-    pub(crate) fn new(catalog: Arc<ToolCatalog>) -> Self {
+    pub fn new(catalog: Arc<ToolCatalog>) -> Self {
         Self {
             tools: Arc::new(OnceLock::new()),
             catalog,
         }
     }
 
-    pub(crate) fn bind(&self, tools: Weak<ModelToolRegistry>) {
+    pub fn bind(&self, tools: Weak<ModelToolRegistry>) {
         let _ = self.tools.set(tools);
     }
 }
 
+#[cfg(feature = "code-exec")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodeExecArguments {
     code: String,
 }
 
+#[cfg(feature = "code-exec")]
 #[async_trait]
 impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
@@ -1588,26 +1637,31 @@ impl ModelTool for CodeExecTool {
     }
 }
 
+#[cfg(feature = "code-exec")]
 #[derive(Clone, Copy)]
 enum JsArgKind {
     String,
     OptionalString,
     OptionalNumber,
+    #[cfg(feature = "mcp")]
     Json,
 }
 
+#[cfg(feature = "code-exec")]
 struct DirectFunction {
     js_name: &'static str,
     tool_name: &'static str,
     args: &'static [(&'static str, JsArgKind)],
 }
 
+#[cfg(all(feature = "code-exec", feature = "mcp"))]
 struct McpFunction {
     js_name: &'static str,
     op: &'static str,
     args: &'static [(&'static str, JsArgKind)],
 }
 
+#[cfg(feature = "code-exec")]
 const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     DirectFunction {
         js_name: "tool_search",
@@ -1661,6 +1715,7 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
             ("limit", JsArgKind::OptionalNumber),
         ],
     },
+    #[cfg(feature = "retrieval")]
     DirectFunction {
         js_name: "semantic_search",
         tool_name: "semantic_search",
@@ -1711,6 +1766,17 @@ const DIRECT_FUNCTIONS: &[DirectFunction] = &[
     },
 ];
 
+#[cfg(all(feature = "code-exec", not(feature = "acp")))]
+pub(super) fn argument_position(tool: &str, name: &str) -> Option<usize> {
+    DIRECT_FUNCTIONS
+        .iter()
+        .find(|function| function.tool_name == tool)?
+        .args
+        .iter()
+        .position(|(argument, _)| *argument == name)
+}
+
+#[cfg(all(feature = "code-exec", feature = "mcp"))]
 const MCP_FUNCTIONS: &[McpFunction] = &[
     McpFunction {
         js_name: "list_servers",
@@ -1844,6 +1910,7 @@ const MCP_FUNCTIONS: &[McpFunction] = &[
     },
 ];
 
+#[cfg(feature = "code-exec")]
 macro_rules! native_function {
     ($closure:expr) => {{
         // SAFETY: closures capture only Rust-owned handles and static argument specs.
@@ -1851,6 +1918,7 @@ macro_rules! native_function {
     }};
 }
 
+#[cfg(feature = "code-exec")]
 fn register_code_exec_functions(
     context: &mut boa_engine::Context,
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
@@ -1863,15 +1931,20 @@ fn register_code_exec_functions(
     for function in DIRECT_FUNCTIONS {
         register_direct_function(context, function, tools.clone(), stop_output.clone())?;
     }
+    #[cfg(feature = "mcp")]
     for function in MCP_FUNCTIONS {
         register_mcp_function(context, function, tools.clone())?;
     }
     register_module_functions(context, tools, catalog, stop_output)?;
-    let prelude = mcp_prelude();
-    context.eval(boa_engine::Source::from_bytes(prelude.as_bytes()))?;
+    #[cfg(feature = "mcp")]
+    {
+        let prelude = mcp_prelude();
+        context.eval(boa_engine::Source::from_bytes(prelude.as_bytes()))?;
+    }
     Ok(())
 }
 
+#[cfg(feature = "code-exec")]
 fn register_output_function(
     context: &mut boa_engine::Context,
     name: &str,
@@ -1890,6 +1963,7 @@ fn register_output_function(
     context.register_global_builtin_callable(boa_engine::JsString::from(name), 1, function)
 }
 
+#[cfg(feature = "code-exec")]
 fn register_direct_function(
     context: &mut boa_engine::Context,
     function: &DirectFunction,
@@ -1912,6 +1986,7 @@ fn register_direct_function(
     )
 }
 
+#[cfg(feature = "code-exec")]
 fn register_module_functions(
     context: &mut boa_engine::Context,
     tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
@@ -1937,75 +2012,78 @@ fn register_module_functions(
         builtin,
     )?;
 
-    let mcp_tools = tools.clone();
-    let mcp_stop = stop_output.clone();
-    let mcp = native_function!(move |_this, args, context| {
-        let server = js_string(
-            args.first()
-                .ok_or_else(|| js_error("MCP server is required"))?,
-            context,
-        )?;
-        let tool = js_string(
-            args.get(1)
-                .ok_or_else(|| js_error("MCP tool is required"))?,
-            context,
-        )?;
-        let arguments = optional_json_argument(&args[2..], context)?;
-        let output = call_tool(
-            &mcp_tools,
-            "mcp",
-            json!({"op": "call", "server": server, "tool": tool, "arguments": arguments}),
-        )
-        .map_err(|error| js_error(format!("{error:#}")))?;
-        tool_output_to_js_value(output, &mcp_stop, context)
-    });
-    context.register_global_builtin_callable(
-        boa_engine::JsString::from("__uat_mcp_tool"),
-        3,
-        mcp,
-    )?;
-
-    let resource_tools = tools.clone();
-    let resource_stop = stop_output.clone();
-    let resource = native_function!(move |_this, args, context| {
-        let server = js_string(
-            args.first()
-                .ok_or_else(|| js_error("MCP resource server is required"))?,
-            context,
-        )?;
-        let operation = js_string(
-            args.get(1)
-                .ok_or_else(|| js_error("MCP resource operation is required"))?,
-            context,
-        )?;
-        let mut arguments = optional_json_argument(&args[2..], context)?;
-        if operation == "expand" {
-            arguments = json!({
-                "op": "resource_expand",
-                "server": server,
-                "arguments": arguments,
-            });
-        } else {
-            arguments["op"] = json!(match operation.as_str() {
-                "list" => "resource_list",
-                "templates" => "resource_templates",
-                "get" => "resource_read",
-                "subscribe" => "resource_subscribe",
-                "unsubscribe" => "resource_unsubscribe",
-                other => return Err(js_error(format!("unknown MCP resource operation {other}"))),
-            });
-            arguments["server"] = json!(server);
-        }
-        let output = call_tool(&resource_tools, "mcp", arguments)
+    #[cfg(feature = "mcp")]
+    {
+        let mcp_tools = tools.clone();
+        let mcp_stop = stop_output.clone();
+        let mcp = native_function!(move |_this, args, context| {
+            let server = js_string(
+                args.first()
+                    .ok_or_else(|| js_error("MCP server is required"))?,
+                context,
+            )?;
+            let tool = js_string(
+                args.get(1)
+                    .ok_or_else(|| js_error("MCP tool is required"))?,
+                context,
+            )?;
+            let arguments = optional_json_argument(&args[2..], context)?;
+            let output = call_tool(
+                &mcp_tools,
+                "mcp",
+                json!({"op": "call", "server": server, "tool": tool, "arguments": arguments}),
+            )
             .map_err(|error| js_error(format!("{error:#}")))?;
-        tool_output_to_js_value(output, &resource_stop, context)
-    });
-    context.register_global_builtin_callable(
-        boa_engine::JsString::from("__uat_mcp_resource"),
-        3,
-        resource,
-    )?;
+            tool_output_to_js_value(output, &mcp_stop, context)
+        });
+        context.register_global_builtin_callable(
+            boa_engine::JsString::from("__uat_mcp_tool"),
+            3,
+            mcp,
+        )?;
 
+        let resource_tools = tools.clone();
+        let resource_stop = stop_output.clone();
+        let resource = native_function!(move |_this, args, context| {
+            let server = js_string(
+                args.first()
+                    .ok_or_else(|| js_error("MCP resource server is required"))?,
+                context,
+            )?;
+            let operation = js_string(
+                args.get(1)
+                    .ok_or_else(|| js_error("MCP resource operation is required"))?,
+                context,
+            )?;
+            let mut arguments = optional_json_argument(&args[2..], context)?;
+            if operation == "expand" {
+                arguments = json!({
+                    "op": "resource_expand",
+                    "server": server,
+                    "arguments": arguments,
+                });
+            } else {
+                arguments["op"] = json!(match operation.as_str() {
+                    "list" => "resource_list",
+                    "templates" => "resource_templates",
+                    "get" => "resource_read",
+                    "subscribe" => "resource_subscribe",
+                    "unsubscribe" => "resource_unsubscribe",
+                    other =>
+                        return Err(js_error(format!("unknown MCP resource operation {other}"))),
+                });
+                arguments["server"] = json!(server);
+            }
+            let output = call_tool(&resource_tools, "mcp", arguments)
+                .map_err(|error| js_error(format!("{error:#}")))?;
+            tool_output_to_js_value(output, &resource_stop, context)
+        });
+        context.register_global_builtin_callable(
+            boa_engine::JsString::from("__uat_mcp_resource"),
+            3,
+            resource,
+        )?;
+    }
     let describe_tools = catalog.clone();
     let describe = native_function!(move |_this, args, context| {
         let name = js_string(
@@ -2030,6 +2108,7 @@ fn register_module_functions(
     Ok(())
 }
 
+#[cfg(feature = "code-exec")]
 fn optional_json_argument(
     args: &[boa_engine::JsValue],
     context: &mut boa_engine::Context,
@@ -2041,6 +2120,7 @@ fn optional_json_argument(
     }
 }
 
+#[cfg(feature = "code-exec")]
 fn module_prelude(catalog: &ToolCatalog) -> String {
     let mut prelude = String::new();
     for entry in catalog
@@ -2048,6 +2128,10 @@ fn module_prelude(catalog: &ToolCatalog) -> String {
         .iter()
         .filter(|entry| entry.script_only && entry.module != "mcp" && entry.module != "tools")
     {
+        #[cfg(not(feature = "mcp"))]
+        if !matches!(entry.call, ToolCatalogCall::Builtin { .. }) {
+            continue;
+        }
         let Some((module, member)) = entry.call.call().split_once('.') else {
             continue;
         };
@@ -2070,11 +2154,13 @@ fn module_prelude(catalog: &ToolCatalog) -> String {
                 "return __uat_tool_value({}, args || {{}});",
                 serde_json::to_string(tool).unwrap_or_else(|_| "\"\"".to_string())
             ),
+            #[cfg(feature = "mcp")]
             ToolCatalogCall::McpTool { server, tool, .. } => format!(
                 "return __uat_mcp_tool({}, {}, args || {{}});",
                 serde_json::to_string(server).unwrap_or_else(|_| "\"\"".to_string()),
                 serde_json::to_string(tool).unwrap_or_else(|_| "\"\"".to_string())
             ),
+            #[cfg(feature = "mcp")]
             ToolCatalogCall::McpResource {
                 server, operation, ..
             } => format!(
@@ -2082,6 +2168,8 @@ fn module_prelude(catalog: &ToolCatalog) -> String {
                 serde_json::to_string(server).unwrap_or_else(|_| "\"\"".to_string()),
                 serde_json::to_string(operation).unwrap_or_else(|_| "\"\"".to_string())
             ),
+            #[cfg(not(feature = "mcp"))]
+            ToolCatalogCall::McpTool { .. } | ToolCatalogCall::McpResource { .. } => continue,
             ToolCatalogCall::McpOperation { .. } => continue,
         };
         prelude.push_str(&format!(
@@ -2091,6 +2179,7 @@ fn module_prelude(catalog: &ToolCatalog) -> String {
     prelude
 }
 
+#[cfg(feature = "code-exec")]
 fn tool_output_to_js(
     output: ModelToolOutput,
     stop_output: &Arc<Mutex<Option<String>>>,
@@ -2107,6 +2196,7 @@ fn tool_output_to_js(
     )))
 }
 
+#[cfg(feature = "code-exec")]
 fn tool_output_to_js_value(
     output: ModelToolOutput,
     stop_output: &Arc<Mutex<Option<String>>>,
@@ -2127,6 +2217,7 @@ fn tool_output_to_js_value(
     )))
 }
 
+#[cfg(all(feature = "code-exec", feature = "mcp"))]
 fn register_mcp_function(
     context: &mut boa_engine::Context,
     function: &McpFunction,
@@ -2147,6 +2238,7 @@ fn register_mcp_function(
     )
 }
 
+#[cfg(all(feature = "code-exec", feature = "mcp"))]
 fn mcp_prelude() -> String {
     let mut prelude = String::from("globalThis.mcp = {\n");
     for function in MCP_FUNCTIONS {
@@ -2165,6 +2257,7 @@ fn mcp_prelude() -> String {
     prelude
 }
 
+#[cfg(feature = "code-exec")]
 fn build_arguments(
     args: &[boa_engine::JsValue],
     context: &mut boa_engine::Context,
@@ -2188,6 +2281,7 @@ fn build_arguments(
                 Value::String(js_string(value, context)?)
             }
             JsArgKind::OptionalNumber => js_number_argument(value, context, name)?,
+            #[cfg(feature = "mcp")]
             JsArgKind::Json => js_json_argument(value, context, name)?,
         };
         object.insert((*name).to_string(), value);
@@ -2195,6 +2289,7 @@ fn build_arguments(
     Ok(Value::Object(object))
 }
 
+#[cfg(feature = "code-exec")]
 fn js_string(
     value: &boa_engine::JsValue,
     context: &mut boa_engine::Context,
@@ -2202,6 +2297,7 @@ fn js_string(
     Ok(value.to_string(context)?.to_std_string_escaped())
 }
 
+#[cfg(feature = "code-exec")]
 fn js_json_argument(
     value: &boa_engine::JsValue,
     context: &mut boa_engine::Context,
@@ -2222,6 +2318,7 @@ fn js_json_argument(
     Ok(value)
 }
 
+#[cfg(feature = "code-exec")]
 fn js_number_argument(
     value: &boa_engine::JsValue,
     context: &mut boa_engine::Context,
@@ -2236,6 +2333,7 @@ fn js_number_argument(
     Ok(value)
 }
 
+#[cfg(feature = "code-exec")]
 fn js_value_to_text(
     value: &boa_engine::JsValue,
     context: &mut boa_engine::Context,
@@ -2253,12 +2351,14 @@ fn js_value_to_text(
     Ok(Some(value.to_string(context)?.to_std_string_escaped()))
 }
 
+#[cfg(feature = "code-exec")]
 fn js_error(message: impl Into<String>) -> boa_engine::JsError {
     boa_engine::JsNativeError::error()
         .with_message(message.into())
         .into()
 }
 
+#[cfg(all(feature = "code-exec", feature = "mcp"))]
 fn call_mcp(
     tools: &Arc<OnceLock<Weak<ModelToolRegistry>>>,
     arguments: Value,
@@ -2271,6 +2371,7 @@ fn call_mcp(
     boa_engine::JsValue::from_json(&value, context)
 }
 
+#[cfg(feature = "code-exec")]
 fn append(sink: &Arc<Mutex<String>>, text: &str) {
     let mut output = sink.lock().expect("code_exec output lock poisoned");
     if !output.is_empty() {
@@ -2279,6 +2380,7 @@ fn append(sink: &Arc<Mutex<String>>, text: &str) {
     output.push_str(text);
 }
 
+#[cfg(feature = "code-exec")]
 fn call_tool(
     tools: &Arc<OnceLock<Weak<ModelToolRegistry>>>,
     name: &str,
@@ -2402,7 +2504,9 @@ fn truncate_output(mut output: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "code-exec", feature = "mcp"))]
     use crate::plugin::ToolCatalogEntry;
+    #[cfg(feature = "code-exec")]
     use std::sync::Arc;
 
     #[tokio::test]
@@ -2488,6 +2592,7 @@ mod tests {
         assert!(error.to_string().contains("valid base64"));
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_returns_text_for_images() {
         let directory = tempfile::tempdir().unwrap();
@@ -2509,6 +2614,7 @@ mod tests {
         assert!(output.text().contains("Read image"));
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_writes_binary_files() {
         let directory = tempfile::tempdir().unwrap();
@@ -2532,6 +2638,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "code-exec", feature = "mcp"))]
     #[test]
     fn module_prelude_builds_nested_resource_functions() {
         let catalog = ToolCatalog::new(vec![ToolCatalogEntry {
@@ -2560,10 +2667,12 @@ mod tests {
         assert!(prelude.contains("arguments.length > 1"));
     }
 
+    #[cfg(all(feature = "code-exec", feature = "mcp"))]
     struct EchoMcp {
         calls: Arc<Mutex<Vec<Value>>>,
     }
 
+    #[cfg(all(feature = "code-exec", feature = "mcp"))]
     #[async_trait]
     impl ModelTool for EchoMcp {
         fn descriptor(&self) -> ModelToolDescriptor {
@@ -2590,6 +2699,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "code-exec", feature = "mcp"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn resource_wrapper_merges_uri_and_options() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -2667,6 +2777,7 @@ mod tests {
         assert!(output.text().contains("found"));
     }
 
+    #[cfg(feature = "retrieval")]
     #[test]
     fn search_tools_have_single_action_schemas() {
         let grep = search_descriptor(SearchToolKind::Grep);
@@ -2680,8 +2791,10 @@ mod tests {
         assert_eq!(semantic.parameters["properties"]["limit"]["maximum"], 50);
     }
 
+    #[cfg(feature = "code-exec")]
     struct EchoTool;
 
+    #[cfg(feature = "code-exec")]
     #[async_trait]
     impl ModelTool for EchoTool {
         fn descriptor(&self) -> ModelToolDescriptor {
@@ -2702,8 +2815,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "code-exec")]
     struct NamedTool(&'static str);
 
+    #[cfg(feature = "code-exec")]
     #[async_trait]
     impl ModelTool for NamedTool {
         fn descriptor(&self) -> ModelToolDescriptor {
@@ -2724,10 +2839,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "code-exec")]
     async fn catalog(registry: &ModelToolRegistry) -> Arc<ToolCatalog> {
         Arc::new(registry.catalog().await.unwrap())
     }
 
+    #[cfg(all(feature = "code-exec", feature = "retrieval"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_exposes_direct_tools_and_native_session_modules() {
         let mut registry = ModelToolRegistry::new();
@@ -2760,6 +2877,7 @@ mod tests {
         assert!(result.text().ends_with("undefined"));
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_runs_a_script_and_returns_only_script_output() {
         let mut registry = ModelToolRegistry::new();
@@ -2780,6 +2898,7 @@ mod tests {
         assert!(result.text().contains("\"limit\":40"));
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_renders_nested_maps_as_json() {
         let mut registry = ModelToolRegistry::new();
@@ -2797,6 +2916,7 @@ mod tests {
         assert_eq!(result.text(), r#"{"a":1,"b":[true,"x"]}"#);
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_supports_javascript_return_and_print() {
         let mut registry = ModelToolRegistry::new();
@@ -2812,8 +2932,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.text(), "hello\n{\"ok\":true}");
+        #[cfg(not(feature = "mcp"))]
+        {
+            let globals = tool.execute(&json!({"code": "return [typeof mcp, typeof __uat_mcp_tool, typeof __uat_mcp_resource].join(',');"})).await.unwrap();
+            assert_eq!(globals.text(), "undefined,undefined,undefined");
+        }
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn tool_search_and_describe_share_the_frozen_catalog() {
         let mut registry = ModelToolRegistry::new();
@@ -2857,8 +2983,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "code-exec")]
     struct McpStubTool;
 
+    #[cfg(feature = "code-exec")]
     #[async_trait]
     impl ModelTool for McpStubTool {
         fn descriptor(&self) -> ModelToolDescriptor {
@@ -2892,6 +3020,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "code-exec", feature = "mcp"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn code_exec_calls_native_mcp_module_functions() {
         let mut registry = ModelToolRegistry::new();

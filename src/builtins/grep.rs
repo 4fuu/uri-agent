@@ -1,6 +1,7 @@
 use super::resolve_path;
-use crate::config::display_path;
+use crate::environment::display_path;
 use crate::plugin::{BinaryDownload, DownloadArchive, PluginDownloads};
+#[cfg(feature = "retrieval")]
 use crate::retrieval::{SearchFilter, SearchHit, SearchMode, code_corpus, search_live_corpus};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -9,15 +10,19 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
+#[cfg(feature = "retrieval")]
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 2_000;
+#[cfg(feature = "retrieval")]
 const MAX_SEMANTIC_LIMIT: usize = 50;
+#[cfg(feature = "retrieval")]
 const DEFAULT_SEMANTIC_LIMIT: usize = 7;
 const MAX_CONTEXT: usize = 20;
 const RIPGREP_VERSION: &str = "14.1.1";
 
+#[cfg(feature = "retrieval")]
 async fn semantic_grep(
     cwd: &Path,
     root: &Path,
@@ -65,6 +70,7 @@ pub(crate) async fn exact_search(
 }
 
 /// Semantic or hybrid text search.
+#[cfg(feature = "retrieval")]
 pub(crate) async fn semantic_search(
     cwd: &Path,
     root: &str,
@@ -140,6 +146,7 @@ async fn validate_root(resolved: &Path, scheme: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "retrieval")]
 fn format_semantic_results(hits: &[SearchHit], mode: SearchMode) -> String {
     if hits.is_empty() {
         return "No matches.\n".to_string();

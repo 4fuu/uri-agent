@@ -4,6 +4,10 @@ use crate::catalog::{
     WorkBuddyCatalogCredential, api_key_environments, supports_live_discovery,
 };
 use crate::context_meter;
+pub use crate::environment::{
+    AgentEnvironment, display_path, path_is_within, validate_environment_name,
+};
+pub(crate) use crate::environment::{read_json, write_json};
 use crate::oauth::{
     self, OauthToken, WORKBUDDY_AUTH_TOKEN_VARIABLE, WORKBUDDY_BASE_URL_VARIABLE,
     WORKBUDDY_ENVIRONMENT_VARIABLE, process_workbuddy_session, workbuddy_session_from_oauth,
@@ -11,10 +15,11 @@ use crate::oauth::{
 #[cfg(windows)]
 use crate::process::PWSH_STDIN_BOOTSTRAP;
 use crate::process::ProcessTree;
-use crate::session::SessionChoice;
+use crate::types::SessionChoice;
 use anyhow::{Context, Result, anyhow, bail};
 #[cfg(windows)]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+#[cfg(feature = "cli")]
 use clap::Parser;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -23,13 +28,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock};
+#[cfg(test)]
 use uuid::Uuid;
 
 const CONFIG_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +48,7 @@ pub enum AuthKind {
     Oauth,
 }
 
+#[cfg(feature = "cli")]
 #[derive(Clone, Parser, Debug)]
 #[command(
     name = "uat",
@@ -167,6 +174,7 @@ servers. Defaults to the current directory; it does not restrict filesystem acce
 
 /// Subcommands offered by the CLI. All global flags keep their flat form and
 /// behave exactly as before.
+#[cfg(feature = "cli")]
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum Subcommand {
     /// List documentation topics embedded in this binary, or print one to stdout.
@@ -220,6 +228,7 @@ warning on stderr. Global flags such as --offline, --provider, and --cwd go befo
     },
 }
 
+#[cfg(feature = "cli")]
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum AllocatorCliCommand {
     /// Register an allocator and print its token once.
@@ -253,6 +262,7 @@ pub enum AllocatorCliCommand {
     },
 }
 
+#[cfg(feature = "cli")]
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum ExecutorCliCommand {
     /// Connect an executor to the control plane and execute workspace tools.
@@ -266,6 +276,7 @@ pub enum ExecutorCliCommand {
     },
 }
 
+#[cfg(feature = "cli")]
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum TokenCliCommand {
     /// Create a scoped API token and print it once.
@@ -292,6 +303,7 @@ pub enum TokenCliCommand {
     Whoami,
 }
 
+#[cfg(feature = "cli")]
 #[derive(Clone, Debug, clap::Subcommand)]
 pub enum McpCommand {
     /// Authorize an OAuth-enabled MCP server with a loopback callback.
@@ -305,6 +317,7 @@ pub enum McpCommand {
 }
 
 /// Opening paragraph of `uat --help`; `-h` keeps the one-line `about`.
+#[cfg(feature = "cli")]
 const LONG_ABOUT: &str = "A script-composable coding agent with traditional tools and code_exec.
 
 UAT runs in several modes. Without mode flags it opens a line-oriented REPL in
@@ -321,6 +334,7 @@ Run `uat docs` to list the documentation embedded in this binary.";
 
 /// Example commands rendered into the long `--help` reference. The execute
 /// mode entries describe `-x`/`--execute`.
+#[cfg(feature = "cli")]
 const EXAMPLES: &[(&str, &str)] = &[
     ("uat", "Start the line REPL in the current directory"),
     (
@@ -384,6 +398,7 @@ const EXAMPLES: &[(&str, &str)] = &[
 /// variables, provider credential names, settings fields, and platform
 /// paths all render from the tables and resolvers that own them, so this
 /// text cannot drift from behavior.
+#[cfg(feature = "cli")]
 fn reference() -> String {
     use std::fmt::Write as _;
 
@@ -490,6 +505,7 @@ fn reference() -> String {
 }
 
 /// Render aligned `left`/`right` rows on their own indented lines.
+#[cfg(feature = "cli")]
 fn render_rows(rows: &[(String, String)]) -> String {
     use std::fmt::Write as _;
 
@@ -508,16 +524,19 @@ fn render_rows(rows: &[(String, String)]) -> String {
 
 /// Resolve the files-and-directories rows of the long `--help` reference
 /// from the current platform's real locations.
+#[cfg(feature = "cli")]
 fn files_reference() -> String {
     let config = config_directory()
         .map(|directory| display_path(&directory))
         .unwrap_or_else(|_| "<config>".to_string());
+    #[cfg(feature = "retrieval")]
     let cache = dirs::cache_dir()
         .map(|directory| display_path(&directory))
         .unwrap_or_else(|| "<cache>".to_string());
     let sessions = display_path(&crate::session::session_database_path(Path::new(
         "<project>",
     )));
+    #[cfg(feature = "retrieval")]
     let retrieval = format!(
         "{cache}/uat/retrieval/v{}",
         crate::retrieval::SCHEMA_VERSION
@@ -569,6 +588,7 @@ fn files_reference() -> String {
             "Project instructions included in new sessions' frozen startup context".to_string(),
         ),
         (sessions, "Append-only session storage (SQLite)".to_string()),
+        #[cfg(feature = "retrieval")]
         (
             format!("{retrieval}/"),
             "Disposable semantic indexes, rebuilt by ranked searches".to_string(),
@@ -615,8 +635,46 @@ pub struct Config {
 }
 
 impl Config {
+    #[cfg(feature = "cli")]
     pub async fn load(cli: Cli) -> Result<Self> {
-        let cwd = cli.cwd.unwrap_or(env::current_dir()?).canonicalize()?;
+        let session = if cli.continue_session {
+            SessionChoice::Latest
+        } else if let Some(id) = cli.session {
+            SessionChoice::Existing(id)
+        } else {
+            SessionChoice::New
+        };
+        Self::load_with(
+            cli.cwd.unwrap_or(env::current_dir()?),
+            cli.offline,
+            InvocationOverrides {
+                provider: cli.provider,
+                model: cli.model,
+                api_key: cli.api_key,
+                thinking: cli.thinking,
+            },
+            session,
+        )
+        .await
+    }
+
+    pub async fn load_default(cwd: PathBuf) -> Result<Self> {
+        Self::load_with(
+            cwd,
+            false,
+            InvocationOverrides::default(),
+            SessionChoice::New,
+        )
+        .await
+    }
+
+    async fn load_with(
+        cwd: PathBuf,
+        offline: bool,
+        mut overrides: InvocationOverrides,
+        session: SessionChoice,
+    ) -> Result<Self> {
+        let cwd = cwd.canonicalize()?;
         let directory = config_directory()?;
         migrate_legacy_macos_config(&directory).await?;
         fs::create_dir_all(&directory).await?;
@@ -627,30 +685,12 @@ impl Config {
         }
         let environment = Arc::new(AgentEnvironment::load(&directory).await?);
         let offline =
-            cli.offline || environment_truthy(ENV_OFFLINE) || environment_truthy(ENV_PI_OFFLINE);
+            offline || environment_truthy(ENV_OFFLINE) || environment_truthy(ENV_PI_OFFLINE);
         let catalog = Arc::new(ModelCatalog::load(&directory, offline).await?);
-        let (provider, model) = split_model_argument(&catalog, cli.provider, cli.model).await;
-        let manager = Arc::new(
-            ConfigManager::load(
-                directory,
-                &cwd,
-                catalog.clone(),
-                InvocationOverrides {
-                    provider,
-                    model,
-                    api_key: cli.api_key,
-                    thinking: cli.thinking,
-                },
-            )
-            .await?,
-        );
-        let session = if cli.continue_session {
-            SessionChoice::Latest
-        } else if let Some(id) = cli.session {
-            SessionChoice::Existing(id)
-        } else {
-            SessionChoice::New
-        };
+        (overrides.provider, overrides.model) =
+            split_model_argument(&catalog, overrides.provider, overrides.model).await;
+        let manager =
+            Arc::new(ConfigManager::load(directory, &cwd, catalog.clone(), overrides).await?);
         Ok(Self {
             manager,
             environment,
@@ -739,24 +779,6 @@ impl Config {
         self.environment.commit_reload(environment).await;
         Ok(())
     }
-}
-
-pub fn display_path(path: &Path) -> String {
-    let text = path.display().to_string();
-    let Some(rest) = text.strip_prefix(r"\\?\") else {
-        return text;
-    };
-    rest.strip_prefix(r"UNC\")
-        .map(|unc| format!(r"\\{unc}"))
-        .unwrap_or_else(|| rest.to_string())
-}
-
-/// Compare containment after stripping Windows verbatim prefixes.
-///
-/// `canonicalize` on Windows yields `\\?\C:\...` while callers often still
-/// hold `C:\...`. Component `starts_with` rejects that pair without this step.
-pub fn path_is_within(path: &Path, root: &Path) -> bool {
-    Path::new(&display_path(path)).starts_with(Path::new(&display_path(root)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -864,6 +886,7 @@ struct CompactionFile {
 /// keys), a one-line meaning, and the default applied when the field is
 /// absent. Tests pin this table against `SettingsFile`, `CompactionFile`,
 /// and the source defaults so the reference cannot drift from the loader.
+#[cfg(any(test, feature = "cli"))]
 const SETTINGS_REFERENCE: &[(&str, &str, &str)] = &[
     (
         "defaultProvider",
@@ -895,6 +918,7 @@ const SETTINGS_REFERENCE: &[(&str, &str, &str)] = &[
 
 /// A complete `settings.json` example rendered by the long `--help`
 /// reference. Tests require it to use exactly the documented fields.
+#[cfg(any(test, feature = "cli"))]
 const EXAMPLE_SETTINGS_JSON: &str = r#"{
   "defaultProvider": "anthropic",
   "defaultModel": "claude-sonnet-4-5",
@@ -911,156 +935,6 @@ const EXAMPLE_SETTINGS_JSON: &str = r#"{
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(transparent)]
 struct AuthFile(BTreeMap<String, AuthEntry>);
-
-#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub(crate) struct EnvironmentFile(BTreeMap<String, String>);
-
-impl EnvironmentFile {
-    fn validate(&self) -> Result<()> {
-        for (name, value) in &self.0 {
-            validate_environment_name(name)?;
-            validate_environment_value(value)?;
-        }
-        Ok(())
-    }
-}
-
-pub struct AgentEnvironment {
-    path: PathBuf,
-    values: RwLock<EnvironmentFile>,
-    revision: AtomicU64,
-}
-
-impl AgentEnvironment {
-    pub(crate) fn in_memory() -> Self {
-        Self {
-            path: PathBuf::new(),
-            values: RwLock::new(EnvironmentFile::default()),
-            revision: AtomicU64::new(0),
-        }
-    }
-
-    pub async fn load(directory: &Path) -> Result<Self> {
-        let path = directory.join("environment.json");
-        let values: EnvironmentFile = read_json(&path).await?;
-        values
-            .validate()
-            .with_context(|| format!("invalid Agent environment in {}", display_path(&path)))?;
-        if !path.exists() {
-            write_json(&path, &values, true).await?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .await
-                .with_context(|| format!("cannot secure {}", display_path(&path)))?;
-        }
-        Ok(Self {
-            path,
-            values: RwLock::new(values),
-            revision: AtomicU64::new(0),
-        })
-    }
-
-    pub async fn names(&self) -> Vec<String> {
-        self.values.read().await.0.keys().cloned().collect()
-    }
-
-    #[cfg(test)]
-    pub async fn get(&self, name: &str) -> Result<Option<String>> {
-        validate_environment_name(name)?;
-        Ok(self.values.read().await.0.get(name).cloned())
-    }
-
-    pub async fn snapshot(&self) -> BTreeMap<String, String> {
-        self.values.read().await.0.clone()
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
-    }
-
-    pub async fn reload(&self) -> Result<()> {
-        let values = self.prepare_reload().await?;
-        self.commit_reload(values).await;
-        Ok(())
-    }
-
-    pub(crate) async fn prepare_reload(&self) -> Result<EnvironmentFile> {
-        let values: EnvironmentFile = read_json(&self.path).await?;
-        values.validate().with_context(|| {
-            format!("invalid Agent environment in {}", display_path(&self.path))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
-                .await
-                .with_context(|| format!("cannot secure {}", display_path(&self.path)))?;
-        }
-        Ok(values)
-    }
-
-    pub(crate) async fn commit_reload(&self, values: EnvironmentFile) {
-        let mut current = self.values.write().await;
-        if *current != values {
-            *current = values;
-            self.revision.fetch_add(1, Ordering::Release);
-        }
-    }
-
-    pub async fn snapshot_with_revision(&self) -> (BTreeMap<String, String>, u64) {
-        let values = self.values.read().await;
-        let revision = self.revision.load(Ordering::Acquire);
-        (values.0.clone(), revision)
-    }
-
-    pub async fn set(&self, name: &str, value: String) -> Result<()> {
-        validate_environment_name(name)?;
-        validate_environment_value(&value)?;
-        let mut values = self.values.write().await;
-        let mut next = values.clone();
-        next.0.insert(name.to_string(), value);
-        write_json(&self.path, &next, true).await?;
-        *values = next;
-        self.revision.fetch_add(1, Ordering::Release);
-        Ok(())
-    }
-
-    pub async fn remove(&self, name: &str) -> Result<bool> {
-        validate_environment_name(name)?;
-        let mut values = self.values.write().await;
-        let mut next = values.clone();
-        let removed = next.0.remove(name).is_some();
-        if removed {
-            write_json(&self.path, &next, true).await?;
-            *values = next;
-            self.revision.fetch_add(1, Ordering::Release);
-        }
-        Ok(removed)
-    }
-}
-
-pub fn validate_environment_name(name: &str) -> Result<()> {
-    let mut characters = name.chars();
-    if !characters
-        .next()
-        .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
-        || !characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-    {
-        bail!("environment variable name must match [A-Za-z_][A-Za-z0-9_]*");
-    }
-    Ok(())
-}
-
-fn validate_environment_value(value: &str) -> Result<()> {
-    if value.contains('\0') {
-        bail!("environment variable value cannot contain NUL");
-    }
-    Ok(())
-}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct AuthEntry {
@@ -1953,9 +1827,13 @@ const ENV_MODEL: &str = "UAT_MODEL";
 const ENV_API_KEY: &str = "UAT_API_KEY";
 const ENV_THINKING: &str = "UAT_THINKING";
 const ENV_CONFIG_DIR: &str = "UAT_CONFIG_DIR";
+#[cfg(feature = "cli")]
 const ENV_CONTROL_URL: &str = "UAT_CONTROL_URL";
+#[cfg(feature = "cli")]
 const ENV_CONTROL_TOKEN: &str = "UAT_CONTROL_TOKEN";
+#[cfg(feature = "cli")]
 const ENV_ALLOCATOR_TOKEN: &str = "UAT_ALLOCATOR_TOKEN";
+#[cfg(feature = "cli")]
 const ENV_EXECUTOR_TOKEN: &str = "UAT_EXECUTOR_TOKEN";
 const ENV_OFFLINE: &str = "UAT_OFFLINE";
 const ENV_PI_OFFLINE: &str = "PI_OFFLINE";
@@ -1965,6 +1843,7 @@ const ENV_CODEBUDDY_AUTH_TOKEN: &str = "CODEBUDDY_AUTH_TOKEN";
 
 /// One line of the environment-variable section of the long `--help`
 /// reference: the variable name and its effect.
+#[cfg(feature = "cli")]
 const ENVIRONMENT_REFERENCE: &[(&str, &str)] = &[
     (
         ENV_PROVIDER,
@@ -2717,68 +2596,6 @@ fn merge_settings_patch(target: &mut Value, patch: &serde_json::Map<String, Valu
     }
 }
 
-async fn read_json<T>(path: &Path) -> Result<T>
-where
-    T: Default + for<'de> Deserialize<'de>,
-{
-    match fs::read(path).await {
-        Ok(content) => serde_json::from_slice(&content)
-            .with_context(|| format!("cannot parse {}", display_path(path))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(error) => Err(error).with_context(|| format!("cannot read {}", display_path(path))),
-    }
-}
-
-pub(crate) async fn write_json<T>(path: &Path, value: &T, private: bool) -> Result<()>
-where
-    T: Serialize,
-{
-    #[cfg(not(unix))]
-    let _ = private;
-    let path = resolve_write_path(path)
-        .await
-        .with_context(|| format!("cannot resolve configuration path {}", display_path(path)))?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("configuration path has no parent: {}", display_path(&path)))?;
-    fs::create_dir_all(parent).await?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("config");
-    let temporary = parent.join(format!(".{filename}.{}.tmp", Uuid::now_v7().simple()));
-    let mut content = serde_json::to_vec_pretty(value)?;
-    content.push(b'\n');
-
-    #[cfg(unix)]
-    {
-        let mode = if private { 0o600 } else { 0o644 };
-        let mut options = tokio::fs::OpenOptions::new();
-        options.create_new(true).write(true).mode(mode);
-        use tokio::io::AsyncWriteExt;
-        let mut file = options.open(&temporary).await?;
-        file.write_all(&content).await?;
-        file.sync_all().await?;
-    }
-    #[cfg(not(unix))]
-    fs::write(&temporary, content).await?;
-
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(&path).await?;
-    }
-    if let Err(error) = fs::rename(&temporary, &path).await {
-        let _ = fs::remove_file(&temporary).await;
-        return Err(error).with_context(|| format!("cannot replace {}", display_path(&path)));
-    }
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2872,6 +2689,7 @@ mod tests {
         assert_eq!(config.refresh_catalog_for_cli().await, None);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn execute_cli_takes_an_optional_value() {
         assert_eq!(
@@ -4318,6 +4136,7 @@ mod tests {
         assert_eq!(documented, example);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn long_help_documents_every_setting_and_environment_variable() {
         use clap::CommandFactory;
@@ -4339,6 +4158,7 @@ mod tests {
         assert!(long.contains("uat docs"));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn short_help_stays_brief() {
         use clap::CommandFactory;

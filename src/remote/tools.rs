@@ -14,6 +14,7 @@ pub const WORKSPACE_TOOLS: &[&str] = &[
     "edit",
     "bash",
     "grep",
+    #[cfg(feature = "retrieval")]
     "semantic_search",
     "apply_patch",
 ];

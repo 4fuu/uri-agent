@@ -51,16 +51,10 @@ pub async fn run(control_url: &str, token: &str, root: &Path) -> Result<()> {
         token: token.to_string(),
         executor_id: None,
         cwd,
-        capabilities: vec![
-            "read".to_string(),
-            "write".to_string(),
-            "write_binary".to_string(),
-            "edit".to_string(),
-            "bash".to_string(),
-            "grep".to_string(),
-            "semantic_search".to_string(),
-            "apply_patch".to_string(),
-        ],
+        capabilities: crate::remote::tools::WORKSPACE_TOOLS
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
     };
     socket
         .send(Message::Text(serde_json::to_string(&hello)?.into()))

@@ -1,5 +1,5 @@
 use super::{CorpusCatalog, CorpusSnapshot, Fragment, IndexSpec, LiveCorpus};
-use crate::config::display_path;
+use crate::environment::display_path;
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;

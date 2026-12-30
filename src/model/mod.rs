@@ -5,31 +5,49 @@
 //! own modules; Cloudflare AI Gateway, Codex, and experimental Antigravity
 //! remain private implementation details of this facade.
 
+#[cfg(feature = "model")]
 mod antigravity;
+#[cfg(feature = "model")]
 mod cloudflare;
+#[cfg(feature = "model")]
 mod codex_websocket;
+#[cfg(feature = "model")]
+pub mod direct;
 mod failure;
+#[cfg(feature = "model")]
 mod pi_messages;
+#[cfg(feature = "model")]
 mod request_transform;
+#[cfg(feature = "model")]
 mod retry;
+#[cfg(feature = "model")]
 mod rig_backend;
+#[cfg(feature = "model")]
 mod workbuddy;
 
+#[cfg(feature = "model")]
 use crate::catalog::{CatalogModel, ModelCatalog, ModelLimits, ThinkingLevel};
+#[cfg(feature = "model")]
 use crate::config::{ActiveSettings, ConfigManager};
 use anyhow::Result;
 use async_trait::async_trait;
-use rig::completion::{FinishReason, ToolDefinition};
-use rig::message::{AssistantContent, Message};
+pub use rig;
+pub use rig::completion::{FinishReason, ToolDefinition, Usage};
+pub use rig::message::{AssistantContent, Message, UserContent};
+#[cfg(feature = "model")]
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+#[cfg(feature = "model")]
 pub(crate) use crate::model::antigravity::{ensure_antigravity_version, generation_user_agent};
-pub(crate) use failure::{
-    ModelFailure, ModelFailureKind, ModelFailurePhase, looks_like_cerebras_bodyless_overflow,
-    looks_like_context_overflow,
-};
-pub(crate) use retry::{model_retry_delay, model_retry_policy, model_retry_reason};
+#[cfg(feature = "model")]
+pub(crate) use failure::{ModelFailure, ModelFailureKind, ModelFailurePhase};
+#[cfg(feature = "agent")]
+pub(crate) use failure::{looks_like_cerebras_bodyless_overflow, looks_like_context_overflow};
+#[cfg(any(feature = "agent", all(test, feature = "model")))]
+pub(crate) use retry::model_retry_policy;
+#[cfg(feature = "agent")]
+pub(crate) use retry::{model_retry_delay, model_retry_reason};
 
 #[derive(Clone, Debug)]
 pub enum ModelDelta {
@@ -75,6 +93,7 @@ pub trait ModelBackend: Send + Sync {
     }
 }
 
+#[cfg(feature = "model")]
 pub async fn configured_backend(
     settings: &ActiveSettings,
     catalog: &ModelCatalog,
@@ -119,6 +138,7 @@ pub async fn configured_backend(
     Ok(Some((backend, limits)))
 }
 
+#[cfg(feature = "model")]
 pub(crate) fn clamp_thinking_level(
     model: &CatalogModel,
     requested: ThinkingLevel,
@@ -144,5 +164,5 @@ pub(crate) fn clamp_thinking_level(
         .unwrap_or(ThinkingLevel::Off)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "model"))]
 mod tests;

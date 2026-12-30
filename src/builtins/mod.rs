@@ -1,19 +1,25 @@
 mod apply_patch;
+#[cfg(feature = "agent")]
 pub(crate) mod collaboration;
+#[cfg(feature = "agent")]
 pub(crate) mod context;
 mod grep;
+#[cfg(feature = "agent")]
 mod history;
+#[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod project;
 pub(crate) mod tool_search;
 pub(crate) mod traditional;
 mod uat_docs;
 
+#[cfg(feature = "mcp")]
 pub use mcp::authorize_oauth;
+#[cfg(feature = "mcp")]
 pub(crate) use mcp::{GLOBAL_CONFIG as MCP_GLOBAL_CONFIG, PROJECT_CONFIG as MCP_PROJECT_CONFIG};
 pub use uat_docs::docs_output;
 
-use crate::config::display_path;
+use crate::environment::display_path;
 use crate::plugin::PluginRegistry;
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
@@ -95,10 +101,12 @@ pub(super) fn normalize_line_endings(text: &str) -> String {
     }
 }
 
+#[cfg(feature = "mcp")]
 pub fn plugins(cwd: &Path, config_directory: &Path) -> PluginRegistry {
     plugins_with_mcp(cwd, config_directory, &Default::default())
 }
 
+#[cfg(feature = "mcp")]
 pub fn plugins_with_mcp(
     cwd: &Path,
     config_directory: &Path,
@@ -112,6 +120,15 @@ pub fn plugins_with_mcp(
     plugins
 }
 
+pub(crate) fn plugins_without_mcp(cwd: &Path) -> PluginRegistry {
+    let mut plugins = PluginRegistry::new();
+    plugins.add(project::ProjectInstructions::new(cwd));
+    plugins.add(apply_patch::ApplyPatchTool::new(cwd));
+    plugins.add(traditional::TraditionalToolsPlugin::new(cwd));
+    plugins
+}
+
+#[cfg(feature = "serve")]
 pub(crate) fn workspace_plugins(cwd: &Path) -> PluginRegistry {
     let mut plugins = PluginRegistry::new();
     plugins.add(apply_patch::ApplyPatchTool::new(cwd));

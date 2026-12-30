@@ -1,7 +1,7 @@
 //! Project-level instructions from `AGENTS.md`, frozen into new sessions.
 
-use crate::config::display_path;
 use crate::context_block::{ContextRule, PROJECT_INSTRUCTIONS_SOURCE};
+use crate::environment::display_path;
 use crate::plugin::{Plugin, StartupContribution};
 use std::fs;
 use std::io::ErrorKind;

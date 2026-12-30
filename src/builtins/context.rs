@@ -8,6 +8,7 @@ use crate::builtins::history::{
 };
 use crate::context_block::encode_handoff;
 use crate::context_meter::{self, ContextAccuracy, ContextUsage};
+#[cfg(feature = "retrieval")]
 use crate::retrieval::{
     ConversationDocument, CorpusCatalog, IndexSpec, IndexState, LiveCorpus, SearchFilter,
     SearchMode, conversation_catalog, conversation_snapshot, conversation_source_key,
@@ -16,12 +17,16 @@ use crate::retrieval::{
 use crate::session::{EventKind, Session, SessionEvent};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "retrieval")]
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+#[cfg(feature = "retrieval")]
 use std::future::ready;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
+#[cfg(feature = "retrieval")]
 use tokio_util::sync::CancellationToken;
 
 const MAX_ACTIVE_NOTES: usize = 20;
@@ -64,6 +69,7 @@ impl ContextSearchMode {
         }
     }
 
+    #[cfg(feature = "retrieval")]
     fn retrieval_mode(self) -> Option<SearchMode> {
         match self {
             Self::Exact => None,
@@ -608,6 +614,7 @@ pub(crate) struct UserSearchArgs<'a> {
     pub limit: Option<usize>,
 }
 
+#[cfg(feature = "retrieval")]
 #[derive(Clone)]
 struct CurrentConversationCorpus {
     spec: IndexSpec,
@@ -615,6 +622,7 @@ struct CurrentConversationCorpus {
     documents: BTreeMap<String, ConversationDocument>,
 }
 
+#[cfg(feature = "retrieval")]
 impl LiveCorpus for CurrentConversationCorpus {
     fn spec(&self) -> &IndexSpec {
         &self.spec
@@ -641,6 +649,7 @@ impl LiveCorpus for CurrentConversationCorpus {
     }
 }
 
+#[cfg(feature = "retrieval")]
 async fn current_conversation_corpus(
     state: &ContextState,
     events: &[SessionEvent],
@@ -1011,7 +1020,6 @@ async fn search_records(
     let mode = args.mode;
     let window = args.window;
     let before = args.before;
-    let offset = args.offset;
     let limit = normalize_history_limit(args.limit);
     let types = if users_only {
         RecordTypes::users()
@@ -1058,87 +1066,96 @@ async fn search_records(
         .to_string());
     }
 
-    let offset = offset.unwrap_or_default();
-    let filter = SearchFilter::conversation(types.labels().into_iter().map(str::to_string), window);
-    let (_corpus, hits) = search_live_corpus(
-        || async {
-            let events = state.events().await?;
-            if let Some(window) = window {
-                find_window(&events, window)?;
-            }
-            current_conversation_corpus(state, &events).await
-        },
-        query,
-        mode.retrieval_mode()
-            .expect("ranked mode has a retrieval mode"),
-        MAX_RECALL_FOR_CONTEXT,
-        filter,
-        "context history changed repeatedly while preparing ranked search; retry the read",
-        CancellationToken::new(),
-    )
-    .await?;
-    let by_sequence = records
-        .iter()
-        .map(|record| (record.sequence, record))
-        .collect::<BTreeMap<_, _>>();
-    let mut values = Vec::new();
-    let mut tokens = 0usize;
-    let mut examined = 0usize;
-    for hit in hits.iter().skip(offset) {
-        examined += 1;
-        let Ok(sequence) = parse_record_id(&hit.anchor) else {
-            continue;
-        };
-        let Some(record) = by_sequence.get(&sequence) else {
-            continue;
-        };
-        let value = record_value(record);
-        let hit_tokens = context_meter::estimate_text_tokens(&hit.text)
-            .saturating_add(context_meter::estimate_text_tokens(&record.header()))
-            .saturating_add(64);
-        if !values.is_empty() && tokens.saturating_add(hit_tokens) > MAX_HISTORY_OUTPUT_TOKENS {
-            break;
-        }
-        tokens = tokens.saturating_add(hit_tokens);
-        let mut value = value;
-        value["window_id"] = json!(hit.window_id);
-        value["match_text"] = json!(hit.text);
-        values.push(value);
-        if values.len() >= limit {
-            break;
-        }
+    #[cfg(not(feature = "retrieval"))]
+    {
+        let _ = state;
+        bail!(RETRIEVAL_REQUIRED);
     }
-    let next_offset = (offset + examined < hits.len()).then_some(offset + examined);
-    let next_call = next_offset.map(|next| {
-        let function = if users_only { "search_users" } else { "search" };
-        let next_args = HistorySearchArgs {
+    #[cfg(feature = "retrieval")]
+    {
+        let offset = args.offset.unwrap_or_default();
+        let filter =
+            SearchFilter::conversation(types.labels().into_iter().map(str::to_string), window);
+        let (_corpus, hits) = search_live_corpus(
+            || async {
+                let events = state.events().await?;
+                if let Some(window) = window {
+                    find_window(&events, window)?;
+                }
+                current_conversation_corpus(state, &events).await
+            },
             query,
-            mode,
-            window,
-            types: args.types.clone(),
-            before: args.before,
-            offset: Some(next),
-            limit: Some(limit),
-        };
-        context_call(
-            function,
-            search_arguments(
-                &next_args,
-                (!users_only).then_some(&types),
-                None,
-                Some(next),
-                limit,
-            ),
+            mode.retrieval_mode()
+                .expect("ranked mode has a retrieval mode"),
+            MAX_RECALL_FOR_CONTEXT,
+            filter,
+            "context history changed repeatedly while preparing ranked search; retry the read",
+            CancellationToken::new(),
         )
-    });
-    Ok(json!({
-        "mode": mode.label(),
-        "offset": offset,
-        "records": values,
-        "next_offset": next_offset,
-        "next_call": next_call,
-    })
-    .to_string())
+        .await?;
+        let by_sequence = records
+            .iter()
+            .map(|record| (record.sequence, record))
+            .collect::<BTreeMap<_, _>>();
+        let mut values = Vec::new();
+        let mut tokens = 0usize;
+        let mut examined = 0usize;
+        for hit in hits.iter().skip(offset) {
+            examined += 1;
+            let Ok(sequence) = parse_record_id(&hit.anchor) else {
+                continue;
+            };
+            let Some(record) = by_sequence.get(&sequence) else {
+                continue;
+            };
+            let value = record_value(record);
+            let hit_tokens = context_meter::estimate_text_tokens(&hit.text)
+                .saturating_add(context_meter::estimate_text_tokens(&record.header()))
+                .saturating_add(64);
+            if !values.is_empty() && tokens.saturating_add(hit_tokens) > MAX_HISTORY_OUTPUT_TOKENS {
+                break;
+            }
+            tokens = tokens.saturating_add(hit_tokens);
+            let mut value = value;
+            value["window_id"] = json!(hit.window_id);
+            value["match_text"] = json!(hit.text);
+            values.push(value);
+            if values.len() >= limit {
+                break;
+            }
+        }
+        let next_offset = (offset + examined < hits.len()).then_some(offset + examined);
+        let next_call = next_offset.map(|next| {
+            let function = if users_only { "search_users" } else { "search" };
+            let next_args = HistorySearchArgs {
+                query,
+                mode,
+                window,
+                types: args.types.clone(),
+                before: args.before,
+                offset: Some(next),
+                limit: Some(limit),
+            };
+            context_call(
+                function,
+                search_arguments(
+                    &next_args,
+                    (!users_only).then_some(&types),
+                    None,
+                    Some(next),
+                    limit,
+                ),
+            )
+        });
+        Ok(json!({
+            "mode": mode.label(),
+            "offset": offset,
+            "records": values,
+            "next_offset": next_offset,
+            "next_call": next_call,
+        })
+        .to_string())
+    }
 }
 
 pub(crate) async fn around_tool(
@@ -1340,6 +1357,15 @@ pub(crate) async fn rollover_tool(state: &ContextState, handoff: Option<&str>) -
     .to_string())
 }
 
+#[cfg(not(feature = "retrieval"))]
+const RETRIEVAL_REQUIRED: &str = "semantic search requires the `retrieval` feature";
+
+#[cfg(not(feature = "retrieval"))]
+pub(crate) async fn index_tool(_: &ContextState, _: bool) -> Result<String> {
+    bail!(RETRIEVAL_REQUIRED)
+}
+
+#[cfg(feature = "retrieval")]
 pub(crate) async fn index_tool(state: &ContextState, rebuild: bool) -> Result<String> {
     let rebuild_corpus = || async {
         let events = state.events().await?;
@@ -1369,6 +1395,7 @@ pub(crate) async fn index_tool(state: &ContextState, rebuild: bool) -> Result<St
     .to_string())
 }
 
+#[cfg(feature = "retrieval")]
 const MAX_RECALL_FOR_CONTEXT: usize = 2_000;
 
 #[cfg(test)]
@@ -1546,6 +1573,36 @@ mod tests {
         assert_eq!(search["records"].as_array().unwrap().len(), 1);
         let anchor = search["records"][0]["ref"].as_str().unwrap();
         assert!(anchor.starts_with('r'));
+
+        #[cfg(not(feature = "retrieval"))]
+        for mode in [ContextSearchMode::Semantic, ContextSearchMode::Hybrid] {
+            let args = HistorySearchArgs {
+                query: "requirement",
+                mode,
+                window: None,
+                types: None,
+                before: None,
+                offset: None,
+                limit: None,
+            };
+            assert!(
+                search_tool(&state, &args)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("retrieval")
+            );
+        }
+        #[cfg(not(feature = "retrieval"))]
+        for rebuild in [false, true] {
+            assert!(
+                index_tool(&state, rebuild)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("retrieval")
+            );
+        }
 
         let context_result = search_tool(
             &state,

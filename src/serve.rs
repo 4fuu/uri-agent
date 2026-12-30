@@ -316,6 +316,7 @@ async fn create_session(
                     "edit".to_string(),
                     "bash".to_string(),
                     "grep".to_string(),
+                    #[cfg(feature = "retrieval")]
                     "semantic_search".to_string(),
                     "apply_patch".to_string(),
                 ],
@@ -1303,16 +1304,21 @@ mod tests {
     use axum::http::header::AUTHORIZATION;
     use futures_util::{SinkExt, StreamExt};
     use rig::completion::FinishReason;
-    use rig::message::{AssistantContent, Text, ToolCall, ToolCallId, ToolFunction, UserContent};
+    use rig::message::{AssistantContent, Text, UserContent};
+    #[cfg(feature = "code-exec")]
+    use rig::message::{ToolCall, ToolCallId, ToolFunction};
+    #[cfg(feature = "code-exec")]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tokio::sync::{Notify, mpsc};
     use tokio_tungstenite::tungstenite::Message;
 
+    #[cfg(feature = "code-exec")]
     struct ArchiveBackend {
         requests: AtomicUsize,
     }
 
+    #[cfg(feature = "code-exec")]
     #[async_trait]
     impl ModelBackend for ArchiveBackend {
         async fn complete(
@@ -1797,6 +1803,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn current_session_archive_stops_after_code_exec() {
         let (_temporary, state) = test_state(None).await;

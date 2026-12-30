@@ -3,8 +3,8 @@
 //! against the installed registry so a tool cannot appear or disappear
 //! silently.
 
-use crate::config::AgentEnvironment;
 use crate::context_block::ContextRule;
+use crate::environment::AgentEnvironment;
 use crate::tool_download::BinaryDownloader;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;

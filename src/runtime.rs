@@ -1864,6 +1864,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "code-exec")]
     fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantContent {
         AssistantContent::ToolCall(ToolCall::new(
             ToolCallId::new(id).unwrap(),
@@ -1895,6 +1896,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "code-exec")]
     #[tokio::test(flavor = "multi_thread")]
     async fn model_requested_rollover_waits_for_every_tool_result() {
         let directory = tempfile::tempdir().unwrap();

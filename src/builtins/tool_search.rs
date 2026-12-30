@@ -10,12 +10,12 @@ use std::sync::Arc;
 const MAX_SEARCH_HITS: usize = 10;
 
 #[derive(Clone)]
-pub(crate) struct ToolSearchTool {
+pub struct ToolSearchTool {
     catalog: Arc<ToolCatalog>,
 }
 
 impl ToolSearchTool {
-    pub(crate) fn new(catalog: Arc<ToolCatalog>) -> Self {
+    pub fn new(catalog: Arc<ToolCatalog>) -> Self {
         Self { catalog }
     }
 
@@ -132,6 +132,7 @@ pub(crate) fn search_catalog(catalog: &ToolCatalog, query: &str) -> Result<Strin
     Ok(lines.join("\n\n"))
 }
 
+#[cfg(any(test, feature = "code-exec"))]
 pub(crate) fn describe_catalog(catalog: &ToolCatalog, name: &str) -> Result<String> {
     let name = name.trim();
     if let Some(entry) = find_entry(catalog, name) {
@@ -274,6 +275,24 @@ fn signature(entry: &ToolCatalogEntry, detailed: bool) -> String {
     let direct = !entry.script_only;
     let mut parameters = Vec::new();
     if let Some(properties) = properties {
+        // ACP enables serde_json's insertion order; without it properties are alphabetical.
+        #[cfg(not(feature = "acp"))]
+        let properties = {
+            let mut fields = properties.iter().collect::<Vec<_>>();
+            if direct {
+                fields.sort_by_key(|(name, _)| {
+                    #[cfg(feature = "code-exec")]
+                    if let Some(index) = super::traditional::argument_position(call, name) {
+                        return index;
+                    }
+                    required
+                        .iter()
+                        .position(|key| *key == name.as_str())
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            fields
+        };
         for (name, schema) in properties {
             let optional = !required.contains(&name.as_str());
             if direct {

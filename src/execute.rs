@@ -241,6 +241,7 @@ pub(crate) fn simple_spec(
         "edit",
         "bash",
         "grep",
+        #[cfg(feature = "retrieval")]
         "semantic_search",
         "notes_list",
         "notes_read",
@@ -248,6 +249,7 @@ pub(crate) fn simple_spec(
         "notes_replace",
         "notes_delete",
         "apply_patch",
+        #[cfg(feature = "code-exec")]
         "code_exec",
         "tool_search",
     ]);
@@ -574,6 +576,7 @@ mod tests {
                 "edit",
                 "bash",
                 "grep",
+                #[cfg(feature = "retrieval")]
                 "semantic_search",
                 "notes_list",
                 "notes_read",
@@ -581,6 +584,7 @@ mod tests {
                 "notes_replace",
                 "notes_delete",
                 "apply_patch",
+                #[cfg(feature = "code-exec")]
                 "code_exec",
                 "tool_search"
             ]

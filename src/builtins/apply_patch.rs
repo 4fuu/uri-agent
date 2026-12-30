@@ -1,6 +1,6 @@
 use super::resolve_path;
 use super::{EditableText, atomic_write};
-use crate::config::display_path;
+use crate::environment::display_path;
 use crate::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;

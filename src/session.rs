@@ -1,6 +1,7 @@
 use crate::agent::{AgentSpec, SubmitKind};
 use crate::catalog::ThinkingLevel;
 use crate::config::display_path;
+pub use crate::types::SessionChoice;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use rig::message::{AssistantContent, Message, UserContent};
@@ -44,13 +45,6 @@ const RESUME_EVENT_KINDS: &[&str] = &[
     "context_rollover",
     "context_reminder",
 ];
-
-#[derive(Clone, Debug)]
-pub enum SessionChoice {
-    New,
-    Latest,
-    Existing(String),
-}
 
 #[derive(Clone, Debug)]
 pub struct SessionSummary {
@@ -770,17 +764,29 @@ impl Session {
     }
 
     pub async fn list_for(cwd: &Path) -> Result<Vec<SessionSummary>> {
-        list_project_sessions(session_database_path(cwd), cwd).await
+        Self::list_at_database(&session_database_path(cwd), cwd).await
+    }
+
+    pub async fn list_at_database(database_path: &Path, cwd: &Path) -> Result<Vec<SessionSummary>> {
+        list_project_sessions(database_path.to_path_buf(), cwd).await
     }
 
     pub async fn persisted_spec(cwd: &Path, id: &str) -> Result<Option<AgentSpec>> {
+        Self::persisted_spec_at_database(&session_database_path(cwd), id, cwd).await
+    }
+
+    pub async fn persisted_spec_at_database(
+        database_path: &Path,
+        id: &str,
+        cwd: &Path,
+    ) -> Result<Option<AgentSpec>> {
         validate_session_id(id)?;
         let project = cwd
             .canonicalize()
             .unwrap_or_else(|_| cwd.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        let connection = open_database(session_database_path(cwd)).await?;
+        let connection = open_database(database_path.to_path_buf()).await?;
         let id = id.to_string();
         connection
             .call(move |db| {
@@ -849,7 +855,21 @@ impl Session {
         cwd: &Path,
         spec: AgentSpec,
     ) -> Result<Self> {
-        Self::open_at_with_spec(session_database_path(cwd), requested, cwd, spec, None).await
+        Self::open_at_database(&session_database_path(cwd), requested, cwd, spec).await
+    }
+
+    pub fn default_database_path(cwd: &Path) -> PathBuf {
+        session_database_path(cwd)
+    }
+
+    /// New sessions defer persistence until `initialize_context` supplies their startup prompt.
+    pub async fn open_at_database(
+        database_path: &Path,
+        requested: Option<&str>,
+        cwd: &Path,
+        spec: AgentSpec,
+    ) -> Result<Self> {
+        Self::open_at_with_spec(database_path.to_path_buf(), requested, cwd, spec, None).await
     }
 
     #[cfg(test)]
@@ -2762,8 +2782,11 @@ fn apply_resume_event(state: &mut ResumeState, event: &SessionEvent) {
             let prompt_tokens = input
                 .saturating_add(*cache_read)
                 .saturating_add(*cache_write);
-            state.usage.last_cache_hit =
-                (prompt_tokens > 0).then(|| *cache_read as f64 / prompt_tokens as f64 * 100.0);
+            state.usage.last_cache_hit = if prompt_tokens > 0 {
+                Some(*cache_read as f64 / prompt_tokens as f64 * 100.0)
+            } else {
+                None
+            };
             if *context {
                 state.token_calibration.pending_usage = Some((*output, *reasoning));
             }
@@ -2961,6 +2984,37 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_database_preserves_project_boundaries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let database = temp.path().join("custom.db");
+        let cwd = temp.path().canonicalize()?;
+        let other = tempfile::tempdir()?;
+        let spec = AgentSpec::root("test", "model", ThinkingLevel::High, &cwd);
+        let session = Session::open_at_database(&database, None, &cwd, spec.clone()).await?;
+        session.initialize_context(context("custom")).await?;
+        session.persist().await?;
+        assert_eq!(
+            Session::list_at_database(&database, &cwd).await?[0].id,
+            session.id()
+        );
+        assert_eq!(
+            Session::persisted_spec_at_database(&database, session.id(), &cwd).await?,
+            Some(spec)
+        );
+        assert!(
+            Session::list_at_database(&database, other.path())
+                .await?
+                .is_empty()
+        );
+        assert!(
+            Session::persisted_spec_at_database(&database, session.id(), other.path())
+                .await?
+                .is_none()
+        );
+        Ok(())
     }
 
     #[tokio::test]

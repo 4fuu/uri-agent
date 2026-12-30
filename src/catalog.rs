@@ -7,6 +7,7 @@ mod workbuddy;
 
 use crate::config::display_path;
 use crate::oauth::WorkBuddySession;
+pub use crate::types::ThinkingLevel;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
@@ -215,82 +216,6 @@ impl CatalogModel {
             context_window: self.context_window(),
             max_tokens: self.max_tokens(),
             cost: self.cost(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingLevel {
-    #[default]
-    Off,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-impl ThinkingLevel {
-    pub const ALL: [Self; 7] = [
-        Self::Off,
-        Self::Minimal,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::Xhigh,
-        Self::Max,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-            Self::Max => "max",
-        }
-    }
-
-    pub const fn enabled(self) -> bool {
-        !matches!(self, Self::Off)
-    }
-
-    pub const fn budget(self) -> u64 {
-        match self {
-            Self::Off => 0,
-            Self::Minimal => 1_024,
-            Self::Low => 2_048,
-            Self::Medium => 8_192,
-            Self::High | Self::Xhigh | Self::Max => 16_384,
-        }
-    }
-}
-
-impl std::fmt::Display for ThinkingLevel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ThinkingLevel {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "off" => Ok(Self::Off),
-            "minimal" => Ok(Self::Minimal),
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "xhigh" => Ok(Self::Xhigh),
-            "max" => Ok(Self::Max),
-            _ => bail!(
-                "thinking level must be one of off, minimal, low, medium, high, xhigh, or max"
-            ),
         }
     }
 }
