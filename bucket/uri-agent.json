@@ -1,13 +1,13 @@
 {
-    "version": "2026.1230.0",
+    "version": "2026.1230.1",
     "description": "Text-only coding agent with traditional tools and codemode",
     "homepage": "https://github.com/4fuu/uri-agent",
     "license": "LicenseRef-MITNC-1.0",
     "notes": "The native retrieval runtime, dictionaries, and embedding model are bundled in the installation directory.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/4fuu/uri-agent/releases/download/v2026.1230.0/uat-2026.1230.0-x86_64-pc-windows-msvc.zip",
-            "hash": "40e4f978cd55562ff9ccb207c9b58dad33890112467daca88270c9ecf7b7ad1d"
+            "url": "https://github.com/4fuu/uri-agent/releases/download/v2026.1230.1/uat-2026.1230.1-x86_64-pc-windows-msvc.zip",
+            "hash": "792f3717900029dde9ca9cbfb9ead9ea3f717d5ab1f4976c6a9989422afe664b"
         }
     },
     "bin": "uat.exe",
