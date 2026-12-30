@@ -9,6 +9,12 @@ tools are registered by built-in plugins and the linked MCP provider.
 | Path | Ownership |
 | --- | --- |
 | `src/main.rs` | CLI dispatch: docs, models, REPL, execute, serve, ACP, MCP OAuth |
+| `src/lib.rs` | Crate root: feature-gated module exposure for library consumers |
+| `src/types.rs` | Pure prompt, spec, capability, session-choice, and thinking types shared across layers |
+| `src/environment.rs` | Agent Environment (`AgentEnvironment`), including in-memory mode |
+| `src/tools.rs` | Reusable workspace, apply-patch, and MCP tool plugin factories |
+| `src/code_exec.rs` | Public `code_exec` re-export and standalone script runner (`code-exec` feature) |
+| `src/prelude.rs` | Common library traits and types re-exported in one place |
 | `src/config.rs` | CLI, layered settings, credentials, Agent Environment, MCP paths |
 | `src/catalog.rs` | Model catalog, provider discovery, model limits |
 | `src/model/` | Provider HTTP/WebSocket transports and retry/failure rules |
@@ -177,6 +183,24 @@ server refuses a non-loopback address without `UAT_HTTP_TOKEN`.
 Tests must not require live credentials or network access. Unset provider API
 keys when the environment has them, because model-listing tests can otherwise
 see extra runnable providers.
+
+### Library feature boundaries
+
+`Cargo.toml` exposes `model`, `agent`, `code-exec`, `mcp`, `retrieval`, `serve`,
+`acp`, and `cli` features; `default = ["cli", "retrieval"]` builds the full CLI
+with identical behavior to earlier releases. Keep `zvec-rust`, `zvec-rust-sys`,
+`tokenizers`, `safetensors`, `half`, and `ignore` reachable only through
+`retrieval` so `default-features = false` consumers never link
+`libzvec_c_api`. Keep shared pure types in `src/types.rs` and
+`AgentEnvironment` in `src/environment.rs` so base modules never need `config`
+or `agent` types.
+
+Run the library feature matrix and external consumer fixtures (no zvec assets
+required; runs with `LD_LIBRARY_PATH` unset and isolated config directories):
+
+```bash
+scripts/check-library-features.sh
+```
 
 ## Change rules
 

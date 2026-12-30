@@ -17,6 +17,7 @@ const DOCUMENTS: &[(&str, &str)] = &[
         "installation.md",
         include_str!("../../docs/installation.md"),
     ),
+    ("library.md", include_str!("../../docs/library.md")),
     ("executors.md", include_str!("../../docs/executors.md")),
     ("tools.md", include_str!("../../docs/tools.md")),
     ("release.md", include_str!("../../docs/release.md")),

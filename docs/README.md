@@ -6,6 +6,7 @@ working session. This directory owns the detailed behavior.
 | Topic | Document |
 | --- | --- |
 | Installation and first verification | [Installation](installation.md) |
+| Embedding UAT as a Rust library (Cargo features, builders, examples) | [Library](library.md) |
 | Tools, code exec, context recovery, search, notes, MCP, steering | [Tools](tools.md) |
 | Models, credentials, settings, environment variables, MCP config | [Configuration](configuration.md) |
 | Sessions, HTTP API, ACP, resume, context rollover | [Sessions and HTTP](sessions.md) |
