@@ -4,7 +4,11 @@ mod config;
 mod oauth;
 mod runtime;
 
-pub(crate) use config::{GLOBAL_CONFIG, McpConfigStore, PROJECT_CONFIG};
+#[cfg(feature = "cli")]
+pub(crate) use config::GLOBAL_CONFIG;
+pub(crate) use config::McpConfigStore;
+#[cfg(any(feature = "cli", test))]
+pub(crate) use config::PROJECT_CONFIG;
 pub use oauth::authorize as authorize_oauth;
 
 use crate::context_block::escape_text;
@@ -20,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 
 struct McpTool {
     runtime: Arc<McpRuntime>,
@@ -449,41 +453,31 @@ fn string_arguments(arguments: Option<Value>) -> Result<serde_json::Map<String, 
     Ok(arguments)
 }
 
-pub(super) struct McpPlugin {
-    cwd: std::path::PathBuf,
-    config_directory: std::path::PathBuf,
-    servers: Vec<(String, String)>,
-    configuration_error: Option<String>,
-    runtime: Arc<SyncMutex<Option<Arc<McpRuntime>>>>,
-    extra_mcp: BTreeMap<String, Value>,
+struct McpPlugin {
+    store: McpConfigStore,
+    servers: OnceLock<Result<Vec<(String, String)>>>,
+    runtime: SyncMutex<Option<Arc<McpRuntime>>>,
+}
+
+/// Discover project, global and extra MCP servers on first descriptor lookup or
+/// installation. Building the catalog may start configured server processes.
+pub fn mcp_plugin(
+    cwd: &Path,
+    config_directory: &Path,
+    extra_mcp: &BTreeMap<String, Value>,
+) -> impl Plugin + use<> {
+    McpPlugin {
+        store: McpConfigStore::new(cwd, config_directory).with_extra(extra_mcp.clone()),
+        servers: OnceLock::new(),
+        runtime: SyncMutex::new(None),
+    }
 }
 
 impl McpPlugin {
-    pub(super) fn new(cwd: &Path, config_directory: &Path) -> Self {
-        let store = McpConfigStore::new(cwd, config_directory);
-        let (servers, configuration_error) = match discover(&store) {
-            Ok(servers) => (servers, None),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-        };
-        Self {
-            cwd: cwd.to_path_buf(),
-            config_directory: config_directory.to_path_buf(),
-            servers,
-            configuration_error,
-            runtime: Arc::new(SyncMutex::new(None)),
-            extra_mcp: BTreeMap::new(),
-        }
-    }
-
-    pub(super) fn with_extra(mut self, extra_mcp: BTreeMap<String, Value>) -> Self {
-        self.extra_mcp = extra_mcp;
-        let store = McpConfigStore::new(&self.cwd, &self.config_directory)
-            .with_extra(self.extra_mcp.clone());
-        (self.servers, self.configuration_error) = match discover(&store) {
-            Ok(servers) => (servers, None),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-        };
-        self
+    fn servers(&self) -> Result<&[(String, String)], &anyhow::Error> {
+        self.servers
+            .get_or_init(|| discover(&self.store))
+            .as_deref()
     }
 }
 
@@ -506,15 +500,14 @@ fn discover(store: &McpConfigStore) -> Result<Vec<(String, String)>> {
 #[async_trait]
 impl Plugin for McpPlugin {
     fn model_tool_descriptors(&self) -> Vec<ModelToolDescriptor> {
-        vec![mcp_tool_descriptor(&self.servers)]
+        vec![mcp_tool_descriptor(self.servers().unwrap_or_default())]
     }
 
     fn register(&self, host: &mut PluginHost<'_>) -> Result<()> {
-        if let Some(error) = &self.configuration_error {
-            bail!("cannot discover MCP servers: {error}");
-        }
-        let store = McpConfigStore::new(&self.cwd, &self.config_directory)
-            .with_extra(self.extra_mcp.clone());
+        let servers = self
+            .servers()
+            .map_err(|error| anyhow!("cannot discover MCP servers: {error:#}"))?;
+        let store = self.store.clone();
         let runtime = Arc::new(McpRuntime::new(store.clone(), host.environment()?));
         host.model_tools.add_catalog_source(runtime.clone());
         *self
@@ -524,7 +517,7 @@ impl Plugin for McpPlugin {
         host.model_tools.register(McpTool {
             runtime,
             store,
-            servers: self.servers.clone(),
+            servers: servers.to_vec(),
         })
     }
 

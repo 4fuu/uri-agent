@@ -15,12 +15,12 @@ mod uat_docs;
 
 #[cfg(feature = "mcp")]
 pub use mcp::authorize_oauth;
-#[cfg(feature = "mcp")]
+#[cfg(feature = "cli")]
 pub(crate) use mcp::{GLOBAL_CONFIG as MCP_GLOBAL_CONFIG, PROJECT_CONFIG as MCP_PROJECT_CONFIG};
 pub use uat_docs::docs_output;
 
 use crate::environment::display_path;
-use crate::plugin::PluginRegistry;
+use crate::plugin::{Plugin, PluginRegistry};
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use tokio::fs;
@@ -101,6 +101,16 @@ pub(super) fn normalize_line_endings(text: &str) -> String {
     }
 }
 
+/// Contribute the workspace's AGENTS.md as startup instructions.
+pub fn project_instructions_plugin(cwd: &Path) -> impl Plugin + use<> {
+    project::ProjectInstructions::new(cwd)
+}
+
+/// Install the `apply_patch` tool with paths resolved relative to `cwd`.
+pub fn apply_patch_plugin(cwd: impl Into<std::path::PathBuf>) -> impl Plugin {
+    apply_patch::ApplyPatchTool::new(&cwd.into())
+}
+
 #[cfg(feature = "mcp")]
 pub fn plugins(cwd: &Path, config_directory: &Path) -> PluginRegistry {
     plugins_with_mcp(cwd, config_directory, &Default::default())
@@ -114,7 +124,7 @@ pub fn plugins_with_mcp(
 ) -> PluginRegistry {
     let mut plugins = PluginRegistry::new();
     plugins.add(project::ProjectInstructions::new(cwd));
-    plugins.add(mcp::McpPlugin::new(cwd, config_directory).with_extra(extra_mcp.clone()));
+    plugins.add(mcp::mcp_plugin(cwd, config_directory, extra_mcp));
     plugins.add(apply_patch::ApplyPatchTool::new(cwd));
     plugins.add(traditional::TraditionalToolsPlugin::new(cwd));
     plugins

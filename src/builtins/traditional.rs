@@ -30,6 +30,10 @@ use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+#[cfg(feature = "code-exec")]
+use tokio::sync::mpsc::UnboundedSender;
+#[cfg(feature = "code-exec")]
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_READ_LIMIT: usize = 400;
 const MAX_READ_LIMIT: usize = 2_000;
@@ -1560,6 +1564,13 @@ struct CodeExecArguments {
 }
 
 #[cfg(feature = "code-exec")]
+struct ToolRequest {
+    name: String,
+    arguments: Value,
+    reply: std::sync::mpsc::Sender<Result<ModelToolOutput, String>>,
+}
+
+#[cfg(feature = "code-exec")]
 #[async_trait]
 impl ModelTool for CodeExecTool {
     fn descriptor(&self) -> ModelToolDescriptor {
@@ -1578,63 +1589,102 @@ impl ModelTool for CodeExecTool {
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
+        self.execute_cancellable(arguments, &CancellationToken::new())
+            .await
+    }
+
+    async fn execute_cancellable(
+        &self,
+        arguments: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<ModelToolOutput> {
         let arguments: CodeExecArguments = serde_json::from_value(arguments.clone())
             .context("invalid code_exec tool arguments")?;
         if arguments.code.trim().is_empty() {
             bail!("code_exec script cannot be empty");
         }
-        let sink = Arc::new(Mutex::new(String::new()));
-        let stop_output = Arc::new(Mutex::new(None::<String>));
-        let mut context = boa_engine::Context::default();
-        let mut limits = boa_engine::vm::RuntimeLimits::default();
-        limits.set_loop_iteration_limit(5_000_000);
-        limits.set_recursion_limit(512);
-        context.set_runtime_limits(limits);
-        register_code_exec_functions(
-            &mut context,
-            self.tools.clone(),
-            self.catalog.clone(),
-            sink.clone(),
-            stop_output.clone(),
-        )
-        .map_err(|error| anyhow::anyhow!("cannot initialize code_exec: {error}"))?;
-        let source = format!("(function() {{\n{}\n}})()", arguments.code);
-        let result = tokio::task::block_in_place(|| {
-            context.eval(boa_engine::Source::from_bytes(source.as_bytes()))
-        });
-        if let Some(output) = stop_output
-            .lock()
-            .expect("code_exec stop-output lock poisoned")
-            .take()
-        {
-            return Ok(ModelToolOutput::new(output).stop_turn(true));
-        }
-        let mut text = sink.lock().expect("code_exec output lock poisoned").clone();
-        match result {
-            Ok(value) => {
-                if let Some(rendered) = js_value_to_text(&value, &mut context)
-                    .map_err(|error| anyhow::anyhow!("cannot render code_exec result: {error}"))?
-                {
-                    append(&sink, &rendered);
-                    text = sink.lock().expect("code_exec output lock poisoned").clone();
+        let registry = self
+            .tools
+            .get()
+            .and_then(Weak::upgrade)
+            .context("tool registry is not ready")?;
+        let catalog = self.catalog.clone();
+        let (tools, mut requests) = tokio::sync::mpsc::unbounded_channel::<ToolRequest>();
+        let mut script =
+            tokio::task::spawn_blocking(move || evaluate_script(arguments.code, catalog, tools));
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("code_exec cancelled"),
+                result = &mut script => return result.context("code_exec worker failed")?,
+                Some(request) = requests.recv() => {
+                    let dispatch = registry.dispatch_internal(&request.name, &request.arguments);
+                    let result = tokio::select! {
+                        _ = cancel.cancelled() => bail!("code_exec cancelled"),
+                        result = crate::plugin::TOOL_CANCEL.scope(cancel.clone(), dispatch) => result,
+                    };
+                    let _ = request.reply.send(result.map_err(|error| format!("{error:#}")));
                 }
             }
-            Err(error) => {
-                bail!(
-                    "code_exec script failed: {error}\n\nPartial output:\n{}",
-                    if text.trim().is_empty() {
-                        "(none)"
-                    } else {
-                        text.as_str()
-                    }
-                );
+        }
+    }
+}
+
+#[cfg(feature = "code-exec")]
+fn evaluate_script(
+    code: String,
+    catalog: Arc<ToolCatalog>,
+    tools: UnboundedSender<ToolRequest>,
+) -> Result<ModelToolOutput> {
+    let sink = Arc::new(Mutex::new(String::new()));
+    let stop_output = Arc::new(Mutex::new(None::<String>));
+    let mut context = boa_engine::Context::default();
+    let mut limits = boa_engine::vm::RuntimeLimits::default();
+    limits.set_loop_iteration_limit(5_000_000);
+    limits.set_recursion_limit(512);
+    context.set_runtime_limits(limits);
+    register_code_exec_functions(
+        &mut context,
+        tools,
+        catalog,
+        sink.clone(),
+        stop_output.clone(),
+    )
+    .map_err(|error| anyhow::anyhow!("cannot initialize code_exec: {error}"))?;
+    let source = format!("(function() {{\n{code}\n}})()");
+    let result = context.eval(boa_engine::Source::from_bytes(source.as_bytes()));
+    if let Some(output) = stop_output
+        .lock()
+        .expect("code_exec stop-output lock poisoned")
+        .take()
+    {
+        return Ok(ModelToolOutput::new(output).stop_turn(true));
+    }
+    let mut text = sink.lock().expect("code_exec output lock poisoned").clone();
+    match result {
+        Ok(value) => {
+            if let Some(rendered) = js_value_to_text(&value, &mut context)
+                .map_err(|error| anyhow::anyhow!("cannot render code_exec result: {error}"))?
+            {
+                append(&sink, &rendered);
+                text = sink.lock().expect("code_exec output lock poisoned").clone();
             }
         }
-        if text.trim().is_empty() {
-            return Ok("Script completed with no output.".into());
+        Err(error) => {
+            bail!(
+                "code_exec script failed: {error}\n\nPartial output:\n{}",
+                if text.trim().is_empty() {
+                    "(none)"
+                } else {
+                    text.as_str()
+                }
+            );
         }
-        Ok(truncate_output(text).into())
     }
+    if text.trim().is_empty() {
+        return Ok("Script completed with no output.".into());
+    }
+    Ok(truncate_output(text).into())
 }
 
 #[cfg(feature = "code-exec")]
@@ -1921,7 +1971,7 @@ macro_rules! native_function {
 #[cfg(feature = "code-exec")]
 fn register_code_exec_functions(
     context: &mut boa_engine::Context,
-    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    tools: UnboundedSender<ToolRequest>,
     catalog: Arc<ToolCatalog>,
     sink: Arc<Mutex<String>>,
     stop_output: Arc<Mutex<Option<String>>>,
@@ -1967,7 +2017,7 @@ fn register_output_function(
 fn register_direct_function(
     context: &mut boa_engine::Context,
     function: &DirectFunction,
-    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    tools: UnboundedSender<ToolRequest>,
     stop_output: Arc<Mutex<Option<String>>>,
 ) -> boa_engine::JsResult<()> {
     let js_name = function.js_name;
@@ -1989,7 +2039,7 @@ fn register_direct_function(
 #[cfg(feature = "code-exec")]
 fn register_module_functions(
     context: &mut boa_engine::Context,
-    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    tools: UnboundedSender<ToolRequest>,
     catalog: Arc<ToolCatalog>,
     stop_output: Arc<Mutex<Option<String>>>,
 ) -> boa_engine::JsResult<()> {
@@ -2221,7 +2271,7 @@ fn tool_output_to_js_value(
 fn register_mcp_function(
     context: &mut boa_engine::Context,
     function: &McpFunction,
-    tools: Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    tools: UnboundedSender<ToolRequest>,
 ) -> boa_engine::JsResult<()> {
     let js_name = function.js_name;
     let op = function.op;
@@ -2360,7 +2410,7 @@ fn js_error(message: impl Into<String>) -> boa_engine::JsError {
 
 #[cfg(all(feature = "code-exec", feature = "mcp"))]
 fn call_mcp(
-    tools: &Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    tools: &UnboundedSender<ToolRequest>,
     arguments: Value,
     context: &mut boa_engine::Context,
 ) -> boa_engine::JsResult<boa_engine::JsValue> {
@@ -2382,17 +2432,22 @@ fn append(sink: &Arc<Mutex<String>>, text: &str) {
 
 #[cfg(feature = "code-exec")]
 fn call_tool(
-    tools: &Arc<OnceLock<Weak<ModelToolRegistry>>>,
+    tools: &UnboundedSender<ToolRequest>,
     name: &str,
     args: Value,
 ) -> Result<ModelToolOutput> {
-    let registry = tools
-        .get()
-        .and_then(Weak::upgrade)
-        .ok_or_else(|| anyhow::anyhow!("tool registry is not ready"))?;
-    let result = tokio::runtime::Handle::current()
-        .block_on(async { registry.dispatch_internal(name, &args).await });
-    result.map_err(|error| anyhow::anyhow!("{error:#}"))
+    let (reply, result) = std::sync::mpsc::channel();
+    tools
+        .send(ToolRequest {
+            name: name.to_owned(),
+            arguments: args,
+            reply,
+        })
+        .map_err(|_| anyhow::anyhow!("code_exec dispatcher stopped"))?;
+    result
+        .recv()
+        .context("code_exec dispatcher stopped")?
+        .map_err(anyhow::Error::msg)
 }
 
 async fn run_command(
@@ -2504,8 +2559,8 @@ fn truncate_output(mut output: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(feature = "code-exec", feature = "mcp"))]
-    use crate::plugin::ToolCatalogEntry;
+    #[cfg(feature = "code-exec")]
+    use crate::plugin::{ToolCatalogEntry, ToolCatalogSource};
     #[cfg(feature = "code-exec")]
     use std::sync::Arc;
 
@@ -2842,6 +2897,100 @@ mod tests {
     #[cfg(feature = "code-exec")]
     async fn catalog(registry: &ModelToolRegistry) -> Arc<ToolCatalog> {
         Arc::new(registry.catalog().await.unwrap())
+    }
+
+    #[cfg(feature = "code-exec")]
+    #[async_trait]
+    impl ToolCatalogSource for NamedTool {
+        async fn catalog_entries(&self) -> Result<Vec<ToolCatalogEntry>> {
+            Ok(vec![ToolCatalogEntry {
+                name: "custom.echo".into(),
+                description: "Test module member.".into(),
+                parameters: self.descriptor().parameters,
+                output_schema: None,
+                module: "custom".into(),
+                module_description: "Test module.".into(),
+                examples: vec![],
+                script_only: true,
+                call: ToolCatalogCall::Builtin {
+                    tool: self.0.into(),
+                    call: "custom.echo".into(),
+                },
+            }])
+        }
+    }
+
+    #[cfg(feature = "code-exec")]
+    async fn check_runner() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let builder = crate::code_exec::CodeExecRunner::builder()
+            .workspace_tools(directory.path())
+            .tool(NamedTool("echo"))
+            .catalog_source(Arc::new(NamedTool("echo")));
+        #[cfg(feature = "mcp")]
+        let builder = builder.tool(McpStubTool);
+        let runner = builder.build().await?;
+        let (workspace, module) = tokio::try_join!(
+            runner.run(r#"globalThis.marker = true; write_binary('data', 'YWJj');
+                text(read('data').includes('abc')); return bash('echo runner').includes('runner');"#),
+            runner.run(r#"text(tool_search('custom.echo').includes('Test module member.')); return custom.echo();"#),
+        )?;
+        assert_eq!(workspace, "true\ntrue");
+        assert_eq!(module, "true\necho:{}");
+        assert_eq!(runner.run("return typeof marker;").await?, "undefined");
+        #[cfg(feature = "mcp")]
+        assert_eq!(
+            runner
+                .run("return mcp.list_servers().servers[0].name;")
+                .await?,
+            "docs"
+        );
+        runner.shutdown().await
+    }
+
+    #[cfg(feature = "code-exec")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn runner_on_current_thread() -> Result<()> {
+        check_runner().await
+    }
+
+    #[cfg(feature = "code-exec")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runner_on_multi_thread() -> Result<()> {
+        check_runner().await
+    }
+
+    #[cfg(feature = "code-exec")]
+    #[tokio::test]
+    async fn cancelling_script_drops_pending_tool() -> Result<()> {
+        struct PendingRead(CancellationToken);
+
+        #[async_trait]
+        impl ModelTool for PendingRead {
+            fn descriptor(&self) -> ModelToolDescriptor {
+                NamedTool("read").descriptor()
+            }
+
+            async fn execute(&self, _: &Value) -> Result<ModelToolOutput> {
+                self.0.cancel();
+                std::future::pending().await
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let runner = crate::code_exec::CodeExecRunner::builder()
+            .tool(PendingRead(cancel.clone()))
+            .build()
+            .await?;
+        let args = json!({"code": "read('data');"});
+        let dispatch = runner
+            .registry()
+            .dispatch_with_cancel("code_exec", &args, &cancel);
+        let error = tokio::time::timeout(Duration::from_secs(5), dispatch)
+            .await?
+            .unwrap_err();
+        assert_eq!(error.to_string(), "code_exec cancelled");
+        Ok(())
     }
 
     #[cfg(all(feature = "code-exec", feature = "retrieval"))]

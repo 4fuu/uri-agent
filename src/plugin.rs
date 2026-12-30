@@ -90,6 +90,7 @@ impl ModelToolOutput {
         (self.output, self.images)
     }
 
+    #[cfg(feature = "code-exec")]
     pub(crate) fn into_text(self) -> String {
         self.output
     }
@@ -222,7 +223,7 @@ impl ModelToolRegistry {
         self.register_arc(Arc::new(tool))
     }
 
-    fn register_arc(&mut self, tool: Arc<dyn ModelTool>) -> Result<()> {
+    pub(crate) fn register_arc(&mut self, tool: Arc<dyn ModelTool>) -> Result<()> {
         let descriptor = tool.descriptor();
         validate_model_tool_descriptor(&descriptor)?;
         if self.tools.contains_key(&descriptor.name) {
@@ -317,6 +318,7 @@ impl ModelToolRegistry {
             .collect::<Vec<_>>()
     }
 
+    #[cfg(feature = "agent")]
     pub(crate) fn descriptors_for(
         &self,
         names: Option<&[String]>,
@@ -383,6 +385,7 @@ impl ModelToolRegistry {
             .await
     }
 
+    #[cfg(feature = "serve")]
     pub(crate) async fn dispatch_remote(
         &self,
         name: &str,
@@ -650,7 +653,6 @@ impl PluginEnvironment {
         Self { environment }
     }
 
-    #[cfg(test)]
     pub async fn get(&self, name: &str) -> Result<Option<String>> {
         self.environment.get(name).await
     }
@@ -745,7 +747,17 @@ impl PluginRegistry {
     }
 
     pub fn add(&mut self, plugin: impl Plugin + 'static) {
-        self.plugins.push(Arc::new(plugin));
+        self.add_arc(Arc::new(plugin));
+    }
+
+    /// Append an existing plugin without copying its state.
+    pub fn add_arc(&mut self, plugin: Arc<dyn Plugin>) {
+        self.plugins.push(plugin);
+    }
+
+    /// Share the other registry's plugins in their installation order.
+    pub fn extend_from(&mut self, other: &PluginRegistry) {
+        self.plugins.extend_from_slice(&other.plugins);
     }
 
     pub fn model_tool_descriptors(&self) -> Result<Vec<ModelToolDescriptor>> {

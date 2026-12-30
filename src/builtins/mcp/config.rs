@@ -1,6 +1,8 @@
 //! Layered user and project MCP server configuration, with validation.
 
-use crate::config::{ConfigScope, display_path, validate_environment_name, write_json};
+#[cfg(any(feature = "serve", test))]
+use crate::config::{ConfigScope, write_json};
+use crate::config::{display_path, validate_environment_name};
 use crate::plugin::PluginEnvironment;
 use anyhow::{Context, Result, anyhow, bail};
 use http::{HeaderName, HeaderValue};
@@ -227,6 +229,7 @@ impl McpConfigStore {
         self
     }
 
+    #[cfg(any(feature = "serve", test))]
     fn path(&self, scope: ConfigScope) -> PathBuf {
         match scope {
             ConfigScope::Global => self.global.clone(),
@@ -243,10 +246,12 @@ impl McpConfigStore {
             .join(format!("{}.json", crate::hex_lower(&digest)))
     }
 
+    #[cfg(feature = "serve")]
     pub(crate) async fn document(&self, scope: ConfigScope) -> Result<Value> {
         read_document(&self.path(scope)).await
     }
 
+    #[cfg(any(feature = "serve", test))]
     pub(crate) async fn set_server(
         &self,
         scope: ConfigScope,
@@ -261,6 +266,7 @@ impl McpConfigStore {
         Ok(())
     }
 
+    #[cfg(feature = "serve")]
     pub(crate) async fn delete_server(&self, scope: ConfigScope, name: &str) -> Result<bool> {
         if name.trim().is_empty() {
             bail!("MCP server name cannot be empty");
@@ -268,6 +274,7 @@ impl McpConfigStore {
         self.write_server(scope, name, None).await
     }
 
+    #[cfg(any(feature = "serve", test))]
     async fn write_server(
         &self,
         scope: ConfigScope,
@@ -433,6 +440,7 @@ async fn read_servers(path: &Path) -> Result<BTreeMap<String, Value>> {
     parse_servers(&bytes, path)
 }
 
+#[cfg(any(feature = "serve", test))]
 async fn read_document(path: &Path) -> Result<Value> {
     if !path.exists() {
         return Ok(serde_json::json!({"servers": {}}));
