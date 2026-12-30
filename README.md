@@ -79,6 +79,26 @@ are native modules such as `sessions.list()` or
 `tool_describe` expose their signatures. See [Tools](docs/tools.md) for the full
 contract.
 
+## Use as a Rust library
+
+Embed UAT in another Rust project with a git dependency and Cargo features:
+
+```toml
+uat = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1216.0", default-features = false, features = ["agent", "code-exec"] }
+```
+
+- `default-features = false` provides tool/plugin composition, the `ModelBackend`
+  trait, and context metering without linking zvec.
+- `code-exec` adds `CodeExecRunner` and the `code_exec` tool; `model` adds
+  `DirectModelBuilder` and `ModelFailureKind`; `agent` adds `AgentHostBuilder`
+  and `AgentHandle::run_turn`.
+- Omitting `retrieval` removes the `libzvec_c_api` link requirement; default
+  features (`["cli", "retrieval"]`) keep the `uat` binary unchanged.
+
+See [Using UAT as a Rust library](docs/library.md) for the full feature table,
+examples, and isolation rules. Note that MITNC-1.0 terms flow down to works that
+link UAT (`LICENSE`).
+
 ## Security and status
 
 UAT is not a sandbox. File, shell, and MCP tools run with the authority of the
@@ -101,4 +121,5 @@ enabled, UAT fetches model catalog metadata from pi.dev and supported providers.
 | Run remote tools or connect an allocator | [Allocators and executors](docs/executors.md) |
 | Understand frozen project context, rollover, and history recovery | [Context](docs/context.md) |
 | Build from source or contribute | [Development](docs/development.md) |
+| Embed UAT as a Rust library | [Library](docs/library.md) |
 | Inspect release artifacts and versioning | [Release](docs/release.md) |

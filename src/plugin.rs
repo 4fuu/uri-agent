@@ -90,8 +90,7 @@ impl ModelToolOutput {
         (self.output, self.images)
     }
 
-    #[cfg(feature = "code-exec")]
-    pub(crate) fn into_text(self) -> String {
+    pub fn into_text(self) -> String {
         self.output
     }
 }
@@ -155,6 +154,11 @@ impl ToolCatalogCall {
     }
 }
 
+/// A model- or script-callable tool in the session catalog.
+///
+/// `name` is the catalog identifier indexed by `tool_search` and must be unique
+/// across entries (for script-only entries it defaults to `module.member`, such
+/// as `acme.shout`). `module` and `call` place the JavaScript wrapper.
 #[derive(Clone, Debug)]
 pub struct ToolCatalogEntry {
     pub name: String,
@@ -181,7 +185,11 @@ pub struct ToolCatalog {
 
 impl ToolCatalog {
     pub fn new(mut entries: Vec<ToolCatalogEntry>) -> Self {
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| right.script_only.cmp(&left.script_only))
+        });
         entries.dedup_by(|left, right| left.name == right.name);
         Self { entries }
     }
@@ -269,7 +277,11 @@ impl ModelToolRegistry {
         for source in &self.catalog_sources {
             entries.extend(source.catalog_entries().await?);
         }
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        entries.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| right.script_only.cmp(&left.script_only))
+        });
         entries.dedup_by(|left, right| left.name == right.name);
         Ok(entries)
     }
@@ -927,5 +939,43 @@ mod tests {
                 .iter()
                 .any(|entry| { entry.name == "context.status" && entry.script_only })
         );
+    }
+
+    struct CustomEchoModule;
+
+    #[async_trait]
+    impl ToolCatalogSource for CustomEchoModule {
+        async fn catalog_entries(&self) -> Result<Vec<ToolCatalogEntry>> {
+            Ok(vec![ToolCatalogEntry {
+                name: "echo".to_string(),
+                description: "Echo module member.".to_string(),
+                parameters: json!({ "type": "object" }),
+                output_schema: None,
+                module: "custom".to_string(),
+                module_description: "Custom module.".to_string(),
+                examples: Vec::new(),
+                script_only: true,
+                call: ToolCatalogCall::Builtin {
+                    tool: "echo".to_string(),
+                    call: "custom.echo".to_string(),
+                },
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_script_module_survives_matching_tool_name() {
+        let mut tools = ModelToolRegistry::new();
+        tools.register(Echo).unwrap();
+        tools.add_catalog_source(Arc::new(CustomEchoModule));
+        let catalog = tools.catalog().await.unwrap();
+        let entry = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.name == "echo")
+            .expect("entry present");
+        assert!(entry.script_only);
+        assert_eq!(entry.module, "custom");
+        assert_eq!(entry.call.call(), "custom.echo");
     }
 }

@@ -67,6 +67,26 @@ uat -x "总结这个仓库"
 `tool_search` 和脚本专用的 `tool_describe` 用于查询签名。完整契约见
 [工具文档](docs/tools.md)。
 
+## 作为 Rust 库使用
+
+通过 git 依赖和 Cargo features 将 UAT 嵌入其他 Rust 项目：
+
+```toml
+uat = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1216.0", default-features = false, features = ["agent", "code-exec"] }
+```
+
+- `default-features = false` 提供工具/插件组合、`ModelBackend` trait 和上下文
+  计量能力，且不会链接 zvec。
+- `code-exec` 增加 `CodeExecRunner` 和 `code_exec` 工具；`model` 增加
+  `DirectModelBuilder` 和 `ModelFailureKind`；`agent` 增加 `AgentHostBuilder`
+  和 `AgentHandle::run_turn`。
+- 不启用 `retrieval` 时无需链接 `libzvec_c_api`；默认 features
+  （`["cli", "retrieval"]`）保持 `uat` 二进制行为不变。
+
+完整 feature 表、代码示例和隔离规则见
+[作为 Rust 库使用](docs/library.md)。请注意 MITNC-1.0 条款对链接 UAT 的衍生
+作品同样具有约束效力（见 `LICENSE`）。
+
 ## 安全与状态
 
 UAT 不是沙箱。文件、shell 和 MCP 工具拥有 `uat` 进程的权限。只在你信任的
@@ -89,4 +109,5 @@ UAT 仍是早期版本，日期版本之间可能变化。模型请求及其上�
 | 运行远程工具或连接分配器 | [分配器与执行器](docs/executors.md) |
 | 理解冻结的项目上下文、轮换和历史恢复 | [上下文](docs/context.md) |
 | 从源码构建或参与开发 | [开发](docs/development.md) |
+| 作为 Rust 库嵌入 UAT | [库使用指南](docs/library.md) |
 | 查看发布产物和版本规则 | [发布](docs/release.md) |

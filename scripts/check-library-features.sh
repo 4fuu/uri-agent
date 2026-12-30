@@ -74,10 +74,17 @@ for features in "" model code-exec mcp retrieval agent "agent,code-exec" serve a
   fi
   cargo check "${args[@]}"
 done
-cargo check --locked --lib --no-default-features --all-targets --features "agent,code-exec"
-cargo check --locked --lib --no-default-features --all-targets --features cli
+cargo check --locked --all-targets --no-default-features --features "agent,code-exec"
+cargo check --locked --all-targets --no-default-features --features cli
+
+echo "== Checking strict Clippy on minimal feature sets =="
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo clippy --locked --all-targets --no-default-features --features code-exec -- -D warnings
 
 echo "== Running external consumer fixtures =="
+# Keep rustup/cargo toolchains and caches reachable when HOME points at a sentinel dir.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 sentinel="$(mktemp -d)"
 trap 'rm -rf "$sentinel"' EXIT
 export HOME="$sentinel/home"
@@ -94,7 +101,7 @@ for fixture in embed-base embed-code-exec embed-model embed-agent; do
   cargo run --manifest-path "tests/fixtures/$fixture/Cargo.toml" --quiet
 done
 
-leftovers="$(find "$UAT_CONFIG_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" -mindepth 1 2>/dev/null || true)"
+leftovers="$(find "$HOME" "$UAT_CONFIG_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" -mindepth 1 2>/dev/null || true)"
 if [[ -n "$leftovers" ]]; then
   echo "error: fixtures wrote files into isolated config/data directories:" >&2
   echo "$leftovers" >&2

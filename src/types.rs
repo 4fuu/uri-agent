@@ -220,7 +220,7 @@ impl AgentSpec {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "agent"))]
     pub(crate) fn assign_depth(&mut self, depth: u8) {
         self.depth = depth;
     }

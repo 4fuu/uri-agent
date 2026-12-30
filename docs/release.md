@@ -43,5 +43,20 @@ assets at runtime; semantic search reads them from the installation directory.
 
 Versions before the text-only migration used the URI/protocol interface. That
 implementation remains on `legacy/uri-protocol`; its last version is
-`2026.1030.0`. Current releases expose the `uat` binary and the traditional
-tool form only.
+`2026.1030.0`. Current releases ship the `uat` binary with the traditional tool
+form, and the same repository also serves as a Rust library dependency
+(`uat` keeps `publish = false` and is consumed through git tags or commits).
+
+Release archives and installers always build with default Cargo features
+(`default = ["cli", "retrieval"]`), so library feature additions do not change
+release archive contents, `libzvec_c_api` staging, or installer requirements.
+Library consumers who disable default features may omit `retrieval` and avoid
+linking `libzvec_c_api`; CI's `library` job (`scripts/check-library-features.sh`)
+checks feature isolation and external consumer fixtures on every change.
+
+Because package versions follow calendar numbering (`2026.1216.0`), Cargo
+treats the year as the semver major version and month/day as minor/patch.
+Library consumers are advised in [Library](library.md) to pin an exact `tag` or
+`rev` rather than a semver range. Keep `zvec-rust` and `zvec-rust-sys` pins in
+sync with `ZVEC_VERSION` in `scripts/prepare-retrieval-assets.py` so default
+release builds keep linking the exact bundled native library.

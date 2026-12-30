@@ -37,7 +37,7 @@ pub mod runtime;
 pub mod serve;
 #[cfg(feature = "agent")]
 pub mod session;
-#[cfg(test)]
+#[cfg(all(test, feature = "model"))]
 mod test_http;
 mod tool_download;
 pub mod tools;

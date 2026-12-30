@@ -1,4 +1,5 @@
 use std::io;
+#[cfg(feature = "model")]
 use std::process::ExitStatus;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -130,6 +131,7 @@ impl ProcessTree {
         self.terminate();
     }
 
+    #[cfg(feature = "model")]
     pub(crate) async fn terminate_and_wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
         self.terminate();
         // This is a fallback for platforms without a tree primitive and for a

@@ -1299,7 +1299,9 @@ mod tests {
     use crate::config::ConfigManager;
     use crate::model::{ModelBackend, ModelDelta, ModelRequest, ModelResponse};
     use crate::plugin::ModelTool;
-    use crate::session::{EventKind, SessionChoice};
+    #[cfg(feature = "code-exec")]
+    use crate::session::EventKind;
+    use crate::session::SessionChoice;
     use async_trait::async_trait;
     use axum::http::header::AUTHORIZATION;
     use futures_util::{SinkExt, StreamExt};

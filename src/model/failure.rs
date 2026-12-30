@@ -1,5 +1,8 @@
+#[cfg(feature = "model")]
 use chrono::{DateTime, Utc};
+#[cfg(feature = "model")]
 use http::HeaderMap;
+#[cfg(feature = "model")]
 use rig::completion::CompletionError;
 use std::fmt;
 use std::time::Duration;
@@ -38,6 +41,19 @@ pub struct ModelFailure {
 }
 
 impl ModelFailure {
+    /// Construct a classified model failure with `Request` phase and no HTTP metadata.
+    pub fn new(kind: ModelFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            phase: ModelFailurePhase::Request,
+            status: None,
+            retry_after: None,
+            provider_request_id: None,
+            message: message.into(),
+        }
+    }
+
+    #[cfg(feature = "model")]
     pub(super) fn from_completion_error(
         error: CompletionError,
         phase: ModelFailurePhase,
@@ -64,6 +80,7 @@ impl ModelFailure {
         }
     }
 
+    #[cfg(feature = "model")]
     pub(crate) fn empty_response() -> Self {
         Self {
             kind: ModelFailureKind::EmptyResponse,
@@ -117,6 +134,7 @@ impl fmt::Display for ModelFailure {
 
 impl std::error::Error for ModelFailure {}
 
+#[cfg(feature = "model")]
 fn classify_model_failure(
     error: &CompletionError,
     status: Option<http::StatusCode>,
@@ -208,6 +226,7 @@ fn classify_model_failure(
     }
 }
 
+#[cfg(feature = "model")]
 pub(crate) fn looks_like_context_overflow(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     if contains_any(
@@ -259,6 +278,7 @@ pub(crate) fn looks_like_context_overflow(message: &str) -> bool {
 
 /// Bodyless 400/413 responses only read as context overflow for Cerebras;
 /// other providers return bodyless client errors for unrelated reasons.
+#[cfg(feature = "model")]
 pub(crate) fn looks_like_cerebras_bodyless_overflow(message: &str, provider: &str) -> bool {
     if provider != "cerebras" {
         return false;
@@ -268,6 +288,7 @@ pub(crate) fn looks_like_cerebras_bodyless_overflow(message: &str, provider: &st
         || message.starts_with("413 status code (no body)")
 }
 
+#[cfg(feature = "model")]
 fn looks_like_timeout(message: &str) -> bool {
     contains_any(
         message,
@@ -285,10 +306,12 @@ fn looks_like_timeout(message: &str) -> bool {
 /// never parsed as JSON. Hosted models produce such samples stochistically —
 /// an invalid escape or a self-truncated payload — so a fresh attempt is the
 /// recovery, not a session abort.
+#[cfg(feature = "model")]
 fn looks_like_malformed_tool_input(message: &str) -> bool {
     message.contains("arrived with malformed json input")
 }
 
+#[cfg(feature = "model")]
 fn looks_like_network_failure(message: &str) -> bool {
     contains_any(
         message,
@@ -318,10 +341,12 @@ fn looks_like_network_failure(message: &str) -> bool {
     )
 }
 
+#[cfg(feature = "model")]
 fn contains_any(message: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|pattern| message.contains(pattern))
 }
 
+#[cfg(feature = "model")]
 fn request_id_from_headers(headers: Option<&HeaderMap>) -> Option<String> {
     let headers = headers?;
     ["x-request-id", "request-id", "x-goog-request-id"]
@@ -331,10 +356,12 @@ fn request_id_from_headers(headers: Option<&HeaderMap>) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(feature = "model")]
 fn parse_retry_after(headers: Option<&HeaderMap>) -> Option<Duration> {
     parse_retry_after_at(headers, Utc::now())
 }
 
+#[cfg(feature = "model")]
 pub(super) fn parse_retry_after_at(
     headers: Option<&HeaderMap>,
     now: DateTime<Utc>,
@@ -361,6 +388,7 @@ pub(super) fn parse_retry_after_at(
     requested.signed_duration_since(now).to_std().ok()
 }
 
+#[cfg(feature = "model")]
 fn parse_nonnegative_number(value: &str) -> Option<f64> {
     value
         .parse::<f64>()
@@ -368,6 +396,7 @@ fn parse_nonnegative_number(value: &str) -> Option<f64> {
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
+#[cfg(feature = "model")]
 fn parse_google_retry_info(body: &str) -> Option<Duration> {
     fn find(value: &serde_json::Value) -> Option<Duration> {
         match value {
@@ -396,7 +425,7 @@ fn parse_google_retry_info(body: &str) -> Option<Duration> {
     serde_json::from_str(body).ok().as_ref().and_then(find)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "model"))]
 mod tests {
     use super::*;
 
