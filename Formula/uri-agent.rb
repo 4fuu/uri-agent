@@ -1,13 +1,13 @@
 class UriAgent < Formula
   desc "Text-only coding agent with traditional tools and codemode"
   homepage "https://github.com/4fuu/uri-agent"
-  version "2026.1216.0"
+  version "2026.1230.0"
   license "LicenseRef-MITNC-1.0"
   depends_on arch: :arm64
 
   on_macos do
-    url "https://github.com/4fuu/uri-agent/releases/download/v2026.1216.0/uat-2026.1216.0-aarch64-apple-darwin.tar.gz"
-    sha256 "60d8b9ad72a91ea0d7b9a35e26bf1f2f203da03b0178a6e4ee18073c7679326f"
+    url "https://github.com/4fuu/uri-agent/releases/download/v2026.1230.0/uat-2026.1230.0-aarch64-apple-darwin.tar.gz"
+    sha256 "323983b663a9f8d7865079b262117ec60888d3245c0c9c464b92c828f648ca08"
   end
 
   def install
