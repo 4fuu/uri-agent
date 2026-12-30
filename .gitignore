@@ -3,3 +3,5 @@
 /.uri-agent/
 /.uat/
 *.log
+
+tests/fixtures/*/Cargo.lock

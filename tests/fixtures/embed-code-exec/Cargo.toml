@@ -1,0 +1,15 @@
+[package]
+name = "embed-code-exec-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+uat = { path = "../../..", default-features = false, features = ["code-exec"] }
+anyhow = "1"
+async-trait = "0.1"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
