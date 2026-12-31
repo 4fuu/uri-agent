@@ -1,11 +1,18 @@
 # UAT C++ wrapper
 
-Download `libuat-sdk-cpp-*.tar.gz` from [GitHub Releases](https://github.com/4fuu/uri-agent/releases). The C++17 wrapper uses the [v1 and v2 C ABIs](../uat-ffi/ABI.md). Keep [`include/uat/uat.hpp`](include/uat/uat.hpp), `uat.h`, `libuat_ffi.so` and `uat-worker` from the same release together.
+Download the platform's `libuat-sdk-cpp-<version>-*.tar.gz` from regular
+[GitHub SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
+(`sdk-v<version>` tags). The C++17 wrapper uses
+the [v1 and v2 C ABIs](../uat-ffi/ABI.md). Supported hosts are Linux x86_64
+(glibc 2.39+), macOS 14+ on Apple Silicon, and Windows x64 with MSVC. Keep
+[`include/uat/uat.hpp`](include/uat/uat.hpp), `uat.h`, the platform shared
+library and its adjacent private worker from the same release together.
 
 For archive installation, compiler/linker commands and runtime requirements,
-start with [Install the C/C++ SDK](INSTALL.md). Maintainers can [stage and
-verify a candidate archive](#stage-a-linux-x86_64-candidate-archive) without
-starting a Cargo build.
+start with [Install the C/C++ SDK](INSTALL.md). Maintainers can [stage an
+archive](#stage-an-archive) without starting a Cargo build. The snippets below
+are function bodies; supply real credentials and existing absolute directories
+(Windows paths such as `C:/work` and `C:/private/uat-data` on Windows).
 
 ```cpp
 #include <uat/uat.hpp>
@@ -100,18 +107,18 @@ if (reopened) {
 
 - On a single-turn `turn`, only `cancel()` may overlap `wait()`, on ordinary native threads outside a Tokio runtime. On a `session`, `submit()`, `cancel()`, and `wait()` may overlap subject to the one-outstanding-turn and one-waiter-per-ID rules. Do not overlap any call with `close()`, destruction, move construction, or move assignment, and do not read `id()` concurrently with those. Call `close()` after other calls return.
 - Invalid pointers, double close at the C layer, process aborts, and unloading a live library cannot be recovered by the C ABI panic boundary. The wrapper prevents double close through its own null state but does not make concurrent misuse safe.
-- Keep `libuat_ffi` loaded for the process lifetime. Core does not report shutdown-hook errors or join every detached SQLite thread; `close()` returning `ok` cannot certify successful hooks, immediate descriptor release, or safe library unloading.
+- Keep `libuat_ffi` loaded for the process lifetime. Successful close waits for worker exit and releases its descriptors, but cannot certify core shutdown-hook success or safe library unloading.
 
 ## Preserved C ABI limits
 
 - The single-turn `turn` owns one fresh session and one submission/one wait, with no resume. The `session` wrapper adds sequential turns and strict resume but still has no timeout, streaming, custom tool API, or typed provider error transport. Provider, setup, runtime, missing-text, and unexpected failures map to `failed`; a broken protocol or worker death maps to `unknown` and requires closing the handle.
-- The v2 session API needs Linux, the matching `uat-worker` executable beside the resolved `libuat_ffi.so`, `close_range(CLOSE_RANGE_CLOEXEC)`, `/proc/self/fd`, Unix sockets and a host that keeps ownership of child reaping. The ABI may change between releases.
+- All platforms need the matching worker beside the resolved library. Linux needs `close_range(CLOSE_RANGE_CLOEXEC)`, `/proc/self/fd`, Unix sockets and a host that owns child reaping. macOS uses native `posix_spawn`; Windows uses private non-inheritable pipes. Windows data uses inherited ACLs, not an SDK-installed private DACL. Follow the full [native platform limits](../uat-ffi/ABI.md#native-platform-limits).
 - Use a dedicated absolute private data directory outside the working directory, with one owner per directory. Core may create it or change it to `0700` on Unix and writes `sessions.key`, `sessions.db`, and temporary SQLite sidecars. Never pass a project, home, or shared directory, and protect the key and history after close. Session history, including tool output, persists in `data/sessions.db`; the direct backend needs no CLI credentials or configuration.
 - Do not open the session database with another SQLite library in the same process, even read-only or after close. Multiple SQLite copies can lose file locks and crash the process. Inspect the database from a separate process.
 - **The working directory is not a sandbox.** With `tool::read`, the read tool can access files outside the working directory and send their contents to the provider. Use only a trusted endpoint and an appropriately isolated process.
-- The C ABI exports `uat_v1_start`, `uat_v1_wait`, `uat_v1_cancel`, `uat_v1_close`, `uat_v2_open`, `uat_v2_submit`, `uat_v2_cancel`, `uat_v2_wait`, `uat_v2_free`, and `uat_v2_close`; header generation, runtime sharing, language-specific async integration, and publication remain open. The wrapper uses the header and library from the same checkout and checks every mapped constant with `static_assert`.
+- The C ABI exports `uat_v1_start`, `uat_v1_wait`, `uat_v1_cancel`, `uat_v1_close`, `uat_v2_open`, `uat_v2_submit`, `uat_v2_cancel`, `uat_v2_wait`, `uat_v2_free`, and `uat_v2_close`. The wrapper uses matching headers/library and checks every mapped constant with `static_assert`.
 
-## Build and test
+## Linux developer checks
 
 Build the matching C ABI library and worker first, following
 [`sdk/uat-ffi/ABI.md`](../uat-ffi/ABI.md), or use an existing completed build.
@@ -124,18 +131,16 @@ UAT_FFI_LIB_DIR="$PWD/sdk/uat-ffi/target/debug" python3 sdk/cpp/tests/offline.py
 
 `tests/offline.py` compiles `tests/consumer.cpp` with `g++ -std=c++17 -pthread -Wall -Wextra -Werror` against `sdk/cpp/include`, `sdk/uat-ffi/include`, and `libuat_ffi`, then runs the consumer against a loopback Chat Completions provider. The v1 modes cover embedded-NUL rejection for every input with probe-directory side-effect checks, a real model/read tool turn with embedded-NUL response, disabled tools, concurrent and early cancellation, active close, rejected terminal database write, provider failure containing cancellation language, active destructor cleanup, move-assignment cleanup and transfer, moved-from/closed wrapper behavior, session database events, `0700` data permissions, and `sessions.key`. The v2 session modes cover sequential two-turn history with embedded-NUL answers, busy/result IDs, concurrent cancellation, provider failure recovery, strict resume rejection of missing, empty, and mismatched options followed by a valid resume, active close, rejected terminal write, destructor cleanup, move assignment across data directories, worker death poisoning, input validation with probe-directory checks, and session database events. Override the compiler with `CXX` and the library directory with `UAT_FFI_LIB_DIR`.
 
-## Stage a Linux x86_64 candidate archive
+## Stage an archive
 
-Requires Python 3.11+ (including `tomllib`). The integration check additionally
-needs C11/C++17 compilers, `readelf`, `sha256sum`, and Python with tar extraction
-filters (Python 3.12+ or a patched 3.11). These commands only consume completed
-binaries and do not invoke Cargo:
+The host-aware stager consumes a completed matching native build and never
+invokes Cargo. It selects the archive suffix and binaries from the build host;
+Windows additionally needs the MSVC import library `uat_ffi.dll.lib`. From the
+repository root with Python 3.11+:
 
 ```sh
 python3 sdk/cpp/stage.py --build-dir "$PWD/sdk/uat-ffi/target/debug" \
-  --output /tmp/uat-cpp-candidate --version 0.0.0-candidate --epoch 0
-python3 sdk/cpp/tests/staging.py -v
-python3 sdk/cpp/tests/archive.py --build-dir "$PWD/sdk/uat-ffi/target/debug"
+  --output /tmp/uat-cpp-candidate --version VERSION --epoch 0
 ```
 
 Use a fresh output directory or a new version; existing outputs are never
@@ -143,9 +148,9 @@ overwritten. For an actual candidate replace the version and build directory
 with the approved version and completed release-profile build. Artifact names
 start with `libuat-sdk-cpp-`, outside the CLI's `uat-*` asset namespace.
 
-The prefix contains `include/uat.h`, `include/uat/uat.hpp`,
-`lib/libuat_ffi.so`, adjacent executable `lib/uat-worker`, `INSTALL.md`,
-`licenses/`, and `SHA256SUMS`. Only these allowlisted sources are copied; the
+The prefix contains `include/uat.h`, `include/uat/uat.hpp`, the platform
+library and adjacent worker in `lib/` (plus the Windows import library),
+`INSTALL.md`, `licenses/`, and `SHA256SUMS`. Only allowlisted sources are copied; the
 root CLI license, CLI executable, caches and untracked transfer files are not.
 The complete `worker-and-client` notice bundle is flattened into `licenses/`
 as prescribed in [license integration section 5](../licenses/README.md#5-integration-recipes-for-file-owners-not-applied-by-us).
@@ -161,6 +166,17 @@ Python/zlib tooling produce identical archive bytes. This is **reproducible
 packaging**, not proof of reproducible Rust compilation or binary provenance.
 Stop modifying the source files and binaries before staging.
 
+### Linux archive regression checks
+
+These checks are Linux-only and additionally need C11/C++17 compilers,
+`readelf`, `sha256sum`, and Python with tar extraction filters (Python 3.12+
+or a patched 3.11). They are not macOS/Windows portability checks:
+
+```sh
+python3 sdk/cpp/tests/staging.py -v
+python3 sdk/cpp/tests/archive.py --build-dir "$PWD/sdk/uat-ffi/target/debug"
+```
+
 `tests/staging.py` uses non-runnable ELF-header fixtures for negative checks.
 `tests/archive.py` uses the real supplied binaries: it stages twice, compares
 archive bytes, verifies checksums and metadata, compiles C and C++ consumers
@@ -171,21 +187,22 @@ modes against the relocated headers/library/worker. `UAT_CPP_INCLUDE_DIR` and
 `UAT_FFI_INCLUDE_DIR` select installed headers in that fixture. Temporary
 archives, private session data and consumers are deleted after the check.
 
-### Before a release decision
+### Final release validation
 
-- Choose a version, distribution/signing channel, support scope and ABI policy;
-  staging does not publish or certify a release.
+- Publish only approved archives through regular `sdk-v` GitHub
+  releases. Staging does not publish or certify a release.
 - Pin the toolchain, retain build provenance, and match the locked SDK's
   resolved target dependency graph to the audited license materials.
   Review the [license release gates](../licenses/README.md#7-differences-from-the-final-release-build-explicit)
   and [legal judgments](../licenses/README.md#8-professional-judgment-items-summary-full-text-in-manifest-and-index).
   A passing archive verifier proves notice completeness against that manifest,
   not that an arbitrary binary was built from the audited graph.
-- Choose a glibc baseline/build image and check `readelf -d` and
-  `readelf --version-info` on **both** release binaries. The recovered debug
-  build used for this workflow requires symbols through `GLIBC_2.39`; it is
-  not evidence of compatibility with older systems. ELF-header validation
-  alone does not prove glibc compatibility or an acceptable dependency set.
+- On Linux check `readelf -d` and `readelf --version-info` on **both** release
+  binaries against the glibc 2.39 baseline. ELF-header validation alone does
+  not prove glibc compatibility or an acceptable dependency set.
 - Re-run the archive integration check on the final release-profile artifacts
-  and on every supported host/container baseline. Other architectures, musl,
-  macOS and Windows require separate packaging, runtime and license review.
+  and every supported host baseline. `tests/installed.py <archive>` compiles
+  and opens/closes installed C and C++ sessions on Linux, macOS and Windows;
+  this smoke check is narrower than the Linux lifecycle suite. Review native
+  loader/dependency and license coverage on each platform. Other architectures
+  and musl remain outside this release's support scope.

@@ -1,92 +1,27 @@
-# Linux SDK build and test
+# Build and publish the SDKs
 
-[`sdk-candidate.yml`](sdk-candidate.yml) is a **manual, CI-artifact-only**
-workflow, separate from the CLI [release process](../../docs/release.md).
-It neither approves a release nor publishes packages. It has only
-`contents: read`, does not retain checkout credentials, and contains no package
-upload, tag/release creation, version rewrite, git mutation or production step.
-All three language packages use the same native library and worker build.
-
-## Run and inspect
-
-First integrate and commit the reviewed SDK, its standalone lockfile, generated
-license materials and required core changes on the selected ref. GitHub cannot
-build recovered files that exist only in someone's working tree. The workflow
-must also be registered on the default branch for GitHub's manual dispatch UI.
-Then select **SDK build and test** in Actions, or run:
+[SDK build and test](sdk-candidate.yml) builds packages with read-only permissions. It runs independently of the [CLI release](../../docs/release.md). Keep the calendar version in `sdk/python/pyproject.toml` and `sdk/typescript/packaging/package.json` identical. Use a fresh revision for every release.
 
 ```sh
-gh workflow run sdk-candidate.yml --ref <reviewed-ref>
+gh workflow run sdk-candidate.yml --ref main
+gh run download RUN_ID -D artifacts
 ```
 
-After all checks succeed, download the run's
-`libuat-sdk-candidate-linux-x86_64-<sha>-<run>-<attempt>` artifact. Its seven-day
-retention is for review, not a permanent distribution channel. It contains only:
+Use the successful run for the exact `main` revision being released. Download its artifacts within seven days. Keep the inner archives intact because the outer ZIP does not preserve Unix permissions.
 
-- Python wheel, wrapper sdist and their `python/SHA256SUMS`;
-- C/C++ archive and its checksum sidecar under `cpp/`;
-- [Node tarball](../../sdk/typescript/packaging/README.md), checksum and build input hashes under `node/`;
-- compiler, Cargo, rustup, Python/build-package, C/linker/CMake, runner image and
-  glibc versions; source/workflow revisions and run URL; pinned input/native
-  checksums; target dependency listing; and both ELFs' dynamic dependencies and
-  symbol-version reports under `provenance/`.
+| Artifact | Release files |
+| --- | --- |
+| `sdk-x86_64-unknown-linux-gnu` | manylinux 2.39 x86_64 wheel, Linux C/C++ archive and checksum |
+| `sdk-aarch64-apple-darwin` | macOS 14+ arm64 wheel, macOS C/C++ archive and checksum |
+| `sdk-x86_64-pc-windows-msvc` | Windows x64 wheel, MSVC C/C++ archive and checksum |
+| `npm-universal` | One `uat-sdk` tarball containing all three native builds |
 
-The raw native pair is inside the wheel, Node tarball and C/C++ archive, not uploaded as an
-unlicensed standalone pair. Unpacked staging trees, source checkout, credentials,
-session databases, build caches and scratch transfer files are not uploaded.
-Use the wheel or tar archive for installation: GitHub's outer artifact ZIP is
-only a transport, not the installed prefix or a promise to preserve Unix modes.
+Each runner checks the compiler, sysroot notices, SDK manifest, lockfile and target dependencies against the [license baseline](../../sdk/licenses/README.md) before compiling the library and worker together with `--locked --offline`. Review changes to these inputs and regenerate notices before updating pins. The `provenance` directory records the source, runner, tools and dependency graph. Linux also checks dynamic libraries and glibc symbol versions and runs `auditwheel repair`.
 
-## Build and audit boundaries
+Each host compiles C and C++ consumers from the extracted archive and tests an installed Python wheel and Node package against a loopback provider. The final three install jobs repeat Node session and TypeScript checks against the **same combined tarball**. Keep single-platform npm tarballs and the wrapper-only Python source archive as build inputs only.
 
-- Native build: `ubuntu-24.04`, `x86_64-unknown-linux-gnu`, release profile,
-  `--lib --bin uat-worker` in the same Cargo invocation using the SDK manifest
-  and **`--locked --offline`**. An explicit locked fetch warms dependencies first.
-  No root CLI package, retrieval assets, stripping or manylinux repair is used.
-- Rust acquisition: runner-provided rustup downloads **1.101.0** from
-  `https://static.rust-lang.org`, including `rust-docs`. The compiler must report
-  commit `4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25`, LLVM `23.1.8`, and the
-  audited version/host. All three sysroot notice files are hash-checked directly
-  against `sdk/licenses/manifest.json`; unavailable or mismatching inputs fail
-  closed. The orb's installed toolchain having a `stable` alias does not establish
-  how a fresh runner obtains the audited compiler.
-- SDK manifest and lockfile hashes must match the license baseline. The resolved
-  normal target dependency set must exactly match the manifest's audited crates;
-  host proc-macro subtrees and build dependencies are excluded from this target
-  attribution comparison. This is not a fresh legal or supply-chain audit.
-  Dependency/license conclusions apply **only to matching pinned inputs**.
-  Changes to dependencies, features, target, compiler/sysroot or native vendoring
-  require re-audit and updated authoritative materials, not bypassing the gates.
-- Python uses system Python **3.12** plus the exact versions in
-  `sdk/python/requirements-build.txt`. The `uat-sdk` wheel uses PEP 440 alpha numbering.
-- Node 26.15.1 builds the addon. CI installs the tarball offline in a fresh directory,
-  verifies the loaded native pair, runs loopback sessions and checks external TypeScript types.
-  The C/C++ archive uses the same alpha version as the Node tarball.
-- Packaging uses the existing allowlisted Python, Node and C/C++ scripts. They verify
-  staged and final package licenses. CI also runs the offline license suite and
-  bundle checksums, Python source-wrapper suite, C/C++ staging negatives and
-  relocated archive consumers, and an isolated installed-wheel loopback test
-  with no package index, provider credentials or loader/source overrides.
-  The license generator's online source-fetch tests are not run.
-- This is a **glibc 2.39 candidate**, not manylinux or an older-glibc guarantee.
-  Both ELF reports are retained; unexpected dynamic dependencies or GLIBC symbol
-  requirements above 2.39 fail. A lower observed maximum alone does not certify
-  older hosts. The Linux kernel/process/filesystem requirements in the
-  [Python SDK documentation](../../sdk/python/README.md) still apply.
+## Publish the verified files
 
-The hosted runner image, apt package revisions, Python patch release and rustup
-bootstrap are recorded, not made immutable by this workflow. Python requirements
-are version-pinned but are not a hash-locked wheelhouse. Packaging is deterministic
-for matching inputs/tooling; this is not proof of reproducible native compilation,
-a signed provenance attestation, multi-platform support or legal approval.
-Counsel review items and remaining publication gates in the
-[SDK license materials](../../sdk/licenses/README.md) remain open.
-
-## Local validation versus hosted CI
-
-Syntax checking and local runs of the scripts cannot establish Actions runner
-availability, official toolchain download/component integrity, apt/index
-availability, Python 3.12 behavior on the hosted image, action execution or
-artifact-upload permissions. A manually dispatched run on the integrated commit
-is still required. Do not interpret checks against a reused orb-native pair as
-proof that a fresh hosted release build succeeded.
+1. Create a regular GitHub release named `sdk-vVERSION` at the tested revision with `--latest=false` to preserve the CLI installer target. Include the files above and `SHA256SUMS`. Check the files downloaded from the release against the build artifacts.
+2. Publish the `npm-universal` tarball with `npm publish ./uat-sdk-VERSION.tgz --access public --ignore-scripts`. Verify the registry integrity digest and install from npm in an empty directory.
+3. Configure PyPI Trusted Publishing for `uat-sdk`, repository `4fuu/uri-agent`, workflow `sdk-pypi.yml`, environment `release`. Run `gh workflow run sdk-pypi.yml --ref main -f run_id=RUN_ID`. The [publisher](sdk-pypi.yml) compares the three wheels with the GitHub release before requesting publication. Check all three registry digests and install `uat-sdk` in a clean virtual environment.

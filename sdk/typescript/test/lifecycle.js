@@ -73,6 +73,8 @@ try {
   mkdirSync(sessionCwd);
   const sessionServer = createServer(async (req, res) => {
     for await (const chunk of req) void chunk;
+    // Completing the turn requires the event loop to run a timer while the pool is busy.
+    await delay(30);
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.end([
       `data: ${JSON.stringify({ id: 'x', model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', content: 'pool-ok' }, finish_reason: null }] })}\n\n`,
@@ -88,8 +90,6 @@ try {
   const secondPoolJob = derive('c', 'd', 5000000, 32, 'sha256').then(() => { poolDone++; });
   let poolStatDone = false;
   const poolStat = stat('.').then(() => { poolStatDone = true; });
-  let ticks = 0;
-  const ticker = setInterval(() => { ticks++; }, 5);
   try {
     const s = await openSession({
       model: 'fixture', endpoint: `http://127.0.0.1:${sessionServer.address().port}/v1`,
@@ -100,10 +100,8 @@ try {
     assert.deepEqual(await s.close(), { status: 'closed' });
     assert.equal(poolDone, 0);
     assert.equal(poolStatDone, false);
-    assert.ok(ticks > 5);
-    console.log({ sessionUnderPoolLoad: turnResult.status, poolDone, poolStatDone, ticks });
+    console.log({ sessionUnderPoolLoad: turnResult.status, poolDone, poolStatDone });
   } finally {
-    clearInterval(ticker);
     await Promise.all([firstPoolJob, secondPoolJob, poolStat]);
     sessionServer.close();
     sessionServer.closeAllConnections();

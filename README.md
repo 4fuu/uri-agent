@@ -101,9 +101,25 @@ uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", fe
 See [Using UAT as a Rust library](docs/library.md) for the full feature table,
 examples, and isolation rules.
 
-## Linux SDKs
+## SDKs
 
-Download the Linux x86_64 packages for glibc 2.39+ from [SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v). Follow the [C/C++](sdk/cpp/INSTALL.md), [Python](sdk/python/README.md) or [TypeScript for Node.js](sdk/typescript/README.md) guide. All three support multi-turn sessions and resume by exact session ID. The `uat` package on PyPI is unrelated.
+Install `uat-sdk` from npm or PyPI
+(`import uat` in Python). Regular GitHub [SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
+use `sdk-v<version>` tags and distribute C/C++ archives, Python wheels and the
+Node `.tgz`; Python source distributions are not published.
+
+Supported hosts are **Linux x86_64 with glibc 2.39+**, **macOS 14+ on Apple
+Silicon**, and **Windows x64 (MSVC)**. The Node package is ESM-only and bundles
+all three native targets. Follow the [C/C++](sdk/cpp/INSTALL.md),
+[Python](sdk/python/README.md) or [Node.js/TypeScript](sdk/typescript/README.md)
+guide for installation and a first session. All support sequential turns and
+strict resume by exact session ID, not crash recovery. PyPI's `uat` belongs to
+another project.
+
+SDK workers are **not a sandbox**. Use private session storage; Windows uses
+inherited ACLs rather than installing a private DACL. Read the
+[native platform and storage limits](sdk/uat-ffi/ABI.md#native-platform-limits)
+before embedding.
 
 ## Security and status
 

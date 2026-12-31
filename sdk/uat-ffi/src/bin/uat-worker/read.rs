@@ -3,11 +3,11 @@ use serde_json::Value;
 #[cfg(any(unix, test))]
 use std::fs;
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use uat_core::environment::display_path;
 use uat_core::prelude::{ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost};
-use uat_core::tools::standard_tool_registry;
+use uat_core::tools::{ReadArguments, standard_tool_registry};
 
 const PRIVATE_FILES: [&str; 5] = [
     "sessions.key",
@@ -52,7 +52,9 @@ impl ModelTool for SessionRead {
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        let target = arguments["path"].as_str().context("missing read path")?;
+        ensure!(arguments.is_object(), "invalid read tool arguments");
+        let arguments = ReadArguments::parse(arguments)?;
+        let target = arguments.path();
         let path = match target.strip_prefix("~/") {
             Some(relative) => std::env::home_dir()
                 .context("missing home directory")?
@@ -60,34 +62,10 @@ impl ModelTool for SessionRead {
             None => self.cwd.join(target),
         };
         let data = self.data.clone();
-        let tool = self.tool.clone();
-        let mut args = arguments.clone();
-        tokio::spawn(async move {
-            #[cfg(target_os = "linux")]
-            let pin = platform::open_checked(&path, &data)?;
-            #[cfg(target_os = "linux")]
-            let pinned = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pin));
-            #[cfg(any(target_os = "macos", windows))]
-            let pin = {
-                let source = path.clone();
-                tokio::task::spawn_blocking(move || Snapshot::create(&source, &data)).await??
-            };
-            #[cfg(any(target_os = "macos", windows))]
-            let pinned = pin.path.to_str().context("invalid data path")?.to_owned();
-            args["path"] = Value::String(pinned.clone());
-            let result = tool.execute(&args).await;
-            #[cfg(any(target_os = "macos", windows))]
-            let result = result.map_err(|e| {
-                anyhow::anyhow!(
-                    e.to_string()
-                        .replace(&display_path(&pin.path), &display_path(&path))
-                )
-            });
-            let (text, images) = result?.into_parts();
-            Ok(ModelToolOutput::with_images(
-                text.replacen(&display_path(Path::new(&pinned)), &display_path(&path), 1),
-                images,
-            ))
+        tokio::task::spawn_blocking(move || {
+            let mut content = Vec::new();
+            platform::open_checked(&path, &data)?.read_to_end(&mut content)?;
+            arguments.output(&path, content)
         })
         .await?
     }
@@ -126,6 +104,8 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     pub(super) fn open_checked(path: &Path, data: &Path) -> Result<File> {
+        use std::os::fd::AsRawFd;
+
         // O_PATH pins the inode without opening it for I/O or dropping locks.
         let pin = OpenOptions::new()
             .read(true)
@@ -133,7 +113,8 @@ mod platform {
             .open(path)?;
         let meta = pin.metadata()?;
         check_private(data, Some((meta.dev(), meta.ino())))?;
-        Ok(pin)
+        ensure!(meta.is_file(), "expected regular file");
+        Ok(File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?)
     }
 
     #[cfg(target_os = "macos")]
@@ -244,53 +225,6 @@ mod platform {
     }
 }
 
-// The core reader requires a regular file path. Only reopen a fresh snapshot
-// in the worker's trusted data directory, never the caller-controlled path.
-#[cfg(any(target_os = "macos", windows))]
-struct Snapshot {
-    path: PathBuf,
-    file: File,
-}
-
-#[cfg(any(target_os = "macos", windows))]
-impl Snapshot {
-    fn create(path: &Path, data: &Path) -> Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut source = platform::open_checked(path, data)?;
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = data.join(format!(".uat-read-{}-{id}", std::process::id()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ,
-            };
-            options
-                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-                .share_mode(FILE_SHARE_READ);
-        }
-        let file = options.open(&path)?;
-        let mut snapshot = Self { path, file };
-        std::io::copy(&mut source, &mut snapshot.file)?;
-        Ok(snapshot)
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,10 +263,32 @@ mod tests {
             fs::remove_file(&alias)?;
         }
         fs::write(cwd.join("proof.txt"), "one\ntwo\n")?;
+        for invalid in [
+            json!(["proof.txt", 1, 1]),
+            json!({"path":"proof.txt", "extra":true}),
+            json!({"path":"proof.txt", "limit":"1"}),
+        ] {
+            let error = tool.execute(&invalid).await.unwrap_err();
+            assert_eq!(error.to_string(), "invalid read tool arguments");
+        }
         let result = tool
             .execute(&json!({"path":"proof.txt", "offset":2, "limit":1}))
             .await?;
         assert!(result.text().ends_with("proof.txt (lines 2-2 of 2)\ntwo\n"));
+        // A one-pixel GIF without an extension exercises detection from bytes.
+        fs::write(
+            cwd.join("pixel"),
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;",
+        )?;
+        let image = json!({"path":"pixel"});
+        let output = tool.execute(&image).await?;
+        assert_eq!(output.images().len(), 1);
+        assert_eq!(output, tool.tool.execute(&image).await?);
+        let error = tool
+            .execute(&json!({"path":"pixel", "limit":1}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not supported for images"));
         assert_eq!(fs::read_dir(&data)?.count(), PRIVATE_FILES.len());
         fs::remove_dir_all(cwd)?;
         Ok(())

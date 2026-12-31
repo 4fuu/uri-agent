@@ -1,6 +1,27 @@
 # UAT C binding
 
-The Linux SDK pairs a Rust `cdylib` with a private `uat-worker` executable running `uat-core` with only the `agent` feature. It has its own Cargo workspace and is licensed MIT OR Apache-2.0. Use the library, worker and [header](include/uat.h) from the same build because the ABI may change between releases. The [C++](../cpp/README.md), [Python](../python/README.md) and [Node](../typescript/README.md) wrappers support v1 turns and v2 sessions.
+The SDK pairs a Rust `cdylib` with a private worker running `uat-core` with only
+the `agent` feature. It has its own Cargo workspace and is licensed MIT OR
+Apache-2.0. Use the library, worker and [header](include/uat.h) from the same
+build because the ABI may change between releases. The
+[C++](../cpp/README.md), [Python](../python/README.md) and
+[Node](../typescript/README.md) wrappers support v1 turns and v2 sessions.
+
+## Platforms and distribution
+
+The SDK targets these native pairs:
+
+| Host | Rust target | Library and adjacent private worker |
+| --- | --- | --- |
+| Linux x86_64, glibc 2.39+ | `x86_64-unknown-linux-gnu` | `libuat_ffi.so`, `uat-worker` |
+| macOS 14+, Apple Silicon | `aarch64-apple-darwin` | `libuat_ffi.dylib`, `uat-worker` |
+| Windows x64, MSVC | `x86_64-pc-windows-msvc` | `uat_ffi.dll`, `uat-worker.exe` |
+
+There is no musl/Alpine, Linux ARM, Intel macOS or Windows ARM build. Regular
+GitHub [SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v) use
+`sdk-v<version>` tags, separately from CLI `v<version>` releases, and carry
+C/C++ archives, Python wheels and a universal Node `.tgz`. npm and PyPI use
+the package name `uat-sdk`; Python imports `uat`. No Python sdist is published.
 
 ## Run the Linux fixture
 
@@ -16,11 +37,53 @@ python3 tests/session.py
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
 
-## Linux worker requirements
+## Native platform limits
 
-Load `libuat_ffi.so` by absolute path. Install the executable `uat-worker` next to the resolved library in a trusted directory that neither the project nor untrusted users can modify. Each handle starts a new process group and a worker. It needs Unix sockets, permission to spawn and reap children, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or equivalent) and `/proc/self/fd` for `read`. There is no fallback to in-process SQLite. Do not ignore `SIGCHLD`, reap the SDK's children yourself or fork and retain a copy of a live handle's socket. Containers need an init that reaps orphans. Other platforms need separate launch, handle inheritance, file protection and termination designs.
+Load the platform library by absolute path. Install its matching executable
+worker next to the **resolved library** in a trusted directory that neither
+the project nor untrusted users can modify. Each handle starts one worker;
+SQLite runs there, not in the host proxy. There is no in-process fallback.
 
-The ABI waits for a matching protocol hello before sending any request bytes (including credentials) over an anonymous socket on worker fd 0. The hello checks compatibility only. Anyone able to replace the worker can read the credentials. No request goes through arguments or temporary files. The worker inherits only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR` from the environment, so host proxy variables do not apply. This is process isolation for SQLite locks, not a security sandbox.
+- **Linux:** launch uses an anonymous Unix socketpair, a new process group and
+  `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or an equivalent implementation;
+  seccomp must allow it). `read` needs `/proc/self/fd` and pins the source inode
+  with `O_PATH` before the reader reopens it. A kernel release string alone
+  does not establish syscall availability.
+- **macOS:** launch uses `posix_spawn` with
+  `POSIX_SPAWN_CLOEXEC_DEFAULT` and a new process group, not Linux procfs or
+  `close_range`. `read` reads the checked regular-file descriptor directly.
+  An ambiguous/changed or private file
+  opened during the post-open identity check is quarantined until worker exit
+  (at most one descriptor), disabling further reads in that worker rather
+  than closing a descriptor that might release SQLite's POSIX locks.
+- **Windows:** `CreateProcessW` launches the worker with handle inheritance
+  disabled. Local named pipes have non-inheritable endpoints and mutual PID
+  checks; `UAT_WORKER_PIPE` in the child environment carries their generated
+  name, not credentials. Blocked pipe I/O uses helper threads.
+  Termination uses `TerminateProcess`, not a Job Object or a descendant-tree
+  containment guarantee. Private paths reject reparse points and linked or
+  nonregular private files. Read protection compares local-volume identity
+  (volume serial and file ID); network/UNC redirectors are not supported.
+  `read` reads the checked regular-file handle directly.
+  **No private Windows DACL is installed:** directories and storage files
+  inherit ACLs. Provision an appropriately restricted data directory
+  and trusted ancestors before opening a session; `chmod(0700)` is not a
+  Windows privacy mechanism.
+
+On Unix, hosts must allow child spawning/reaping, must not ignore `SIGCHLD` or
+reap SDK children, and must not fork and retain copies of live handle sockets.
+Linux containers need an init that reaps orphans. On every platform the host
+must preserve SDK ownership of the child and transport handles.
+
+The ABI waits for a matching protocol hello before sending request bytes
+(including credentials) over private IPC (Unix worker fd 0; Windows named pipes).
+The hello checks compatibility, not authenticity: anyone able to replace the
+worker can read credentials. No request goes through arguments or temporary
+files. Unix workers inherit only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`;
+Windows additionally allows `SystemRoot`, `TEMP`, `TMP` and `USERPROFILE`, and
+sets the internal `UAT_WORKER_PIPE` value itself.
+Host proxy variables are not forwarded. This isolates SQLite locks; it is
+**not a security sandbox**.
 
 The host allows three seconds after spawn for the hello, request transfer and readiness together. Close has a three-second grace period. If a wait is active, call cancel first, let wait return, then close exclusively. A waiter starts its three-second grace period when it observes cancellation. The host checks deadlines at approximately 100 ms intervals. On timeout it kills the worker and allows one more second for reaping. Uninterruptible kernel I/O can delay exit beyond that point; the host then attempts background reaping. Normal, uncancelled turns have no time limit. If the host disappears, the worker requests cancellation on socket EOF and allows five seconds before forcing exit.
 
@@ -32,7 +95,15 @@ The host allows three seconds after spawn for the hello, request transfer and re
 
 The host can inspect the live database with its own SQLite on a local filesystem with working POSIX locks. Use one SQLite implementation within the host, the ordinary Unix VFS and short read-only transactions. Never rename or replace live files, bypass SQLite for raw reads, or edit the schema. [Independent copies in one process can drop each other's locks](https://sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application). The worker's `read` tool rejects the private key, database and sidecars by device and inode, including aliases. The coexistence test checks the WAL lock from a third process before and after host and tool reads, then verifies the persisted answer and database integrity.
 
-Both versions take a nonblocking exclusive advisory lock on the directory for the worker lifetime. Use a local filesystem supporting directory `flock`. This excludes other cooperating workers, even for different sessions. It cannot exclude a CLI, another host writer or a process replacing the directory. Keep all other writers out and use separate directories for parallel sessions.
+Both versions enforce one cooperating worker per data directory for the
+worker lifetime. Unix uses a nonblocking exclusive directory lock (`flock`);
+Windows holds `.uat-worker.lock` open with sharing and deletion denied and
+rejects a reparse-point data directory/lock path. Keep that lock file in place;
+its existence after close does not itself mean a worker is active. Use a local
+filesystem supporting the platform's locking and file identity operations.
+These mechanisms exclude cooperating workers even for different sessions,
+not a CLI, unrelated writer or hostile directory replacement. Keep all other
+writers out and use separate directories for parallel sessions.
 
 ## Single-turn v1
 
@@ -57,4 +128,4 @@ Resume never selects `latest`, creates a missing session or replays pending inpu
 3. `uat_v2_wait` blocks for the matching typed result. On success the caller owns the length-delimited UTF-8 buffer across later turns and close. Call `uat_v2_free` exactly once with its original pointer and length. `CANCELLED` and `FAILED` permit another submission. If communication fails, a response exceeds the limit or a failure lacks a terminal boundary, `UNKNOWN` prevents further submissions. Close the handle and reconcile history manually.
 4. Call `uat_v2_close` exclusively after all calls return, even after `UNKNOWN`. It consumes the handle, cancels and drains outstanding work and waits for shutdown. An unwaited failure reports `FAILED`; abnormal shutdown reports `UNKNOWN`.
 
-After `UAT/2` and a newline, each socket frame has a four-byte big-endian length and a JSON payload between one byte and 4 MiB. The limit includes escaping and metadata. A submit has three seconds to send. The worker buffers at most two decoded commands in its queue and uses a fresh cancellation token and a submission-specific core reply for every turn. These limits do not bound model history, provider traffic or tool memory. Streaming, cross-platform launch, recovery policy and packaging remain open.
+After `UAT/2` and a newline, each IPC frame has a four-byte big-endian length and a JSON payload between one byte and 4 MiB. The limit includes escaping and metadata. A submit has three seconds to send. The worker buffers at most two decoded commands in its queue and uses a fresh cancellation token and a submission-specific core reply for every turn. These limits do not bound model history, provider traffic or tool memory. Streaming, custom tool callbacks and automatic recovery/retry policy are not exposed.

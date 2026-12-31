@@ -107,9 +107,10 @@ impl ReadTool {
     }
 }
 
+/// Arguments and output formatting shared by `read` and hosts with custom file access.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadArguments {
+pub struct ReadArguments {
     path: String,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -135,16 +136,7 @@ impl ModelTool for ReadTool {
     }
 
     async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        let arguments: ReadArguments =
-            serde_json::from_value(arguments.clone()).context("invalid read tool arguments")?;
-        if arguments.path.trim().is_empty() {
-            bail!("read path cannot be empty");
-        }
-        if arguments.path.starts_with("mcp://") {
-            bail!(
-                "read only handles workspace files and images; use code_exec with server.resources.get(uri) for an MCP resource"
-            );
-        }
+        let arguments = ReadArguments::parse(arguments)?;
         let path = resolve_path(&self.cwd, &arguments.path)?;
         let metadata = fs::metadata(&path)
             .await
@@ -158,9 +150,34 @@ impl ModelTool for ReadTool {
         let content = fs::read(&path)
             .await
             .with_context(|| format!("cannot read {}", display_path(&path)))?;
-        let display = display_path(&path);
+        arguments.output(&path, content)
+    }
+}
+
+impl ReadArguments {
+    pub fn parse(arguments: &Value) -> Result<Self> {
+        let arguments: Self =
+            serde_json::from_value(arguments.clone()).context("invalid read tool arguments")?;
+        if arguments.path.trim().is_empty() {
+            bail!("read path cannot be empty");
+        }
+        if arguments.path.starts_with("mcp://") {
+            bail!(
+                "read only handles workspace files and images; use code_exec with server.resources.get(uri) for an MCP resource"
+            );
+        }
+        Ok(arguments)
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Render bytes from a checked file. The resolved path is used only for display.
+    pub fn output(&self, path: &Path, content: Vec<u8>) -> Result<ModelToolOutput> {
+        let display = display_path(path);
         if ImageKind::detect(&content).is_some() {
-            if arguments.offset.is_some() || arguments.limit.is_some() {
+            if self.offset.is_some() || self.limit.is_some() {
                 bail!("read offset and limit are not supported for images");
             }
             let prepared = prepare_image(&content, None)
@@ -169,7 +186,7 @@ impl ModelTool for ReadTool {
         }
         let content = String::from_utf8(content)
             .with_context(|| format!("cannot read {display} as UTF-8 text"))?;
-        Ok(read_text_page(&display, &content, arguments.offset, arguments.limit).into())
+        Ok(read_text_page(&display, &content, self.offset, self.limit).into())
     }
 }
 

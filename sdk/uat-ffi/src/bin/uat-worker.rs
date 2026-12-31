@@ -72,12 +72,37 @@ fn transport() -> io::Result<(UnixStream, UnixStream)> {
 
 #[cfg(windows)]
 fn transport() -> io::Result<(File, File)> {
-    use std::os::windows::io::AsHandle;
-    // Raw binary I/O avoids the buffering and text handling of stdio.
-    Ok((
-        io::stdin().as_handle().try_clone_to_owned()?.into(),
-        io::stdout().as_handle().try_clone_to_owned()?.into(),
-    ))
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    let name = std::env::var("UAT_WORKER_PIPE").map_err(|_| io::ErrorKind::InvalidInput)?;
+    let (pid, nonce) = name
+        .strip_prefix("uat-")
+        .and_then(|s| s.split_once('-'))
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let expected = pid
+        .parse::<u32>()
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let open = |suffix: &str, read: bool| -> io::Result<File> {
+        let file = File::options()
+            .read(read)
+            .write(!read)
+            .security_qos_flags(SECURITY_ANONYMOUS)
+            .open(format!(r"\\.\pipe\{name}-{suffix}"))?;
+        let mut actual = 0;
+        if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut actual) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if actual != expected {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    };
+    Ok((open("request", true)?, open("reply", false)?))
 }
 
 #[cfg(unix)]

@@ -2,7 +2,7 @@ THIRD-PARTY LICENSES AND ATTRIBUTION INDEX (DRAFT)
 ========================================================================
 Bundle: worker-and-client
 Purpose: Native library and private worker for Linux x86_64, macOS arm64 and Windows x86_64 MSVC.
-Manifest SHA-256: 42ea38eafba04fd222db1fa86054273190cbd469ce2c610e01efe140c9147340
+Manifest SHA-256: 1ae1846836c37f2ddaf9e76641d97b3954eb4a020dd62bf915faffb1d49de775
 Notice: Technical draft third-party license and attribution materials generated from hash-pinned sources. This is NOT legal advice; items listed under professional judgment require review by qualified counsel before publication.
 
 1. PACKAGE LICENSE (UAT FIRST-PARTY)

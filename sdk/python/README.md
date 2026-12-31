@@ -2,9 +2,33 @@
 
 The asyncio wrapper uses only the Python standard library. The wheel bundles the matching native library and private worker.
 
-Download the `uat_sdk-*.whl` file from [GitHub Releases](https://github.com/4fuu/uri-agent/releases). Install it in a dedicated virtual environment with `python -m pip install --no-index ./uat_sdk-*.whl`, then use `import uat`. PyPI's `uat` belongs to another project.
+Install **`uat-sdk`** from PyPI in a dedicated virtual environment,
+then use **`import uat`**. PyPI's `uat` belongs to another project:
 
-Only Linux x86_64 with Python 3.11+ is targeted. The wheel is tagged `py3-none-linux_x86_64`, **not manylinux**, and makes no older-glibc, musl, other architecture or other OS compatibility claim. The recovered debug native inputs require symbols up to `GLIBC_2.39`; runtime/kernel restrictions below also apply. No stable or portable ABI is promised. Always keep `libuat_ffi.so` and the matching executable `uat-worker` from the same build adjacent in a trusted directory and never unload the library. Installed wheels resolve their bundled library by absolute path automatically; `UAT_FFI_LIBRARY` remains an optional override (resolved to an absolute path).
+```sh
+python -m venv .venv
+# POSIX; on Windows use .venv\Scripts\python.exe instead.
+.venv/bin/python -m pip install --only-binary=:all: uat-sdk
+```
+
+Requires **Python 3.11+**, on Linux x86_64 (**glibc 2.39+**), macOS 14+
+(**Apple Silicon**) or Windows x64 (**MSVC**). Release wheel tags are
+`py3-none-manylinux_2_39_x86_64`, `py3-none-macosx_14_0_arm64` and
+`py3-none-win_amd64`. No musl, Linux ARM, Intel macOS or Windows ARM wheel is
+provided. Regular GitHub
+[SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v), tagged
+`sdk-v<version>`, distribute the same platform
+wheels; verify checksums and install the exact downloaded filename with
+`python -m pip install --no-index --no-deps /path/to/uat_sdk-....whl`.
+**No sdist is published.**
+
+No stable cross-release native ABI is promised. Keep the matching native pair
+adjacent in a trusted directory (`libuat_ffi.so`/`uat-worker` on Linux,
+`libuat_ffi.dylib`/`uat-worker` on macOS, `uat_ffi.dll`/`uat-worker.exe` on
+Windows) and never unload the library. Wheels resolve their bundled library
+by absolute path automatically; `UAT_FFI_LIBRARY` remains an optional trusted
+override. Windows data inherits ACLs; the SDK does not install a private DACL.
+Read the [native platform limits](../uat-ffi/ABI.md#native-platform-limits).
 
 Two pre-owned async scopes are provided:
 
@@ -23,9 +47,20 @@ python3 -m venv /tmp/uat-python-build
   --output /tmp/uat-python-candidate
 ```
 
-Use a new output path each time. The output contains `stage/`, `dist/`, and `SHA256SUMS`. The staging allowlist copies only wrapper sources, packaging metadata, the unchanged native pair (mode `0755`), and the generated `worker-and-client` license bundle. The script checks the stage and **both actual artifacts** with [`verify_sdk_licenses.py`](../licenses/verify_sdk_licenses.py). Archive timestamps, order and modes are normalized; identical inputs and the pinned build environment should yield byte-identical wheel and sdist files across output directories. This does not claim the native Rust build itself is reproducible.
+Use a new output path each time. The host-aware builder produces `stage/`,
+`dist/`, and `SHA256SUMS`, copying only wrapper sources, metadata, the unchanged
+matching native pair and the generated `worker-and-client` license bundle.
+It verifies the stage and artifacts with
+[`verify_sdk_licenses.py`](../licenses/verify_sdk_licenses.py). It still creates
+a local wrapper sdist for packaging checks; **do not publish it**. Local Linux
+wheels start as `py3-none-linux_x86_64`; the release workflow uses
+`auditwheel repair --plat manylinux_2_39_x86_64` before distribution. Normalized
+packaging is not proof of reproducible Rust compilation. The commands here use
+POSIX shell paths; use a Windows venv's `Scripts/python.exe` on Windows.
 
-Install the resulting wheel into a fresh environment and exercise real v1/v2 turns, `read`, strict resume, database integrity and worker reaping against the checkout's offline loopback fixture:
+Install the wheel into a fresh environment and exercise v1/v2 turns, `read`,
+strict resume, database integrity and worker reaping against the checkout's
+offline loopback fixture (the macOS/Windows fixture also requires `psutil`):
 
 ```sh
 python3 -m venv /tmp/uat-python-installed
@@ -37,9 +72,13 @@ env -u UAT_FFI_LIBRARY -u PYTHONPATH -u LD_LIBRARY_PATH \
 
 Success prints `PASS installed=... requests=5 v2_turns=3 v1_turns=1 integrity=ok workers=reaped`. No provider credentials or external model/network service is needed.
 
-### Wrapper source archive
+### Local-only wrapper source archive
 
-The `.tar.gz` is a **Python-wrapper source archive**, not a self-contained source release of the native SDK. It includes the wrapper, wheel hook and full license/source-notice bundle but deliberately excludes ELFs, Rust sources and vendored Rust dependencies. Building its wheel requires an externally supplied matching Linux x86_64 native pair, each mode `0755`; a missing pair fails explicitly rather than producing an unusable pure wheel or invoking Cargo:
+The locally generated `.tar.gz` is a **wrapper-only test artifact**, not a
+published SDK source release. It excludes native binaries, Rust sources and
+vendored Rust dependencies. Building its wheel requires an externally supplied
+matching native pair for the build host (mode `0755` on Unix); a missing pair
+fails explicitly rather than producing a pure wheel or invoking Cargo:
 
 ```sh
 UAT_NATIVE_DIR="$PWD/sdk/uat-ffi/target/debug" \
@@ -49,7 +88,7 @@ UAT_NATIVE_DIR="$PWD/sdk/uat-ffi/target/debug" \
 
 Use the pinned build environment and verify rebuilt artifacts too. For this native-free sdist the verifier needs an explicit `--bundle worker-and-client` (auto-detection requires native files). Running `pip install sdk/python` directly is not the distribution workflow: required license files are staged from the authoritative generated bundle, not duplicated in this directory.
 
-### Source-wrapper regression tests
+### Linux source-wrapper regression tests
 
 The existing source tests can also run against the prebuilt pair:
 
@@ -63,7 +102,9 @@ All model traffic in tests goes to an offline loopback Chat Completions fixture 
 
 ## Multi-turn `Session` usage
 
-Create a scope and open a session or strictly resume one by exact ID:
+Create a scope and open a session or strictly resume one by exact ID. Replace
+credentials and paths below; on Windows use absolute paths such as `C:/work`
+and `C:/private/uat-data`. A successful turn yields `Status.OK` and model text:
 
 ```python
 import asyncio
@@ -113,7 +154,7 @@ asyncio.run(main())
 
 `await session.open(*, model, endpoint, key, cwd, data, tools=Tools.NONE, resume=None) -> str` returns the persisted session ID (an owned Python `str`, also exposed as `session.session_id`, which remains readable after close). Opening creates and binds a persistent root without submitting a model prompt. Inputs are validated and copied before launch: strings and path-like `cwd`/`data` must be `str` (or `PathLike` for paths) and contain no NUL (`TypeError`/`ValueError` otherwise); `tools` must be `Tools.NONE` or `Tools.READ` (integers other than `0`/`1` return native `INVALID`).
 
-With `resume=None`, `open` persists a fresh session. With `resume` set to an exact session ID string, native strict resume only opens an existing unarchived idle v2 session owned by this SDK binding whose restored spec matches `cwd`, `model`, exact `endpoint` string (only its SHA-256 digest is stored in the binding), and `tools`, and whose durable tail is initial context, a finished turn, or a clean pre-delivery cancellation carrying a matching private marker. Resume rejects `"latest"`, unknown IDs, missing stores, archived sessions, pending inputs, stranded or interrupted work, unmatched trailing errors (including a clean-cancel marker that was deleted or made stale), concurrent owners holding the data-directory `flock`, and mismatched options. Rejected strict resume returns `FAILED` (`UatFailedError`) and makes no provider calls; empty or whitespace-only `resume` returns `INVALID` (`UatInvalidError`). Credentials (`key`) may rotate on resume; the host remains responsible for tenant identity and endpoint trust.
+With `resume=None`, `open` persists a fresh session. With `resume` set to an exact session ID string, native strict resume only opens an existing unarchived idle v2 session owned by this SDK binding whose restored spec matches `cwd`, `model`, exact `endpoint` string (only its SHA-256 digest is stored in the binding), and `tools`, and whose durable tail is initial context, a finished turn, or a clean pre-delivery cancellation carrying a matching private marker. Resume rejects `"latest"`, unknown IDs, missing stores, archived sessions, pending inputs, stranded or interrupted work, unmatched trailing errors (including a clean-cancel marker that was deleted or made stale), concurrent data-directory owners, and mismatched options. Rejected strict resume returns `FAILED` (`UatFailedError`) and makes no provider calls; empty or whitespace-only `resume` returns `INVALID` (`UatInvalidError`). Credentials (`key`) may rotate on resume; the host remains responsible for tenant identity and endpoint trust.
 
 A failed open can still initialize store metadata or leave a created session if readiness was lost; this is not crash recovery. Close is called on scope exit after a failed open and finishes cleanly without touching a null handle.
 
@@ -186,22 +227,21 @@ All `UatError` exceptions expose `.operation`, `.status` (a `Status` `IntEnum`),
 
 ## Isolated worker, threads, and SQLite safety
 
-These rules come from the Linux isolated-worker candidate (`sdk/uat-ffi/ABI.md`):
+These rules follow the [native ABI](../uat-ffi/ABI.md):
 
-- **Adjacent trusted worker:** load `libuat_ffi.so` by absolute path. Install the executable `uat-worker` next to the canonical resolved library in a directory neither the project nor untrusted users can modify. Each handle starts one worker process in its own process group. The host `libuat_ffi.so` is a thin proxy; UAT's bundled SQLite runs only inside child `uat-worker` processes.
-- **Host runtime requirements:** Linux Unix sockets, permission to spawn and reap child processes, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or an equivalent implementation, plus seccomp permission for that syscall), local filesystem supporting directory `flock` and POSIX advisory locks, and procfs (`/proc/self/fd`) when using `read`. Do not set `SIGCHLD` to `SIG_IGN`, do not reap the SDK's children yourself, and do not `fork` and retain a copy of a live handle's socket. Containers need an init that reaps orphans. There is no fallback to in-process SQLite.
-- **Startup and secrets:** the host waits for protocol `HELLO` before sending any request bytes (including API key) over an anonymous socketpair on worker stdin. The hello checks compatibility only, not authenticity; anyone able to replace `uat-worker` can read credentials. Workers inherit only `HOME`, `SSL_CERT_FILE`, and `SSL_CERT_DIR` (host proxy variables do not apply). Startup budget is 3 seconds; close grace is 3 seconds with up to 1 extra second for reaping after `SIGKILL`, plus background reaping if kernel I/O blocks exit. Normal uncancelled turns have no time limit. If the host disappears, the worker requests cancellation on socket EOF and forces exit after 5 seconds.
-- **One cooperating writer per data directory:** use a dedicated private `data` directory outside `cwd` — never a project, home, or shared directory. Core may `chmod` it to `0700` and creates `sessions.key`, `sessions.db`, and SQLite sidecars. Keep the directory and its ancestors trusted and stable (no concurrent replacement). Workers take a nonblocking exclusive directory `flock` for their lifetime, excluding other cooperating workers even for different sessions on the same `data` directory. That lock does not exclude a CLI or non-cooperating process; the host must keep all other writers out, enforce tenant identity, and use separate `data` directories for parallel sessions.
+- **Adjacent trusted worker:** load the platform library by absolute path and keep its matching executable worker beside it in a trusted directory. Each handle starts one worker; UAT's SQLite runs only there, not in the host proxy.
+- **Host runtime requirements:** Linux needs Unix sockets, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or equivalent, permitted by seccomp), directory `flock`, and `/proc/self/fd` for read. macOS uses `posix_spawn` and directory locking; Windows uses private non-inheritable pipes and exclusive `.uat-worker.lock` ownership. On Unix do not ignore `SIGCHLD`, reap SDK children yourself, or fork and retain live handle sockets; Linux containers need an init that reaps orphans. There is no in-process fallback. See [platform limits](../uat-ffi/ABI.md#native-platform-limits) for direct checked reads and macOS descriptor quarantine.
+- **Startup and secrets:** the protocol hello checks compatibility, not authenticity; protect the worker from replacement. Credentials travel over private IPC after hello. Unix forwards only `HOME`, `SSL_CERT_FILE`, and `SSL_CERT_DIR`; Windows also forwards `SystemRoot`, `TEMP`, `TMP`, and `USERPROFILE`. Proxy variables are not forwarded. Startup/close/cancellation have bounded grace periods; ordinary turns have no time limit. Forced termination can mean an unknown outcome.
+- **One cooperating writer per data directory:** use dedicated private `data` outside `cwd`, never a project/home/shared directory. Unix may chmod it to `0700`; Windows inherits ACLs and does not install a private DACL, so pre-provision restricted storage. Keep ancestors trusted and stable, exclude CLI/unrelated writers, enforce tenant identity, and use separate directories for parallel sessions. Protect `sessions.key`, `sessions.db` and sidecars after close.
 - **Host read-only SQLite coexistence:** because SQLite runs in the child worker rather than in `libuat_ffi.so`, the host may inspect the live database with its own single SQLite implementation (for example Python's `sqlite3`) using a `mode=ro` URI, `PRAGMA query_only = ON` or short read-only transactions, and the ordinary Unix VFS on a local filesystem with working POSIX locks. Never rename or replace live database/sidecar files, bypass SQLite for raw file reads, or edit schema or rows from outside while a session owns the store. Keep offline trigger installation and test fault setup strictly between closing one handle and opening the next (our tests run them through `tests/db_tool.py` in a separate process and verify `PRAGMA integrity_check`). Under independent copies of SQLite in one process, POSIX lock semantics can still break other applications — never link a second SQLite into a host that also runs SQLite in-process.
-- **`read` tool is not a sandbox:** `Tools.NONE` (default) disables model tools; `Tools.READ` enables `read` with inode/device checks that refuse the five private files (`sessions.key`, `sessions.db` and its `-shm`/`-wal`/`-journal` sidecars), including symlink and hardlink aliases. Outside those private files, `read` can read files outside `cwd` and send contents to your configured endpoint. Only use a trusted endpoint. Model history and tool outputs persist in `data/sessions.db` after close — protect the key and database. Startup rejects pre-existing private paths that are symlinks, hard links (`nlink != 1`), or nonregular files.
+- **`read` tool is not a sandbox:** `Tools.NONE` (default) disables model tools; `Tools.READ` reads checked regular files, excluding the private key/database/sidecars and aliases by device/inode on Unix or volume/file ID on Windows. It can read outside `cwd` and send contents to your endpoint. Only use a trusted endpoint. History and tool output persist after close. Private storage rejects symlinks/reparse points, multiply linked and nonregular files; preflight is not protection against hostile concurrent directory replacement.
 
-### Known candidate limitations
+### Known limitations
 
-- Linux x86_64 isolated worker only. Cross-platform process launch, file-identity protection, and termination are not implemented or claimed here. Installed-wheel validation is an offline Linux check, not a portability certification.
+- Installed-wheel smoke checks cover the supported platforms, but are narrower than the Linux lifecycle/signal regression suite; they do not certify every OS/Python combination.
 - Streaming/progress events, custom Python tools, raw provider error strings, recovery policy, and automatic retry are not exposed by `uat_v2_*` or this wrapper.
 - A crash before the clean-cancellation marker is persisted can still prevent strict resume (fail-closed). Exact endpoint binding stores a digest of the endpoint string and does not authenticate upstream account identity.
 - Zero-row write checks harden durable settlement against no-op writes on the stock schema; they are not a guarantee against arbitrary schema tampering. Do not edit schema or install triggers against a live owned session.
-- Earlier candidate review noted two non-reproducing anomalies (one `uat_v1_start` failure during parallel builds and one Python interruption assertion) that neither owner nor reviewer reproduced in follow-up runs. If either recurs, preserve raw evidence rather than retrying or suppressing it.
 
 Keep the shared library loaded for the process lifetime: the module caches the loaded `CDLL` globally and never unloads it. `close` returning `OK` waits for worker exit and reaps it, but core does not report shutdown-hook errors and close does not certify hook success or safe library unload.
 
@@ -209,4 +249,6 @@ Keep the shared library loaded for the process lifetime: the module caches the l
 
 UAT SDK code is **MIT OR Apache-2.0**. Packages include `LICENSE-MIT`, `LICENSE-APACHE` and `third-party-licenses/` under `.dist-info/licenses/` in the wheel or at the source archive root. Third-party components retain their own licenses. The notices directory contains the unmodified MPL-2.0 `option-ext` source. See `000-THIRD-PARTY-INDEX.txt` for the original file paths and the [SDK license materials](../licenses/README.md) for distribution details.
 
-Before publication, audit the final native source and lockfile, pin the toolchain, rebuild a release-profile pair, recheck native dependencies and license coverage, and test the supported glibc, kernel and Python matrix. A manylinux claim requires a separately validated compatible build and repair/audit workflow; do not simply retag this wheel.
+Before publication, recheck final native dependencies and license coverage and
+test the supported OS/Python matrix. Linux release wheels must pass the
+manylinux 2.39 repair/audit workflow; do not simply retag a local build.

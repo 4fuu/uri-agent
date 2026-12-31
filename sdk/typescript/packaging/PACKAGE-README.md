@@ -1,33 +1,41 @@
-# UAT Node SDK for Linux x86_64
+# UAT Node SDK
 
-Install the `uat-node-*.tgz` tarball from [GitHub Releases](https://github.com/4fuu/uri-agent/releases). Verify its SHA-256 against `SHA256SUMS` before installation.
+Install **`uat-sdk`** from npm, or use `uat-sdk-<version>.tgz` from
+regular [GitHub SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
+tagged `sdk-v<version>`. Verify a downloaded tarball against release `SHA256SUMS`.
 
 ## Requirements and installation
 
-This ESM-only package contains prebuilt binaries for Linux x86_64 with **glibc
-2.39 or newer**. It was tested with Node.js **26.15.1**, not other Node releases.
-The addon also needs a compatible system `libstdc++.so.6` (the candidate build
-observed at most `GLIBCXX_3.4.30` and `CXXABI_1.3.9`), plus the ordinary system
-`libgcc_s`, `libm` and ELF loader. Those system libraries are not bundled.
-The package limits Node to `>=26.15.1 <27`; the range is not an interoperability
-certification. It is not a manylinux compatibility claim and does not support
-older glibc, musl/Alpine, ARM, macOS, Windows or browsers. Rebuild and audit in an
-older-glibc environment before promising a lower minimum; packaging cannot lower
-the symbol requirements of these binaries. npm's platform metadata does not
-enforce a glibc version minimum.
+This **ESM-only universal package** targets Node.js **>=26.15.1 <27** (test
+baseline: 26.15.1), with three bundled native targets:
 
-Install only a trusted local tarball:
+| Host | Native directory | Files |
+| --- | --- | --- |
+| Linux x86_64, **glibc 2.39+** | `dist/linux-x64` | `uat.node`, `libuat_ffi.so`, `uat-worker` |
+| macOS **14+**, **Apple Silicon** | `dist/darwin-arm64` | `uat.node`, `libuat_ffi.dylib`, `uat-worker` |
+| Windows **x64, MSVC** | `dist/win32-x64` | `uat.node`, `uat_ffi.dll`, `uat-worker.exe` |
+
+The loader selects `process.platform`/`process.arch`. Other combinations,
+musl/Alpine, browsers and CommonJS `require` are unsupported. npm metadata does
+not enforce the glibc or macOS minimum. Linux also needs system
+`libstdc++.so.6` (up to `GLIBCXX_3.4.30`/`CXXABI_1.3.9`), `libgcc_s`, `libm`
+and the ELF loader; these system libraries are not bundled.
 
 ```sh
-npm install --offline --ignore-scripts --no-audit --no-fund /absolute/path/to/uat-node-2026.1231.0.tgz
+npm install uat-sdk
 ```
 
-No compilation, registry download, postinstall hook or runtime npm dependency is
-needed. Keep `dist/uat.node`, `dist/libuat_ffi.so` and executable `dist/uat-worker`
-together in a trusted directory. The addon uses literal `$ORIGIN` RUNPATH, not a
-build directory; no `LD_LIBRARY_PATH` is needed. Do not move individual binaries
-or expose `uat-worker` as a public command. The library stays loaded for process
-lifetime through the addon's `NODELETE` setting.
+Or install a trusted downloaded tarball without contacting a registry:
+
+```sh
+npm install --offline --ignore-scripts --no-audit --no-fund /absolute/path/to/uat-sdk-VERSION.tgz
+```
+
+No compilation, postinstall hook or runtime npm dependency is needed. Keep each
+native triple together in its trusted platform directory. Linux uses literal
+`$ORIGIN` RUNPATH and `NODELETE`; macOS uses `@loader_path`; Windows resolves the
+sibling DLL. No loader environment override is needed. Do not move individual
+binaries, expose the worker as a public command, or unload the native library.
 
 ## Open a session
 
@@ -68,7 +76,9 @@ text, timeouts or worker death.
 ## Safety boundaries
 
 - Use a dedicated private `data` directory **outside `cwd`**; never use a home,
-  project or shared directory. Core can chmod it to `0700` and retains a control
+  project or shared directory. Unix can chmod it to `0700`; **Windows inherits
+  ACLs and installs no private DACL**, so pre-provision restricted storage.
+  The worker retains a control
   key, database, SQLite sidecars and tool output. Keep its ancestors trusted and
   stable and protect the directory after close. Startup rejects symlinked,
   multiply linked or nonregular storage files but is not race-proof against
@@ -76,25 +86,33 @@ text, timeouts or worker death.
 - Never open `sessions.db` with SQLite in the host Node process, including
   `node:sqlite`, even after close. Inspect it in a **separate process** using
   short read-only transactions. Keep unrelated writers out. Use a local
-  filesystem with working POSIX locks and directory `flock`.
+  filesystem with working locks/file identities. Unix uses directory `flock`;
+  Windows holds `.uat-worker.lock` open with sharing denied.
 - `tools: 'read'` is explicit opt-in, **not a sandbox**. It can read outside
   `cwd` and send data to the endpoint. The private key/database/sidecars are
-  denied by device/inode. Use an appropriately isolated process and a trusted
+  denied by Unix device/inode or Windows volume/file ID. Reads use checked
+  regular-file handles. Use an appropriately isolated process and a trusted
   endpoint. Default tools are none; inherited properties do not opt in.
 - Use the Node main thread only. `worker_threads` may import the package but
   cannot open sessions or start turns. For containment, use separate OS
   processes. `startTurn` uses libuv pool threads; bound concurrent v1 turns.
 - Linux needs Unix sockets, process spawning/reaping, `/proc/self/fd` for read,
   and `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or equivalent). Containers
-  need an init that reaps orphans. Do not ignore `SIGCHLD`, reap SDK children,
-  fork and retain live handles, unload the library or call `process.exit()`
-  with active sessions. A worker protocol hello checks compatibility, not
-  authenticity: protect the adjacent binaries from modification.
-- The worker inherits only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`; proxy
-  environment variables are not forwarded. Credentials travel over anonymous
-  sockets after hello, not command-line arguments. Normal turns have no timeout.
+  need an init that reaps orphans. macOS uses `posix_spawn` with close-on-exec
+  defaults; Windows uses private non-inheritable pipe endpoints. On Unix do not
+  ignore `SIGCHLD`, reap SDK children or fork and retain live handles. Do not
+  call `process.exit()` with active sessions. The hello checks compatibility,
+  not authenticity: protect adjacent binaries from modification.
+- Unix workers inherit only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`; Windows
+  also forwards `SystemRoot`, `TEMP`, `TMP` and `USERPROFILE`. Proxy variables
+  are not forwarded. Credentials travel over private IPC after hello, not
+  command-line arguments. Normal turns have no timeout.
   Startup, cancellation and close use bounded grace periods and may kill/reap
   the worker; forced stop does not imply safe retry.
+
+For macOS descriptor quarantine, Windows local-volume requirements and the
+full lifecycle contract, read the
+[native ABI](https://github.com/4fuu/uri-agent/blob/sdk-platforms/sdk/uat-ffi/ABI.md#native-platform-limits).
 
 First-party code is MIT OR Apache-2.0. Both license texts and the complete
 `node-native` attribution/source-material bundle are included. This does not

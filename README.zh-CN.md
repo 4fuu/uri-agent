@@ -89,9 +89,22 @@ uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", fe
 完整 feature 表、代码示例和隔离规则见
 [作为 Rust 库使用](docs/library.md)。
 
-## Linux SDK
+## SDK
 
-从 [SDK 发布页](https://github.com/4fuu/uri-agent/releases?q=sdk-v) 下载适用于 Linux x86_64、glibc 2.39 及以上版本的安装包，按 [C/C++](sdk/cpp/INSTALL.md)、[Python](sdk/python/README.md) 或 [Node.js TypeScript](sdk/typescript/README.md) 指南使用。各语言均支持多轮会话和按精确 ID 恢复会话。PyPI 上的 `uat` 属于其他项目。
+从 npm 或 PyPI 安装 `uat-sdk`，Python 使用
+`import uat`。常规 GitHub [SDK 发布](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
+采用 `sdk-v<version>` 标签，提供 C/C++ 压缩包、Python wheel 和 Node `.tgz`；
+不发布 Python 源码分发包（sdist）。
+
+支持 **Linux x86_64（glibc 2.39+）**、**Apple Silicon 上的 macOS 14+** 和
+**Windows x64（MSVC）**。Node 包仅支持 ESM，并在同一个包中包含这三个原生目标。
+安装及首个会话示例见 [C/C++](sdk/cpp/INSTALL.md)、[Python](sdk/python/README.md)
+或 [Node.js/TypeScript](sdk/typescript/README.md) 指南。各语言均支持顺序多轮会话和按精确
+会话 ID 严格恢复，但不提供崩溃恢复。PyPI 上的 `uat` 属于其他项目。
+
+SDK worker **不是沙箱**。必须使用私有会话存储；Windows 沿用继承的 ACL，
+不会设置私有 DACL。嵌入前请阅读
+[原生平台与存储限制](sdk/uat-ffi/ABI.md#native-platform-limits)。
 
 ## 安全与状态
 

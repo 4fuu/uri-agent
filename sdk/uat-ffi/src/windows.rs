@@ -7,10 +7,15 @@ use std::os::windows::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::{LibraryLoader::*, Threading::*};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::{LibraryLoader::*, Pipes::*, Threading::*};
 
 pub struct Child(OwnedHandle);
 
@@ -42,7 +47,7 @@ impl Child {
     }
 }
 
-// Anonymous Windows pipes are synchronous. Each direction has one I/O thread
+// After connecting, use synchronous pipes. Each direction has one I/O thread
 // and at most one outstanding operation. Only owned data crosses threads, so
 // timeouts can return immediately and killing the peer releases blocked I/O.
 struct Pipe<T, R>(SyncSender<(T, SyncSender<io::Result<R>>)>);
@@ -77,24 +82,127 @@ impl<T: Send + 'static, R: Send + 'static> Pipe<T, R> {
     }
 }
 
-pub struct Socket {
+struct Channels {
     input: Pipe<usize, Vec<u8>>,
     output: Pipe<Vec<u8>, ()>,
 }
 
+pub struct Socket {
+    servers: [File; 2],
+    pid: u32,
+    channels: OnceLock<Channels>,
+}
+
+fn pipe_name() -> io::Result<String> {
+    let mut nonce = [0u8; 16];
+    if unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            nonce.as_mut_ptr(),
+            nonce.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } != 0
+    {
+        return Err(io::Error::other("failed to generate pipe name"));
+    }
+    Ok(format!(
+        "uat-{}-{:032x}",
+        std::process::id(),
+        u128::from_le_bytes(nonce)
+    ))
+}
+
+fn server(name: &str) -> io::Result<File> {
+    let path: Vec<_> = format!(r"\\.\pipe\{name}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // A null security attributes pointer makes this handle non-inheritable.
+    // Never toggle inheritance, even transiently during CreateProcessW.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            path.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_REJECT_REMOTE_CLIENTS | PIPE_NOWAIT,
+            1,
+            65536,
+            65536,
+            0,
+            null(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 impl Socket {
+    // The hello is the first read, before the handle becomes shared. Include
+    // both connections in its deadline and verify both peers before any I/O.
+    fn connect(&self, mut tick: impl FnMut() -> io::Result<Duration>) -> io::Result<()> {
+        for server in &self.servers {
+            let handle = server.as_raw_handle();
+            loop {
+                let left = tick()?;
+                if unsafe { ConnectNamedPipe(handle, null_mut()) } == 0 {
+                    let err = io::Error::last_os_error();
+                    match err.raw_os_error().map(|n| n as u32) {
+                        Some(ERROR_PIPE_CONNECTED) => break,
+                        Some(ERROR_PIPE_LISTENING) => (),
+                        _ => return Err(err),
+                    }
+                }
+                std::thread::sleep(left.min(Duration::from_millis(5)));
+            }
+            let mut actual = 0;
+            check(unsafe { GetNamedPipeClientProcessId(handle, &mut actual) })?;
+            if actual != self.pid {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            check(unsafe { SetNamedPipeHandleState(handle, &PIPE_WAIT, null(), null()) })?;
+        }
+        let mut recv = self.servers[0].try_clone()?;
+        let mut send = self.servers[1].try_clone()?;
+        let channels = Channels {
+            input: Pipe::new(move |len| {
+                let mut bytes = vec![0; len];
+                let n = recv.read(&mut bytes)?;
+                bytes.truncate(n);
+                Ok(bytes)
+            })?,
+            output: Pipe::new(move |bytes: Vec<u8>| send.write_all(&bytes))?,
+        };
+        self.channels
+            .set(channels)
+            .map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
     pub fn read(
         &self,
         bytes: &mut [u8],
-        check: impl FnMut() -> io::Result<Duration>,
+        mut check: impl FnMut() -> io::Result<Duration>,
     ) -> io::Result<usize> {
-        let data = self.input.run(bytes.len().min(65536), check)?;
+        if self.channels.get().is_none() {
+            self.connect(&mut check)?;
+        }
+        let data = self
+            .channels
+            .get()
+            .unwrap()
+            .input
+            .run(bytes.len().min(65536), check)?;
         bytes[..data.len()].copy_from_slice(&data);
         Ok(data.len())
     }
 
     pub fn send(&self, bytes: Vec<u8>, deadline: Instant) -> io::Result<()> {
-        self.output.run(bytes, || super::remaining(Some(deadline)))
+        self.channels
+            .get()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .output
+            .run(bytes, || super::remaining(Some(deadline)))
     }
 }
 
@@ -130,6 +238,11 @@ pub fn spawn() -> io::Result<(Child, Socket)> {
         .encode_wide()
         .chain([0])
         .collect();
+    let name = pipe_name()?;
+    let servers = [
+        server(&format!("{name}-reply"))?,
+        server(&format!("{name}-request"))?,
+    ];
     let mut env = Vec::new();
     for key in [
         "HOME",
@@ -138,9 +251,14 @@ pub fn spawn() -> io::Result<(Child, Socket)> {
         "SystemRoot",
         "TEMP",
         "TMP",
+        "UAT_WORKER_PIPE",
         "USERPROFILE",
     ] {
-        if let Some(value) = std::env::var_os(key) {
+        let value = match key {
+            "UAT_WORKER_PIPE" => Some(OsString::from(&name)),
+            _ => std::env::var_os(key),
+        };
+        if let Some(value) = value {
             env.extend(
                 key.encode_utf16()
                     .chain(['=' as u16])
@@ -149,85 +267,108 @@ pub fn spawn() -> io::Result<(Child, Socket)> {
             );
         }
     }
-    env.extend([0, 0]);
-    let (stdin, mut send) = io::pipe()?;
-    let (mut recv, stdout) = io::pipe()?;
-    let stderr = File::options().write(true).open("NUL")?;
-    let socket = Socket {
-        input: Pipe::new(move |len| {
-            let mut bytes = vec![0; len];
-            let n = recv.read(&mut bytes)?;
-            bytes.truncate(n);
-            Ok(bytes)
-        })?,
-        output: Pipe::new(move |bytes: Vec<u8>| send.write_all(&bytes))?,
+    env.push(0);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
     };
-    // Restrict inheritance even in a host with other inheritable handles.
-    let handles = [
-        stdin.as_raw_handle(),
-        stdout.as_raw_handle(),
-        stderr.as_raw_handle(),
-    ];
     let mut process = PROCESS_INFORMATION::default();
     unsafe {
-        let mut size = 0;
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
-        if size == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
-        let list = storage.as_mut_ptr().cast();
-        check(InitializeProcThreadAttributeList(list, 1, 0, &mut size))?;
-        let result = (|| {
-            check(UpdateProcThreadAttribute(
-                list,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                size_of_val(&handles),
-                null_mut(),
-                null(),
-            ))?;
-            let startup = STARTUPINFOEXW {
-                StartupInfo: STARTUPINFOW {
-                    cb: size_of::<STARTUPINFOEXW>() as u32,
-                    dwFlags: STARTF_USESTDHANDLES,
-                    hStdInput: handles[0],
-                    hStdOutput: handles[1],
-                    hStdError: handles[2],
-                    ..Default::default()
-                },
-                lpAttributeList: list,
-            };
-            for handle in handles {
-                check(SetHandleInformation(
-                    handle,
-                    HANDLE_FLAG_INHERIT,
-                    HANDLE_FLAG_INHERIT,
-                ))?;
-            }
-            check(CreateProcessW(
-                exe.as_ptr(),
-                null_mut(),
-                null(),
-                null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | CREATE_NO_WINDOW
-                    | CREATE_NEW_PROCESS_GROUP,
-                env.as_ptr().cast(),
-                cwd.as_ptr(),
-                &startup.StartupInfo,
-                &mut process,
-            ))
-        })();
-        DeleteProcThreadAttributeList(list);
-        result?;
+        check(CreateProcessW(
+            exe.as_ptr(),
+            null_mut(),
+            null(),
+            null(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            env.as_ptr().cast(),
+            cwd.as_ptr(),
+            &startup,
+            &mut process,
+        ))?;
         drop(OwnedHandle::from_raw_handle(process.hThread));
         Ok((
             Child(OwnedHandle::from_raw_handle(process.hProcess)),
-            socket,
+            Socket {
+                servers,
+                pid: process.dwProcessId,
+                channels: OnceLock::new(),
+            },
         ))
     }
+}
+
+#[test]
+fn endpoints_are_private_and_reject_an_unrelated_client() {
+    let name = pipe_name().unwrap();
+    let socket = Socket {
+        servers: [
+            server(&name).unwrap(),
+            server(&pipe_name().unwrap()).unwrap(),
+        ],
+        pid: std::process::id().wrapping_add(1),
+        channels: OnceLock::new(),
+    };
+    // Even an unrelated CreateProcessW with unrestricted inheritance must
+    // not be able to pick up either endpoint while the worker is starting.
+    for file in &socket.servers {
+        let mut flags = 0;
+        check(unsafe { GetHandleInformation(file.as_raw_handle(), &mut flags) }).unwrap();
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
+    let mut impostor = File::options()
+        .write(true)
+        .open(format!(r"\\.\pipe\{name}"))
+        .unwrap();
+    impostor.write_all(super::HELLO).unwrap();
+    let mut bytes = [0; super::HELLO.len()];
+    let deadline = Instant::now() + super::GRACE;
+    let error = socket
+        .read(&mut bytes, || super::remaining(Some(deadline)))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(bytes, [0; super::HELLO.len()]);
+    assert_eq!(
+        socket.send(vec![1], deadline).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+}
+
+#[test]
+fn missing_client_expires_with_the_hello_deadline() {
+    let socket = Socket {
+        servers: [
+            server(&pipe_name().unwrap()).unwrap(),
+            server(&pipe_name().unwrap()).unwrap(),
+        ],
+        pid: std::process::id(),
+        channels: OnceLock::new(),
+    };
+    let deadline = Instant::now() + super::TICK;
+    let error = socket
+        .read(&mut [0], || super::remaining(Some(deadline)))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn stalled_pipe_write_respects_deadline() {
+    let (reader, mut writer) = io::pipe().unwrap();
+    let pipe = Pipe::new(move |bytes: Vec<u8>| writer.write_all(&bytes)).unwrap();
+    // Close the reader independently so an unbounded write fails the test
+    // instead of hanging the test process.
+    let (release, rescue) = mpsc::channel::<()>();
+    let guard = std::thread::spawn(move || {
+        let _ = rescue.recv_timeout(Duration::from_secs(5));
+        drop(reader);
+    });
+    let deadline = Instant::now() + super::TICK;
+    let error = pipe
+        .run(vec![0; super::MAX_FRAME], || {
+            super::remaining(Some(deadline))
+        })
+        .unwrap_err();
+    drop(release);
+    guard.join().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }

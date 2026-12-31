@@ -1,12 +1,24 @@
 # UAT for Node.js
 
-Download `uat-node-*.tgz` from [GitHub Releases](https://github.com/4fuu/uri-agent/releases) and follow the [installation guide](packaging/PACKAGE-README.md). Use `openSession` for multi-turn sessions or `startTurn` for single turns.
+Run `npm install uat-sdk`, or download `uat-sdk-<version>.tgz`
+from regular [GitHub SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
+(`sdk-v<version>` tags). Follow the [installation guide](packaging/PACKAGE-README.md).
+Use `openSession` for multi-turn sessions or `startTurn` for single turns.
 
-The ESM package targets Linux x86_64 with glibc 2.39+ and Node.js 26.15.1 through 26.x. Each session runs in an isolated worker. Keep the [native library](../uat-ffi/ABI.md) and worker from the same build. There is no browser build, cross-version ABI guarantee, streaming or custom tool callback support.
+The ESM-only universal package supports Node.js **>=26.15.1 <27**, Linux x86_64
+(glibc 2.39+), macOS 14+ on Apple Silicon, and Windows x64 (MSVC). Its native
+triples live under `dist/{linux-x64,darwin-arm64,win32-x64}`; the loader selects
+`process.platform`/`process.arch`, not every OS/CPU combination in npm metadata.
+Each session runs in an isolated worker. Keep its matching library/worker
+together. There is no browser/CommonJS build, cross-release ABI guarantee,
+streaming or custom tool callback support. Windows storage inherits ACLs;
+read the [native platform limits](../uat-ffi/ABI.md#native-platform-limits).
 
-## Build and run the offline tests
+## Linux developer checks
 
-For a relocatable local package, follow the [packaging guide](packaging/README.md). For development, run these commands from `sdk/typescript` with Rust dependencies cached and Node.js headers installed:
+For host-aware relocatable packages, follow the [packaging guide](packaging/README.md).
+The debug `build.sh`, lifecycle and fault-injection commands below are Linux-only.
+Run from `sdk/typescript` with Rust dependencies cached and Node.js headers installed:
 
 ```sh
 CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
@@ -108,14 +120,14 @@ Close statuses: `UAT_V2_OK` maps to `'closed'`, `FAILED` to `'failed'`, `UNKNOWN
 
 `resume` never selects `'latest'`, creates a missing session or replays pending input. Resume succeeds only for an existing unarchived `v2` root with no `pending_inputs` and a compatible idle tail (initial context, finished turn, or recorded clean cancellation) opened with the **same** `cwd`, `model`, `tools` and exact `endpoint` string. Credentials can rotate; endpoint matching stores only an endpoint digest. A session whose last turn was interrupted by worker death or an uncommitted terminal write rejects resume.
 
-Only one open handle (worker) may own a local data directory at a time: each worker takes a nonblocking exclusive directory `flock` for its lifetime. Opening a second session or resuming the same ID while another handle is open on that `data` directory fails `openSession` with `'failed'`. Use distinct `data` directories for parallel sessions. Failed opens release their worker locks, so a later valid resume can succeed (but per the ABI a failed open may initialize store metadata; it is not crash recovery).
+Only one open handle (worker) may own a local data directory at a time: Unix uses a nonblocking exclusive directory `flock`; Windows holds `.uat-worker.lock` open with sharing denied. Opening a second session or resuming the same ID while another handle is open on that `data` directory fails `openSession` with `'failed'`. Use distinct `data` directories for parallel sessions. Failed opens release their worker locks, so a later valid resume can succeed (but per the ABI a failed open may initialize store metadata; it is not crash recovery).
 
 ## Cancellation, lifecycle and abandonment
 
 - `turn.cancel()` (and `run` via `AbortSignal`) latches cancellation for that specific handle-local turn ID. Calling it repeatedly is safe. Calling it for an already-settled turn is a no-op in FFI and cannot cancel a later submission; verified by cancelling older turn handles during an active newer turn. Cancellation can still lose a race to a settled answer or a failure already in flight.
 - Explicit `await session.close()` is the deterministic disposal API. Completed result strings remain valid afterward. `submit` and `cancel` after `close()` never touch the consumed native handle (`submit` returns `{ status: 'invalid' }`, `cancel` is a no-op).
 - Keep the `Session` object reachable while its turns should keep running. As a backstop, a `FinalizationRegistry` watches each `Session` wrapper; if JavaScript garbage-collects an unclosed wrapper, a background native cleanup cancels any active wait and closes and reaps its worker. JavaScript does not guarantee when (or whether, on forced exit) finalizers run, and dropping `session` while retaining a turn promise can let finalization cancel that turn. Do not rely on finalizers instead of `close()`.
-- Do not call `process.exit()` while sessions are active. Allow the event loop to drain: idle and closed sessions hold no thread-safe function references that keep Node running. Keep `libuat_ffi.so` loaded (`NODELETE`) and never unload it.
+- Do not call `process.exit()` while sessions are active. Allow the event loop to drain: idle and closed sessions hold no thread-safe function references that keep Node running. Keep the native library loaded for process lifetime (Linux packages use `NODELETE`); never unload it.
 
 ## libuv thread-pool and `worker_threads` behavior
 
@@ -142,21 +154,22 @@ Completion records (`Completion`) and their `DeferredSlot` promise slots are all
 
 ### `worker_threads` Workers
 
-Both `openSession` and `startTurn` require the **Node.js main thread**. Importing `uat-sdk` inside a `worker_threads` Worker does not load `uat.node` or `libuat_ffi.so`; calling either entry point inside a Worker throws synchronously with an error naming the main thread, creates no storage and makes no provider requests.
+Both `openSession` and `startTurn` require the **Node.js main thread**. Importing `uat-sdk` inside a `worker_threads` Worker does not load the native addon/library; calling either entry point inside a Worker throws synchronously with an error naming the main thread, creates no storage and makes no provider requests.
 
 Why this boundary is kept:
 
 - `worker.terminate()` tears down a Worker's isolate without running JavaScript `finally` blocks or async cleanup. Sessions own native threads, pending `ThreadSafeFunction` callbacks and child processes tied to one isolate; forced isolate teardown cannot safely drain them.
-- `libuat_ffi.so` is pinned with `NODELETE` and spawns child process groups with process-wide signal and reaping assumptions (the host must not ignore `SIGCHLD` or reap its children). Sharing live handles or addon state across Workers multiplies lifecycle hazards without providing process isolation.
+- The native library owns child processes and transport state (on Unix the host must not ignore `SIGCHLD` or reap SDK children). Sharing live handles or addon state across Workers multiplies lifecycle hazards without providing process isolation.
 
 Use sessions on the main thread of a host process, or place sessions in separate OS processes when you want per-session process containment. Importing the package and terminating Workers that merely import it is safe, and terminating an unrelated Worker does not disturb an active main-thread session (both are tested).
 
-## Safety boundaries and Linux candidate requirements
+## Safety boundaries and platform requirements
 
-Read [ABI.md](../uat-ffi/ABI.md) for full ABI detail; the Node wrapper inherits every Linux candidate constraint:
+Read [ABI.md](../uat-ffi/ABI.md) for the full platform-specific contract:
 
-- **Dedicated private `data` directory outside `cwd`:** core can `chmod` it to `0700` and writes `sessions.key` and `sessions.db` (plus SQLite sidecars), retaining tool output after close. Keep it private after close. Startup rejects symlinks, multiply linked files and non-regular files at storage paths. Keep the directory and ancestors trusted and stable. Never use a project, home or shared directory.
+- **Dedicated private `data` directory outside `cwd`:** Unix can chmod it to `0700`; Windows inherits ACLs and installs no private DACL, so pre-provision restricted storage. The worker retains `sessions.key`, `sessions.db`, sidecars and tool output after close. Startup rejects symlinks/reparse points, multiply linked and nonregular private files. Keep the directory and ancestors trusted and stable. Never use a project, home or shared directory.
 - **Never open `sessions.db` from SQLite linked into the host Node process**, including `node:sqlite`, even read-only or after close: independent SQLite copies in one process can drop each other's POSIX locks and crash or corrupt databases. Inspect the database from a separate process with short read-only transactions, as `test/database.js` (invoked via `execFile`) does.
-- **`read` is not a sandbox:** opting into `tools: 'read'` lets the model read files outside `cwd` (though not the private key, database or sidecars by device/inode) and send contents to the endpoint. Use an isolated process and a trusted endpoint. Only an own `tools: 'read'` property opts in.
+- **`read` is not a sandbox:** opting into `tools: 'read'` lets the model read checked regular files outside `cwd`, excluding private files/aliases by Unix device/inode or Windows volume/file ID, and send contents to the endpoint. Use an isolated process and a trusted endpoint. Only an own `tools: 'read'` property opts in.
 - **Linux worker launch:** `uat-worker` must be an executable matching `libuat_ffi.so` from the same build in a trusted directory adjacent to the resolved library that project code and untrusted users cannot modify. Launch uses anonymous Unix sockets and `close_range(CLOSE_RANGE_CLOEXEC)`, needs `/proc/self/fd` for `read`, local POSIX `flock`, permission to spawn/reap children, and an init that reaps orphans in containers. Do not ignore `SIGCHLD`, reap SDK children yourself, or fork and retain copies of live handles. These tests ran on a Linux gVisor orb where `close_range(CLOSE_RANGE_CLOEXEC)` is implemented despite the `4.19.0-gvisor` kernel release string.
-- **Trust and environment:** the hello (`UAT/2\n`) checks protocol compatibility, not worker authenticity. The worker inherits only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR` (host proxy variables are not forwarded) and receives credentials over the socket only after hello. Host applies a 3-second grace for startup/close/cancellation, reaping and forced termination as described in `ABI.md`.
+- **macOS and Windows launch:** macOS uses `posix_spawn` with close-on-exec defaults; Windows uses private non-inheritable pipes. Both read checked file handles directly. See the ABI for macOS descriptor quarantine and Windows local-volume/ACL requirements; neither worker is a sandbox.
+- **Trust and environment:** hello checks compatibility, not worker authenticity. Unix forwards only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`; Windows also forwards `SystemRoot`, `TEMP`, `TMP` and `USERPROFILE`. Proxy variables are not forwarded. Credentials travel over private IPC after hello. Startup/close/cancellation use bounded grace periods as described in the ABI; normal turns have no timeout.
