@@ -1,0 +1,41 @@
+name: Publish SDK wheels to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful SDK build and test run on the current main revision
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - name: Require a successful build of the released main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e \
+            --arg sha "$GITHUB_SHA" '.head_sha == $sha and .head_branch == "main" and .conclusion == "success" and .path == ".github/workflows/sdk-candidate.yml"'
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" --pattern 'sdk-*' -D artifacts
+          mkdir dist
+          cp artifacts/sdk-*/wheels/*.whl dist/
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/sdk/python/pyproject.toml?ref=$GITHUB_SHA" --jq .content | base64 -d | python -c 'import sys,tomllib;print(tomllib.loads(sys.stdin.read())["project"]["version"])')
+          gh release download "sdk-v$version" -R "$GITHUB_REPOSITORY" -p '*.whl' -D released
+          test "$(ls dist | wc -l)" -eq 3
+          for platform in manylinux_2_39_x86_64 macosx_14_0_arm64 win_amd64; do
+            file="uat_sdk-$version-py3-none-$platform.whl"
+            cmp "dist/$file" "released/$file"
+          done
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086

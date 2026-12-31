@@ -146,10 +146,16 @@ jobs:
 
       - name: Build the paired release library and private worker (locked, offline)
         run: |
+          if [[ $RUNNER_OS == Windows ]]; then
+            # Git Bash ships a different link.exe ahead of MSVC.
+            msvc=$(dirname "$(command -v cl.exe)")
+            test -f "$msvc/link.exe"
+            export PATH="$msvc:$PATH"
+          fi
           cargo build --manifest-path sdk/uat-ffi/Cargo.toml --locked --offline \
             --release --target "$SDK_TARGET" --lib --bin uat-worker
           cargo test --manifest-path sdk/uat-ffi/Cargo.toml --locked --offline \
-            --release --target "$SDK_TARGET" --bin uat-worker
+            --release --target "$SDK_TARGET" --lib --bin uat-worker
           if [[ $RUNNER_OS == macOS ]]; then
             install_name_tool -id @rpath/libuat_ffi.dylib "$NATIVE_DIR/libuat_ffi.dylib"
             codesign --force --sign - "$NATIVE_DIR/libuat_ffi.dylib"
@@ -244,6 +250,7 @@ jobs:
         run: |
           args=()
           if [[ $RUNNER_OS == Windows ]]; then
+            export PATH="$(dirname "$(command -v cl.exe)"):$PATH"
             base=https://nodejs.org/dist/v26.15.1
             mkdir -p win-x64
             for file in node-v26.15.1-headers.tar.gz win-x64/node.lib SHASUMS256.txt; do
@@ -278,3 +285,53 @@ jobs:
             ${{ env.CANDIDATE_DIR }}/provenance/
           if-no-files-found: error
           retention-days: 7
+
+  combine:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          path: artifacts
+          pattern: sdk-*
+      - run: python3 sdk/typescript/packaging/combine.py artifacts
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: npm-universal
+          path: artifacts/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  install:
+    needs: combine
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: npm-universal
+      - run: |
+          npm ci --prefix sdk/typescript --ignore-scripts --no-audit --no-fund
+          python sdk/typescript/packaging/verify_install.py --tarball ./*.tgz --output target/consumer
