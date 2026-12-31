@@ -1,5 +1,5 @@
 {
-  "name": "uat-sdk",
+  "name": "@4fu/uat-sdk",
   "version": "2027.101.0",
   "description": "UAT SDK for Node.js and TypeScript on Linux, macOS and Windows",
   "repository": { "type": "git", "url": "git+https://github.com/4fuu/uri-agent.git", "directory": "sdk/typescript" },

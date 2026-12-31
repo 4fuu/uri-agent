@@ -1,5 +1,5 @@
-import { openSession, startTurn, SessionOpenError } from 'uat-sdk';
-import type { SessionOptions, RunResult, SessionCloseResult, TurnResult } from 'uat-sdk';
+import { openSession, startTurn, SessionOpenError } from '@4fu/uat-sdk';
+import type { SessionOptions, RunResult, SessionCloseResult, TurnResult } from '@4fu/uat-sdk';
 
 export async function checkSession(options: SessionOptions): Promise<RunResult> {
   try {

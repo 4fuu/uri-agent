@@ -59,7 +59,7 @@ def run(command):
 
 run(["npm", "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
      "--maxsockets=1", args.tarball])
-installed = args.output / "node_modules/uat-sdk"
+installed = args.output / "node_modules/@4fu/uat-sdk"
 assert installed.is_dir() and not installed.is_symlink()
 assert (args.output / "package-lock.json").is_file()
 run(["npm", "ls", "--all", "--offline"])

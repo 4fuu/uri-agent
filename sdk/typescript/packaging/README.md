@@ -1,6 +1,6 @@
 # Node SDK packaging
 
-This directory builds a host-specific **`uat-sdk`** package from
+This directory builds a host-specific **`@4fu/uat-sdk`** package from
 `sdk/typescript` and a supplied matching native pair, then verifies a fresh
 offline installation. Supported build hosts are Linux x86_64 (glibc 2.39+),
 macOS 14+ on Apple Silicon, and Windows x64 with MSVC.
@@ -44,7 +44,7 @@ name is `@rpath/libuat_ffi.dylib` (the candidate workflow prepares it).
 
 ### Universal release layout
 
-The npm/GitHub release artifact is **`uat-sdk-<version>.tgz`**, containing
+The npm/GitHub release artifact is **`4fu-uat-sdk-<version>.tgz`**, containing
 `dist/index.js`, `dist/index.d.ts`, and all three native directories:
 
 - `dist/linux-x64/{uat.node,libuat_ffi.so,uat-worker}`
@@ -65,7 +65,7 @@ These local commands never publish.
 
 ```sh
 python3 sdk/typescript/packaging/verify_install.py \
-  --tarball /tmp/uat-node-local-build-1/artifacts/uat-sdk-*.tgz \
+  --tarball /tmp/uat-node-local-build-1/artifacts/4fu-uat-sdk-*.tgz \
   --build-dir /tmp/uat-node-local-build-1 \
   --output /tmp/uat-node-local-consumer-1
 ```
@@ -87,7 +87,7 @@ The existing license checks can also be run directly:
 
 ```sh
 python3 sdk/licenses/verify_sdk_licenses.py \
-  /tmp/uat-node-local-build-1/artifacts/uat-sdk-*.tgz \
+  /tmp/uat-node-local-build-1/artifacts/4fu-uat-sdk-*.tgz \
   --kind npm-tarball --bundle node-native
 python3 sdk/licenses/test_license_materials.py
 ```

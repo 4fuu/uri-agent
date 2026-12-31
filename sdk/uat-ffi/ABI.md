@@ -20,8 +20,8 @@ The SDK targets these native pairs:
 There is no musl/Alpine, Linux ARM, Intel macOS or Windows ARM build. Regular
 GitHub [SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v) use
 `sdk-v<version>` tags, separately from CLI `v<version>` releases, and carry
-C/C++ archives, Python wheels and a universal Node `.tgz`. npm and PyPI use
-the package name `uat-sdk`; Python imports `uat`. No Python sdist is published.
+C/C++ archives, Python wheels and a universal Node `.tgz`. Install `@4fu/uat-sdk`
+from npm or `uat-sdk` from PyPI. Python imports `uat`. No Python sdist is published.
 
 ## Run the Linux fixture
 

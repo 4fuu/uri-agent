@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
-import { openSession, startTurn } from 'uat-sdk';
+import { openSession, startTurn } from '@4fu/uat-sdk';
 
 assert.equal(process.env.UV_THREADPOOL_SIZE, '1');
 const root = mkdtempSync(join(tmpdir(), 'uat-lifecycle-'));
@@ -24,7 +24,7 @@ try {
   for (const terminate of [false, true]) {
     const worker = new Worker(`
       const { parentPort, workerData } = require('node:worker_threads');
-      import('uat-sdk').then(({ openSession, startTurn }) => {
+      import('@4fu/uat-sdk').then(({ openSession, startTurn }) => {
         const assert = require('node:assert/strict');
         assert.throws(() => startTurn(workerData.options), /main thread/);
         assert.throws(() => openSession(workerData.options), /main thread/);

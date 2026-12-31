@@ -1,6 +1,6 @@
 # UAT for Node.js
 
-Run `npm install uat-sdk`, or download `uat-sdk-<version>.tgz`
+Run `npm install @4fu/uat-sdk`, or download `4fu-uat-sdk-<version>.tgz`
 from regular [GitHub SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
 (`sdk-v<version>` tags). Follow the [installation guide](packaging/PACKAGE-README.md).
 Use `openSession` for multi-turn sessions or `startTurn` for single turns.
@@ -42,7 +42,7 @@ npm run test:fault
 ## Sessions (`openSession`)
 
 ```ts
-import { openSession, SessionOpenError } from 'uat-sdk';
+import { openSession, SessionOpenError } from '@4fu/uat-sdk';
 
 const config = {
   model: process.env.MODEL!,
@@ -154,7 +154,7 @@ Completion records (`Completion`) and their `DeferredSlot` promise slots are all
 
 ### `worker_threads` Workers
 
-Both `openSession` and `startTurn` require the **Node.js main thread**. Importing `uat-sdk` inside a `worker_threads` Worker does not load the native addon/library; calling either entry point inside a Worker throws synchronously with an error naming the main thread, creates no storage and makes no provider requests.
+Both `openSession` and `startTurn` require the **Node.js main thread**. Importing `@4fu/uat-sdk` inside a `worker_threads` Worker does not load the native addon/library; calling either entry point inside a Worker throws synchronously with an error naming the main thread, creates no storage and makes no provider requests.
 
 Why this boundary is kept:
 

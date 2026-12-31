@@ -91,7 +91,7 @@ uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", fe
 
 ## SDK
 
-从 npm 或 PyPI 安装 `uat-sdk`，Python 使用
+从 npm 安装 `@4fu/uat-sdk`，或从 PyPI 安装 `uat-sdk`。Python 使用
 `import uat`。常规 GitHub [SDK 发布](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
 采用 `sdk-v<version>` 标签，提供 C/C++ 压缩包、Python wheel 和 Node `.tgz`；
 不发布 Python 源码分发包（sdist）。

@@ -103,7 +103,7 @@ examples, and isolation rules.
 
 ## SDKs
 
-Install `uat-sdk` from npm or PyPI
+Install `@4fu/uat-sdk` from npm or `uat-sdk` from PyPI
 (`import uat` in Python). Regular GitHub [SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
 use `sdk-v<version>` tags and distribute C/C++ archives, Python wheels and the
 Node `.tgz`; Python source distributions are not published.

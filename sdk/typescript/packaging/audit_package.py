@@ -15,7 +15,7 @@ pkg = json.loads((root / "package.json").read_text())
 assert sys.platform in pkg["os"]
 assert pkg["license"] == "MIT OR Apache-2.0"
 assert re.fullmatch(r"\d{4}\.\d{3,4}\.\d+", pkg["version"])
-assert pkg["name"] == "uat-sdk"
+assert pkg["name"] == "@4fu/uat-sdk"
 assert not pkg.get("dependencies") and not pkg.get("scripts") and not pkg.get("bin")
 dist = root / "dist"
 targets = {"linux-x64": ("libuat_ffi.so", "uat-worker"),

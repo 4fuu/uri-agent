@@ -4,13 +4,13 @@ import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { openSession } from 'uat-sdk';
+import { openSession } from '@4fu/uat-sdk';
 
 for (const name of ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'NODE_PATH', 'NODE_OPTIONS']) {
   assert.equal(process.env[name], undefined);
 }
-const entry = dirname(fileURLToPath(import.meta.resolve('uat-sdk')));
-assert.ok(entry.endsWith(join('node_modules', 'uat-sdk', 'dist')));
+const entry = dirname(fileURLToPath(import.meta.resolve('@4fu/uat-sdk')));
+assert.ok(entry.endsWith(join('node_modules', '@4fu/uat-sdk', 'dist')));
 const dist = dirname(Object.keys(createRequire(import.meta.url).cache).find(file => file.endsWith('uat.node')));
 assert.ok(dist === entry || dist === join(entry, `${process.platform}-${process.arch}`));
 if (process.platform === 'linux') assert.ok(readFileSync('/proc/self/maps', 'utf8').split('\n').some(

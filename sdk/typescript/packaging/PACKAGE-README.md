@@ -1,6 +1,6 @@
 # UAT Node SDK
 
-Install **`uat-sdk`** from npm, or use `uat-sdk-<version>.tgz` from
+Install **`@4fu/uat-sdk`** from npm, or use `4fu-uat-sdk-<version>.tgz` from
 regular [GitHub SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
 tagged `sdk-v<version>`. Verify a downloaded tarball against release `SHA256SUMS`.
 
@@ -22,13 +22,13 @@ not enforce the glibc or macOS minimum. Linux also needs system
 and the ELF loader; these system libraries are not bundled.
 
 ```sh
-npm install uat-sdk
+npm install @4fu/uat-sdk
 ```
 
 Or install a trusted downloaded tarball without contacting a registry:
 
 ```sh
-npm install --offline --ignore-scripts --no-audit --no-fund /absolute/path/to/uat-sdk-VERSION.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund /absolute/path/to/4fu-uat-sdk-VERSION.tgz
 ```
 
 No compilation, postinstall hook or runtime npm dependency is needed. Keep each
@@ -40,7 +40,7 @@ binaries, expose the worker as a public command, or unload the native library.
 ## Open a session
 
 ```js
-import { openSession } from 'uat-sdk';
+import { openSession } from '@4fu/uat-sdk';
 
 // Supply explicit credentials and absolute directories from your application.
 const session = await openSession({
