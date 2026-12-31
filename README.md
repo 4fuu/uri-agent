@@ -101,6 +101,10 @@ uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", fe
 See [Using UAT as a Rust library](docs/library.md) for the full feature table,
 examples, and isolation rules.
 
+## Linux SDKs
+
+Download the Linux x86_64 packages for glibc 2.39+ from [SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v). Follow the [C/C++](sdk/cpp/INSTALL.md), [Python](sdk/python/README.md) or [TypeScript for Node.js](sdk/typescript/README.md) guide. All three support multi-turn sessions and resume by exact session ID. The `uat` package on PyPI is unrelated.
+
 ## Security and status
 
 UAT is not a sandbox. File, shell, and MCP tools run with the authority of the

@@ -53,9 +53,13 @@ pub struct AgentServices {
     plugins: Arc<PluginRegistry>,
 }
 
+const CLEAN_CANCEL: &str = "uat-core/bound-root/cancelled-before-delivery";
+
 struct AgentInstance {
     services: AgentServices,
+    bound: bool,
     closed: AtomicBool,
+    cleanup_done: CancellationToken,
     state_lock: Mutex<()>,
 }
 
@@ -107,6 +111,56 @@ impl AgentHandle {
             cancellation,
         )
         .await
+    }
+
+    /// Submit exclusively, preserving the typed outcome even on failure or cancellation.
+    /// The caller owns admission. Cancellation targets this submission after acceptance.
+    pub async fn settle_turn(
+        &self,
+        prompt: impl Into<AgentPrompt>,
+        cancellation: CancellationToken,
+    ) -> Result<TurnResult> {
+        let runtime = &self.services().runtime;
+        self.ensure_open().await?;
+        let session = runtime.session();
+        let before = session.head_sequence().await;
+        let (result, through) = crate::execute::settle_turn(
+            runtime,
+            prompt.into(),
+            session.subscribe(),
+            |_| {},
+            cancellation,
+        )
+        .await?;
+        runtime.wait_until_idle().await;
+        if self.instance.bound {
+            let tail = session.tail_events(1).await?;
+            let event = tail
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("missing turn boundary"))?;
+            anyhow::ensure!(
+                session.pending_inputs().await?.is_empty()
+                    && through == Some(event.sequence)
+                    && through > before,
+                "submission has no clean durable boundary"
+            );
+            match event.kind {
+                EventKind::TurnFinished => {}
+                EventKind::Error { .. }
+                    if result.outcome == TurnOutcome::Cancelled
+                        && before.and_then(|n| n.checked_add(1)) == through =>
+                {
+                    session
+                        .stage_private_record(CLEAN_CANCEL, event.sequence.into())
+                        .await?;
+                    session
+                        .persist_private_records(&[CLEAN_CANCEL.to_owned()])
+                        .await?;
+                }
+                _ => anyhow::bail!("submission ended without a terminal event"),
+            }
+        }
+        Ok(result)
     }
 
     pub async fn submit(&self, text: impl Into<String>, kind: SubmitKind) -> Result<u64> {
@@ -223,14 +277,19 @@ impl AgentHandle {
     }
 
     pub async fn close(&self) {
-        if self.instance.closed.swap(true, Ordering::AcqRel) {
-            return;
+        if !self.instance.closed.swap(true, Ordering::AcqRel) {
+            let handle = self.clone();
+            tokio::spawn(async move {
+                let _done = handle.instance.cleanup_done.clone().drop_guard();
+                handle.services().runtime.shutdown().await;
+                let _ = handle.services().plugins.shutdown().await;
+                handle
+                    .host
+                    .remove(handle.session_id(), Arc::as_ptr(&handle.instance) as usize)
+                    .await;
+            });
         }
-        self.instance.services.runtime.shutdown().await;
-        let _ = self.instance.services.plugins.shutdown().await;
-        self.host
-            .remove(self.session_id(), Arc::as_ptr(&self.instance) as usize)
-            .await;
+        self.instance.cleanup_done.cancelled().await;
     }
 }
 
@@ -391,8 +450,37 @@ impl AgentHost {
         if spec.parent_session_id.is_some() || spec.depth() != ROOT_AGENT_DEPTH {
             anyhow::bail!("root Agent spec must have depth 1 and no parent");
         }
-        self.open_inner(requested, spec, options, resume_pending)
+        self.open_inner(requested, spec, options, resume_pending, None)
             .await
+    }
+
+    /// Persist a new bound root, or resume an exact idle root with identical spec and binding.
+    /// Callers must exclude other store writers for the lifetime of the handle.
+    pub async fn open_bound_root(
+        &self,
+        requested: Option<&str>,
+        mut spec: AgentSpec,
+        owner: &str,
+        binding: serde_json::Value,
+    ) -> Result<AgentHandle> {
+        validate_spec(&spec)?;
+        anyhow::ensure!(
+            requested != Some("latest") && !owner.trim().is_empty() && owner.trim() != CLEAN_CANCEL,
+            "invalid session binding"
+        );
+        anyhow::ensure!(
+            spec.parent_session_id.is_none() && spec.depth() == ROOT_AGENT_DEPTH,
+            "expected root spec"
+        );
+        spec.working_directory.clone_from(&self.inner.cwd);
+        self.open_inner(
+            requested,
+            spec,
+            AgentOpenOptions::default(),
+            false,
+            Some((owner.trim(), binding)),
+        )
+        .await
     }
 
     async fn open_inner(
@@ -401,8 +489,10 @@ impl AgentHost {
         spec: AgentSpec,
         options: AgentOpenOptions,
         resume_pending: bool,
+        binding: Option<(&str, serde_json::Value)>,
     ) -> Result<AgentHandle> {
         let _open = self.inner.open_lock.lock().await;
+        let expected = binding.as_ref().map(|_| spec.clone());
         let session = Session::open_at_database(
             self.session_database_path(),
             requested,
@@ -416,7 +506,36 @@ impl AgentHost {
             anyhow::bail!("the text interface may only open depth-1 sessions");
         }
         if let Some(handle) = self.active(session.id()).await {
+            anyhow::ensure!(binding.is_none(), "session already open");
             return Ok(handle);
+        }
+        if let Some((owner, value)) = binding {
+            if requested.is_some() {
+                let tail = session.tail_events(1).await?;
+                let clean = match tail.last() {
+                    Some(event) => match event.kind {
+                        EventKind::SessionContext { .. } | EventKind::TurnFinished => true,
+                        EventKind::Error { .. } => {
+                            session.private_record(CLEAN_CANCEL).await
+                                == Some(event.sequence.into())
+                        }
+                        _ => false,
+                    },
+                    None => false,
+                };
+                anyhow::ensure!(
+                    !session.is_new()
+                        && !session.is_archived().await
+                        && expected.as_ref() == Some(&restored)
+                        && session.private_record(owner).await.as_ref() == Some(&value)
+                        && session.pending_inputs().await?.is_empty()
+                        && clean,
+                    "session unavailable or incompatible"
+                );
+            } else {
+                anyhow::ensure!(session.is_new(), "session already exists");
+                session.stage_private_record(owner, value).await?;
+            }
         }
         let resume_pending = resume_pending
             && !session.is_archived().await
@@ -434,7 +553,9 @@ impl AgentHost {
         }
         let instance = Arc::new(AgentInstance {
             services,
+            bound: expected.is_some(),
             closed: AtomicBool::new(false),
+            cleanup_done: CancellationToken::new(),
             state_lock: Mutex::new(()),
         });
         self.inner.active.lock().await.insert(
@@ -445,6 +566,12 @@ impl AgentHost {
             host: self.clone(),
             instance,
         };
+        if expected.is_some()
+            && let Err(error) = session.persist().await
+        {
+            handle.close().await;
+            return Err(error);
+        }
         if resume_pending {
             let _mutation = self.session_mutation_lock().await;
             if let Err(error) = handle.instance.services.runtime.resume_pending().await {

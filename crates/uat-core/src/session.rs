@@ -100,6 +100,18 @@ pub struct SessionModelSettings {
     pub thinking: ThinkingLevel,
 }
 
+pub(crate) fn assistant_text(content: &[AssistantContent]) -> Option<String> {
+    let text = content
+        .iter()
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SessionEvent {
     pub sequence: u64,
@@ -1438,7 +1450,8 @@ impl Session {
             .call(move |db| {
                 let transaction = db.transaction()?;
                 for (owner, payload) in records {
-                    transaction.execute(
+                    execute_one(
+                        &transaction,
                         "INSERT INTO session_private_records
                          (session_id, owner, payload_json) VALUES (?1, ?2, ?3)
                          ON CONFLICT(session_id, owner)
@@ -1706,17 +1719,7 @@ impl Session {
             .iter()
             .rev()
             .find_map(|message| match message {
-                Message::Assistant { content, .. } => {
-                    let text = content
-                        .iter()
-                        .filter_map(|content| match content {
-                            AssistantContent::Text(text) => Some(text.text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    (!text.is_empty()).then_some(text)
-                }
+                Message::Assistant { content, .. } => assistant_text(content),
                 _ => None,
             })
     }
@@ -1980,13 +1983,15 @@ impl Session {
                         return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
                     }
                     for (sequence, at, kind_name, payload) in stored_events {
-                        transaction.execute(
+                        execute_one(
+                            &transaction,
                             "INSERT INTO events (session_id, sequence, at, kind, payload_json)
                              VALUES (?1, ?2, ?3, ?4, ?5)",
                             params![id, sequence, at, kind_name, payload],
                         )?;
                     }
-                    transaction.execute(
+                    execute_one(
+                        &transaction,
                         "UPDATE sessions
                          SET updated_at = ?2, head_sequence = ?3,
                              provider = ?4, model = ?5, thinking = ?6,
@@ -2002,13 +2007,12 @@ impl Session {
                             archived
                         ],
                     )?;
-                    if let Some(pending_id) = consume_pending
-                        && transaction.execute(
+                    if let Some(pending_id) = consume_pending {
+                        execute_one(
+                            &transaction,
                             "DELETE FROM pending_inputs WHERE session_id = ?1 AND id = ?2",
                             params![id, pending_id],
-                        )? != 1
-                    {
-                        return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
+                        )?;
                     }
                     transaction.commit()?;
                     Ok::<_, tokio_rusqlite::rusqlite::Error>(())
@@ -2404,6 +2408,17 @@ fn serialized_private_records(records: &HashMap<String, Value>) -> Result<Vec<(S
         .collect()
 }
 
+fn execute_one(
+    db: &SqliteConnection,
+    sql: &str,
+    params: impl tokio_rusqlite::rusqlite::Params,
+) -> Result<(), SqliteError> {
+    match db.execute(sql, params)? {
+        1 => Ok(()),
+        count => Err(SqliteError::StatementChangedRows(count)),
+    }
+}
+
 /// Write a prepared session's first durable rows inside an open transaction:
 /// the session row, every in-memory event, and the staged private records.
 ///
@@ -2435,7 +2450,8 @@ fn insert_prepared_session(
     } else {
         String::new()
     };
-    transaction.execute(
+    execute_one(
+        transaction,
         "INSERT INTO sessions
          (id, created_at, updated_at, cwd, provider, model, thinking,
           parent_session_id, depth, head_sequence, draft)
@@ -2454,7 +2470,8 @@ fn insert_prepared_session(
         ],
     )?;
     for (sequence, event_at, kind_name, payload) in stored_events {
-        transaction.execute(
+        execute_one(
+            transaction,
             "INSERT INTO events
              (session_id, sequence, at, kind, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2462,7 +2479,8 @@ fn insert_prepared_session(
         )?;
     }
     for (owner, payload) in private_records {
-        transaction.execute(
+        execute_one(
+            transaction,
             "INSERT INTO session_private_records
              (session_id, owner, payload_json) VALUES (?1, ?2, ?3)",
             params![id, owner, payload],
@@ -2487,7 +2505,8 @@ fn insert_pending_input_row(
         SubmitKind::Prompt => "prompt",
         SubmitKind::Steer => "steer",
     };
-    db.execute(
+    execute_one(
+        db,
         "INSERT INTO pending_inputs
          (session_id, kind, text, content_json, visible, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2984,6 +3003,42 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stale_submit_cannot_persist_after_close_and_reopen() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let host = crate::agent::AgentHost::builder()
+            .working_directory(root.path())
+            .data_directory(root.path())
+            .builtin_plugins(false)
+            .model_backend_factory(|_| async { Ok(None) })
+            .build()
+            .await?;
+        let spec = AgentSpec::root("test", "fixture", Default::default(), root.path());
+        let handle = host.open_root(None, spec.clone()).await?;
+        let runtime = &handle.services().runtime;
+        runtime.session().persist().await?;
+        let state = runtime.session().state.lock().await;
+        let mut submit = Box::pin(runtime.submit("late".into(), SubmitKind::Prompt));
+        assert!(futures_util::poll!(&mut submit).is_pending());
+        handle.close().await;
+        let reopened = host.open_root(Some(handle.session_id()), spec).await?;
+        drop(state);
+        let result = submit.await;
+        let pending = reopened
+            .services()
+            .runtime
+            .session()
+            .pending_inputs()
+            .await?;
+        assert!(
+            result.is_err() && pending.is_empty(),
+            "submit={result:?} pending={}",
+            pending.len()
+        );
+        reopened.close().await;
+        Ok(())
     }
 
     #[tokio::test]

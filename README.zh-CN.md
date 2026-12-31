@@ -89,6 +89,10 @@ uat-core = { git = "https://github.com/4fuu/uri-agent", tag = "v2026.1230.1", fe
 完整 feature 表、代码示例和隔离规则见
 [作为 Rust 库使用](docs/library.md)。
 
+## Linux SDK
+
+从 [SDK 发布页](https://github.com/4fuu/uri-agent/releases?q=sdk-v) 下载适用于 Linux x86_64、glibc 2.39 及以上版本的安装包，按 [C/C++](sdk/cpp/INSTALL.md)、[Python](sdk/python/README.md) 或 [Node.js TypeScript](sdk/typescript/README.md) 指南使用。各语言均支持多轮会话和按精确 ID 恢复会话。PyPI 上的 `uat` 属于其他项目。
+
 ## 安全与状态
 
 UAT 不是沙箱。文件、shell 和 MCP 工具拥有 `uat` 进程的权限。只在你信任的

@@ -69,7 +69,35 @@ Repeated identical tool-call batches are interrupted with a redirect after five
 occurrences. The host escapes the tool name, arguments, and result summary in
 that `<system-interrupt>` message so summarized content cannot break the host
 wrapper. Cancellation waits for the interrupted turn's durable terminal
-boundary.
+boundary. A late cancellation does not replace a settled result or failure
+or interrupt the next queued submission.
+
+`AgentHandle::run_turn` returns the final model response for its own submission.
+A completed turn without assistant text reports an error even if an earlier
+turn had an answer. Archiving returns no text. A model or tool panic that
+unwinds fails the turn; unexecuted sibling calls receive failed results.
+Concurrent `close()` calls wait for the same worker and plugin cleanup.
+Closing interrupts pending model preparation. If a shutdown hook panics,
+the other hooks still run. Queued prompts and steers remain durable for the
+next open.
+
+For hosts that own admission, `AgentHandle::settle_turn` returns the typed
+outcome and text for its exclusive submission, including cancellation and
+failure. Admission and missing replies still return errors. The caller must
+drive the future to completion. It waits for idle before returning. For bound
+roots the durable tail must advance from the pre-submit head to the exact
+sequence in the submission reply, with no pending input. Discard the handle
+on an error rather than retrying an uncertain submission.
+
+`AgentHost::open_bound_root` requires the caller to exclude other store writers
+through close. `None` persists a fresh root with a private owner record. An
+explicit ID must match an existing inactive root, its restored spec in the
+host project and the owner record. It rejects `latest`, archived sessions,
+pending input and unfinished turns before starting services. It accepts initial
+context, a finished turn or an error whose sequence matches a private clean
+cancellation record. Only a typed cancellation that added exactly one error
+and left no pending input writes that record. It never drains pending work.
+Binding data is stored as JSON, so keep secrets out of it.
 
 ## Context
 

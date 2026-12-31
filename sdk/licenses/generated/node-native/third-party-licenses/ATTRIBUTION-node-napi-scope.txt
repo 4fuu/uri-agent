@@ -1,0 +1,7 @@
+NODE N-API SCOPE NOTE (node-native bundle)
+binding.cc includes <napi.h> (node-addon-api 8.9.2, MIT, compiled header-only into dist/uat.node). node-addon-api's
+LICENSE.md text is included in this directory. Node C N-API headers (node_api.h, js_native_api.h, node_api_types.h,
+js_native_api_types.h) were checked and contain 0 static inline functions (declarations, types, constants, macros only).
+N-API functions are resolved at load time from the host node executable (no DT_NEEDED on libnode in uat.node), so the
+Node.js runtime itself is not redistributed in this package. Node.js own license blocks are included conservatively
+above for macro/header attribution. Legal counsel can review whether this conservative inclusion should be simplified.

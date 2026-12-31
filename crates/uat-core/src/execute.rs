@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::prompts;
 use crate::runtime::{AgentRuntime, TurnOutcome, TurnResult};
 use crate::session::{EventKind, SessionChoice, SessionUpdate};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -322,8 +322,8 @@ fn report_update(update: SessionUpdate, progress: &mut impl FnMut(String)) {
 /// reply.
 ///
 /// The turn is submitted exclusively, like ACP prompts, so the completion
-/// watched here belongs to this submission. `updates` must be subscribed
-/// before the turn starts; `progress` receives one line per tool call, task
+/// watched here belongs to this submission. Admission resets `updates` to
+/// the session tail; `progress` receives one line per tool call, task
 /// change, model retry, notice, or error. `cancellation` interrupts the turn;
 /// the runner then keeps waiting until the interrupted turn settles, so
 /// cancelled process trees are reaped before it returns a failure.
@@ -360,71 +360,67 @@ pub(crate) async fn run_turn_prompt(
 pub(crate) async fn drive_turn(
     runtime: &Arc<AgentRuntime>,
     prompt: AgentPrompt,
+    updates: broadcast::Receiver<SessionUpdate>,
+    progress: impl FnMut(String),
+    cancellation: CancellationToken,
+) -> Result<TurnResult> {
+    let (result, _) = settle_turn(runtime, prompt, updates, progress, cancellation).await?;
+    match result.outcome {
+        TurnOutcome::Completed if result.text.is_none() => {
+            bail!("the turn finished without an assistant answer")
+        }
+        TurnOutcome::Completed | TurnOutcome::Archived => Ok(result),
+        TurnOutcome::Cancelled => bail!("the turn was cancelled"),
+        TurnOutcome::Failed(error) => bail!("{error}"),
+    }
+}
+
+pub(crate) async fn settle_turn(
+    runtime: &Arc<AgentRuntime>,
+    prompt: AgentPrompt,
     mut updates: broadcast::Receiver<SessionUpdate>,
     mut progress: impl FnMut(String),
     cancellation: CancellationToken,
-) -> Result<TurnResult> {
+) -> Result<(TurnResult, Option<u64>)> {
     let mutation = runtime.session_mutation_lock().await;
-    let session = runtime.session().clone();
-    let mut completions = runtime.subscribe_turn_completions();
-    let submission = runtime.submit_prompt_exclusive(prompt).await?;
+    let (reply, mut completion) = tokio::sync::oneshot::channel();
+    let submission = runtime
+        .start_exclusive(prompt, Some((reply, &mut updates)))
+        .await?;
     drop(mutation);
     let submission_id = submission.id;
     let mut cancelling = false;
-    loop {
+    let (settled, buffered) = loop {
         tokio::select! {
             update = updates.recv() => match update {
+                Ok(update) if !completion.is_empty() => break (completion.await, Some(update)),
                 Ok(update) => report_update(update, &mut progress),
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     progress("progress lines lagged; continuing".to_string());
                 }
                 Err(broadcast::error::RecvError::Closed) => {}
             },
-            completion = completions.recv() => {
-                let completion = match completion {
-                    Ok(completion) => completion,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        bail!("cannot watch the turn: completion stream lagged");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        bail!("cannot watch the turn: completion stream closed");
-                    }
-                };
-                if completion.submission_id != submission_id {
-                    continue;
-                }
-                // The transcript commits before the completion publishes, but
-                // this loop may observe the completion first; drain anything
-                // still queued so the last progress lines are not lost.
-                while let Ok(update) = updates.try_recv() {
-                    report_update(update, &mut progress);
-                }
-                if cancelling {
-                    bail!("the turn was cancelled");
-                }
-                let text = match completion.outcome {
-                    TurnOutcome::Completed => Some(
-                        session.last_assistant_text().await.ok_or_else(|| {
-                            anyhow!("the turn finished without an assistant answer")
-                        })?,
-                    ),
-                    TurnOutcome::Archived => None,
-                    TurnOutcome::Cancelled => bail!("the turn was cancelled"),
-                    TurnOutcome::Failed(error) => bail!("{error}"),
-                };
-                return Ok(TurnResult {
-                    submission_id,
-                    session_id: session.id().to_owned(),
-                    outcome: completion.outcome,
-                    text,
-                });
-            }
+            result = &mut completion => break (result, None),
             _ = cancellation.cancelled(), if !cancelling => {
                 cancelling = true;
                 let _ = runtime.interrupt_submission(submission_id).await;
             }
         }
+    };
+    let (result, through) = settled.context("turn worker exited without a completion")?;
+    // A queued successor can publish before the caller polls the reply.
+    for update in buffered
+        .into_iter()
+        .chain(std::iter::from_fn(|| updates.try_recv().ok()))
+    {
+        if let SessionUpdate::Persisted(event) = &update {
+            if Some(event.sequence) > through {
+                break;
+            }
+            report_update(update, &mut progress);
+        }
     }
+    Ok((result, through))
 }
 
 /// One-line summary of a session update for stderr progress, or `None` for

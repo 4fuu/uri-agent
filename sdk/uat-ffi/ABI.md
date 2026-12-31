@@ -1,0 +1,60 @@
+# UAT C binding
+
+The Linux SDK pairs a Rust `cdylib` with a private `uat-worker` executable running `uat-core` with only the `agent` feature. It has its own Cargo workspace and is licensed MIT OR Apache-2.0. Use the library, worker and [header](include/uat.h) from the same build because the ABI may change between releases. The [C++](../cpp/README.md), [Python](../python/README.md) and [Node](../typescript/README.md) wrappers support v1 turns and v2 sessions.
+
+## Run the Linux fixture
+
+From `sdk/uat-ffi` with stable Rust, a C11 compiler and Python 3, build with the SDK's lockfile. With those dependencies cached:
+
+```sh
+cargo build --locked --offline
+python3 tests/offline.py
+python3 tests/coexist.py
+python3 tests/worker.py
+python3 tests/session.py
+```
+
+The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
+
+## Linux worker requirements
+
+Load `libuat_ffi.so` by absolute path. Install the executable `uat-worker` next to the resolved library in a trusted directory that neither the project nor untrusted users can modify. Each handle starts a new process group and a worker. It needs Unix sockets, permission to spawn and reap children, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or equivalent) and `/proc/self/fd` for `read`. There is no fallback to in-process SQLite. Do not ignore `SIGCHLD`, reap the SDK's children yourself or fork and retain a copy of a live handle's socket. Containers need an init that reaps orphans. Other platforms need separate launch, handle inheritance, file protection and termination designs.
+
+The ABI waits for a matching protocol hello before sending any request bytes (including credentials) over an anonymous socket on worker fd 0. The hello checks compatibility only. Anyone able to replace the worker can read the credentials. No request goes through arguments or temporary files. The worker inherits only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR` from the environment, so host proxy variables do not apply. This is process isolation for SQLite locks, not a security sandbox.
+
+The host allows three seconds after spawn for the hello, request transfer and readiness together. Close has a three-second grace period. If a wait is active, call cancel first, let wait return, then close exclusively. A waiter starts its three-second grace period when it observes cancellation. The host checks deadlines at approximately 100 ms intervals. On timeout it kills the worker and allows one more second for reaping. Uninterruptible kernel I/O can delay exit beyond that point; the host then attempts background reaping. Normal, uncancelled turns have no time limit. If the host disappears, the worker requests cancellation on socket EOF and allows five seconds before forcing exit.
+
+**A forced stop during a turn reports `FAILED` in v1 and `UNKNOWN` in v2.** A request may have reached the provider or committed data. Never infer cancellation from a timeout or automatically retry. Worker death before a response makes wait fail; abnormal exit also makes close fail.
+
+## One worker owns the data directory
+
+**Use a dedicated private data directory outside the working directory.** Core can create it or change an existing directory's permissions to `0700` on Unix. It creates a private control key (`sessions.key`), SQLite history (`sessions.db`) and temporary SQLite sidecars. Startup rejects symlinks, multiply linked files and nonregular files at those storage paths before opening SQLite. Keep the directory and its ancestors trusted and stable throughout startup and use; the preflight cannot prevent concurrent replacement. Never pass a project, home or shared directory as data storage. Protect the key and history after close.
+
+The host can inspect the live database with its own SQLite on a local filesystem with working POSIX locks. Use one SQLite implementation within the host, the ordinary Unix VFS and short read-only transactions. Never rename or replace live files, bypass SQLite for raw reads, or edit the schema. [Independent copies in one process can drop each other's locks](https://sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application). The worker's `read` tool rejects the private key, database and sidecars by device and inode, including aliases. The coexistence test checks the WAL lock from a third process before and after host and tool reads, then verifies the persisted answer and database integrity.
+
+Both versions take a nonblocking exclusive advisory lock on the directory for the worker lifetime. Use a local filesystem supporting directory `flock`. This excludes other cooperating workers, even for different sessions. It cannot exclude a CLI, another host writer or a process replacing the directory. Keep all other writers out and use separate directories for parallel sessions.
+
+## Single-turn v1
+
+1. Pass nonempty NUL-terminated UTF-8 strings to `uat_v1_start`: explicit model, OpenAI-compatible base URL including the API prefix, key, absolute working and data directories, and text prompt. The working directory must exist. Start copies inputs and returns an owned handle on success, null on failure. It initializes the host synchronously and schedules the turn on a private runtime.
+2. Select exactly `UAT_V1_NONE` or `UAT_V1_READ`. **The working directory is not a sandbox.** Read can access files outside it and send contents to the provider. Only use a trusted endpoint and appropriately isolated process. Session history, including tool output, remains in `data/sessions.db` after close. The direct backend does not need CLI credentials or configuration.
+3. Call `uat_v1_wait` once to block for the final response. Copy the returned UTF-8 bytes using the length; they can contain NUL. Never free or mutate them. Output slots can be uninitialized. With either output null, wait returns `INVALID` without consuming the result or writing either slot. With valid outputs, errors return null and zero. A second wait returns `INVALID`. `FAILED` covers setup, provider or runtime failure, missing text and unexpected outcomes. No raw error string crosses the ABI.
+4. `uat_v1_cancel` latches an idempotent request immediately after start and may overlap wait on a different native thread. `OK` only confirms the latch. Wait reports `CANCELLED` for a typed cancellation. Before user input is delivered, there may be no terminal event. Cancellation can race an HTTP request or lose to a settled answer or failure.
+5. After other calls return, call `uat_v1_close` exactly once, even after a failed wait. Without a prior wait, close requests cancellation, joins the task and reports `FAILED` for an unobserved turn or join failure. Completion and cancellation both count as successful disposal. After wait, close does not repeat the turn status. Close awaits `AgentHandle::close` and consumes the handle even on error. No access to the handle or answer is valid afterward.
+
+**Keep the library loaded for the process lifetime.** Successful close waits for worker exit, releasing its SQLite descriptors. Core does not report shutdown-hook errors. Close does not certify hook success or safe unloading.
+
+Use valid aligned pointers, disjoint writable outputs and ordinary native threads. In v1 only cancel and wait may overlap. Never mix handle types. Invalid pointers, double close, process aborts and unloading a live library cannot be recovered by the panic boundary.
+
+## Multi-turn v2
+
+`uat_v2_open` uses the same inputs as start, replacing prompt with a nullable resume ID. NULL creates and persists a fresh root before readiness. Copy the returned NUL-terminated session ID before close. A non-null ID must identify an existing unarchived v2 root with the same working directory, model, tools and exact endpoint string. Only an endpoint digest goes in the binding. Credentials can rotate; the host must enforce tenant identity and endpoint trust. The digest is neither authentication nor a guarantee of the same upstream account.
+
+Resume never selects `latest`, creates a missing session or replays pending input. It rejects pending work and any tail except initial context, a finished turn or a specifically recorded clean cancellation. Core checks that the persisted event sequence advanced beyond the pre-submit head, matches this submission's reply and has no pending input. When a typed cancellation added only a single error before delivery, core records its exact sequence privately before acknowledging it. A missing or stale marker cannot authorize a trailing error. A crash before that write can still block resume. A failed open can initialize store metadata or leave a created session if readiness was lost. This is not crash recovery.
+
+1. `uat_v2_submit` copies a nonempty prompt and returns a handle-local increasing ID once sent. This does not confirm durable acceptance. Only one submission may be outstanding until wait consumes it. Competing submissions return `BUSY`. A new handle starts its IDs over.
+2. Submit, wait and cancel may overlap. `uat_v2_cancel` latches only for the outstanding ID. Late cancellation cannot change a settled result or interrupt the next submission. A stale ID or duplicate waiter returns `INVALID`.
+3. `uat_v2_wait` blocks for the matching typed result. On success the caller owns the length-delimited UTF-8 buffer across later turns and close. Call `uat_v2_free` exactly once with its original pointer and length. `CANCELLED` and `FAILED` permit another submission. If communication fails, a response exceeds the limit or a failure lacks a terminal boundary, `UNKNOWN` prevents further submissions. Close the handle and reconcile history manually.
+4. Call `uat_v2_close` exclusively after all calls return, even after `UNKNOWN`. It consumes the handle, cancels and drains outstanding work and waits for shutdown. An unwaited failure reports `FAILED`; abnormal shutdown reports `UNKNOWN`.
+
+After `UAT/2` and a newline, each socket frame has a four-byte big-endian length and a JSON payload between one byte and 4 MiB. The limit includes escaping and metadata. A submit has three seconds to send. The worker buffers at most two decoded commands in its queue and uses a fresh cancellation token and a submission-specific core reply for every turn. These limits do not bound model history, provider traffic or tool memory. Streaming, cross-platform launch, recovery policy and packaging remain open.

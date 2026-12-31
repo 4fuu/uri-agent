@@ -1,0 +1,69 @@
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{self, Read, Write};
+
+#[derive(Serialize, Deserialize)]
+pub struct Request {
+    pub model: String,
+    pub endpoint: String,
+    pub key: String,
+    pub cwd: String,
+    pub data: String,
+    pub resume: Option<String>,
+    pub persistent: bool,
+    pub read: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Control {
+    Submit { id: u64, prompt: String },
+    Cancel(u64),
+    Close,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    Ready(String),
+    Settled {
+        id: u64,
+        result: Result<String, i32>,
+    },
+    Closed,
+}
+
+pub const HELLO: &[u8] = b"UAT/2\n";
+pub const FAILED: i32 = 2;
+pub const CANCELLED: i32 = 3;
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+pub fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {
+    struct Frame(Vec<u8>);
+    impl Write for Frame {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_FRAME + 4 - self.0.len() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut frame = Frame(vec![0; 4]);
+    serde_json::to_writer(&mut frame, value)?;
+    let len = (frame.0.len() - 4) as u32;
+    frame.0[..4].copy_from_slice(&len.to_be_bytes());
+    Ok(frame.0)
+}
+
+pub fn decode<T: DeserializeOwned>(mut input: impl Read) -> io::Result<T> {
+    let mut size = [0; 4];
+    input.read_exact(&mut size)?;
+    let len = u32::from_be_bytes(size) as usize;
+    if !(1..=MAX_FRAME).contains(&len) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; len];
+    input.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}

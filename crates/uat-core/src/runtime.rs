@@ -9,20 +9,22 @@ use crate::model::{
     model_retry_policy, model_retry_reason,
 };
 use crate::plugin::{ModelToolImage, ModelToolRegistry};
-use crate::session::{ContextHint, EventKind, PendingInput, Session};
+use crate::session::{ContextHint, EventKind, PendingInput, Session, SessionUpdate};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use rig::completion::{FinishReason, ToolDefinition, Usage};
 use rig::message::{
     AssistantContent, ImageMediaType, Message, Text, ToolCall, ToolResultContent, UserContent,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock as SyncRwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, RwLock, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 const TOOL_CALL_LOOP_THRESHOLD: usize = 5;
@@ -192,24 +194,23 @@ fn escape_interrupt_text(text: &str) -> String {
     escape_text(text).replace('`', "&#96;")
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ToolLoopOutcome {
-    Completed,
+    Completed(Option<String>),
     Archived,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TurnCancellation {
     User,
     Shutdown,
 }
 
-impl TurnCancellation {
-    fn message(self) -> &'static str {
-        match self {
+impl std::fmt::Display for TurnCancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
             Self::User => TURN_INTERRUPTED_BY_USER,
             Self::Shutdown => TURN_INTERRUPTED_BY_SHUTDOWN,
-        }
+        })
     }
 }
 
@@ -254,6 +255,8 @@ pub struct TurnResult {
     pub outcome: TurnOutcome,
     pub text: Option<String>,
 }
+
+type TurnReply = oneshot::Sender<(TurnResult, Option<u64>)>;
 
 #[derive(Clone)]
 struct PendingMessageEntry {
@@ -701,6 +704,9 @@ impl AgentRuntime {
         let (prompt, content) = self.prepared_submission(prompt).await?;
         let (message, kind) = {
             let mut pending = self.pending.lock().await;
+            if self.shutting_down.load(Ordering::Acquire) {
+                bail!("Agent runtime is shutting down")
+            }
             let kind = match kind {
                 SubmitKind::Steer if !pending.accepting => SubmitKind::Prompt,
                 kind => kind,
@@ -732,6 +738,14 @@ impl AgentRuntime {
         self: &Arc<Self>,
         prompt: AgentPrompt,
     ) -> Result<PendingMessage> {
+        self.start_exclusive(prompt, None).await
+    }
+
+    pub(crate) async fn start_exclusive(
+        self: &Arc<Self>,
+        prompt: AgentPrompt,
+        observer: Option<(TurnReply, &mut broadcast::Receiver<SessionUpdate>)>,
+    ) -> Result<PendingMessage> {
         let (prompt, content) = self.prepared_submission(prompt).await?;
 
         let mut active = self.active_turn.lock().await;
@@ -753,13 +767,15 @@ impl AgentRuntime {
             self.publish_pending(&pending);
             input
         };
+        let reply = observer.map(|(reply, updates)| {
+            *updates = updates.resubscribe();
+            reply
+        });
         let message = input.message.clone();
         let (cancel, receiver) = watch::channel(None);
         let runtime = self.clone();
         let handle = tokio::spawn(async move {
-            runtime
-                .run_active_turn(input, true, true, false, None, receiver)
-                .await;
+            runtime.run_active_turn(input, None, receiver, reply).await;
         });
         *active = Some(ActiveTurn {
             submission_id: message.id,
@@ -861,7 +877,7 @@ impl AgentRuntime {
         let runtime = self.clone();
         let handle = tokio::spawn(async move {
             runtime
-                .run_active_turn(input, true, true, true, Some(index), receiver)
+                .run_active_turn(input, Some(index), receiver, None)
                 .await;
         });
         *active = Some(ActiveTurn {
@@ -885,75 +901,92 @@ impl AgentRuntime {
     async fn run_active_turn(
         self: Arc<Self>,
         mut input: PendingMessageEntry,
-        mut content_prepared: bool,
-        mut take_initial_steer: bool,
-        retain_undelivered_input: bool,
         mut pending_index: Option<usize>,
         mut cancel: watch::Receiver<Option<TurnCancellation>>,
+        mut reply: Option<TurnReply>,
     ) {
+        let mut take_initial_steer = true;
         loop {
             let mut input_delivered = false;
-            let result = self
-                .run_turn_with_cancel(
-                    input.message.text.clone(),
-                    content_prepared.then_some(input.content.clone()),
-                    InputDelivery {
-                        pending_id: input.persistent_id,
-                        take_initial_steer,
-                        visible: input.visible,
-                    },
-                    &mut input_delivered,
-                    &mut cancel,
-                )
-                .await;
+            let result = AssertUnwindSafe(self.run_turn_with_cancel(
+                input.message.text.clone(),
+                input.content.clone(),
+                InputDelivery {
+                    pending_id: input.persistent_id,
+                    take_initial_steer,
+                    visible: input.visible,
+                },
+                &mut input_delivered,
+                &mut cancel,
+            ))
+            .catch_unwind()
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => {
+                    let error = anyhow!("turn worker panicked");
+                    let mut events = vec![EventKind::Error {
+                        text: error.to_string(),
+                    }];
+                    if input_delivered {
+                        events.push(EventKind::TurnFinished);
+                    }
+                    self.session.append_batch(events).await.and(Err(error))
+                }
+            };
             let submission_id = input.message.id;
-            let outcome = match result {
-                Ok(outcome) => outcome,
+            let (outcome, text) = match result {
+                Ok(ToolLoopOutcome::Completed(text)) => (TurnOutcome::Completed, text),
+                Ok(ToolLoopOutcome::Archived) => (TurnOutcome::Archived, None),
                 Err(error) => {
                     let mut cleanup_error = None;
-                    if content_prepared && !input_delivered && input.visible {
-                        if retain_undelivered_input {
-                            self.restore_pending_entry(pending_index.unwrap_or_default(), input)
-                                .await;
+                    if !input_delivered && input.visible {
+                        if let Some(index) = pending_index {
+                            self.restore_pending_entry(index, input).await;
                         } else if let Some(persistent_id) = input.persistent_id
                             && let Err(remove_error) =
                                 self.session.remove_pending_input(persistent_id).await
                         {
-                            self.restore_pending_entry(pending_index.unwrap_or_default(), input)
-                                .await;
+                            self.restore_pending_entry(0, input).await;
                             cleanup_error = Some(format!(
                                 "cannot discard failed exclusive input: {remove_error:#}"
                             ));
                         }
                     }
-                    self.stop_accepting_pending().await;
                     let outcome = if let Some(cleanup_error) = cleanup_error {
                         TurnOutcome::Failed(format!("{error:#}; {cleanup_error}"))
-                    } else if matches!(*cancel.borrow(), Some(TurnCancellation::User)) {
+                    } else if matches!(
+                        error.downcast_ref::<TurnCancellation>(),
+                        Some(TurnCancellation::User)
+                    ) {
                         TurnOutcome::Cancelled
                     } else {
                         TurnOutcome::Failed(format!("{error:#}"))
                     };
-                    let _ = self.turn_completions.send(TurnCompletion {
-                        submission_id,
-                        outcome,
-                    });
-                    return;
+                    (outcome, None)
                 }
             };
-            if outcome == ToolLoopOutcome::Archived {
+            if outcome != TurnOutcome::Completed {
                 self.stop_accepting_pending().await;
-                let _ = self.turn_completions.send(TurnCompletion {
-                    submission_id,
-                    outcome: TurnOutcome::Archived,
-                });
-                return;
             }
             let _ = self.turn_completions.send(TurnCompletion {
                 submission_id,
-                outcome: TurnOutcome::Completed,
+                outcome: outcome.clone(),
             });
-            let next = match self.take_next_pending_or_stop().await {
+            let completed = outcome == TurnOutcome::Completed;
+            if let Some(reply) = reply.take() {
+                let result = TurnResult {
+                    submission_id,
+                    session_id: self.session.id().to_owned(),
+                    outcome,
+                    text,
+                };
+                let _ = reply.send((result, self.session.head_sequence().await));
+            }
+            if !completed {
+                return;
+            }
+            let next = match self.take_next_pending_or_stop(&mut cancel).await {
                 Ok(next) => next,
                 Err(_) => {
                     self.stop_accepting_pending().await;
@@ -965,7 +998,6 @@ impl AgentRuntime {
             };
             input = next;
             pending_index = Some(index);
-            content_prepared = true;
             take_initial_steer = false;
         }
     }
@@ -1001,19 +1033,23 @@ impl AgentRuntime {
     /// durably recorded its interrupted terminal boundary.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
-        if let Some(active) = self.active_turn.lock().await.take() {
-            if active.cancel.borrow().is_none() {
-                let _ = active.cancel.send(Some(TurnCancellation::Shutdown));
-            }
-            let _ = active.handle.await;
+        if let Some(active) = self.active_turn.lock().await.as_ref() {
+            active.cancel.send_if_modified(|reason| {
+                if reason.is_some() {
+                    return false;
+                }
+                *reason = Some(TurnCancellation::Shutdown);
+                true
+            });
         }
+        self.wait_until_idle().await;
         self.pending.lock().await.accepting = false;
     }
 
     async fn run_turn_with_cancel(
         &self,
         prompt: String,
-        prepared_content: Option<Vec<UserContent>>,
+        content: Vec<UserContent>,
         delivery: InputDelivery,
         input_delivered: &mut bool,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
@@ -1021,7 +1057,7 @@ impl AgentRuntime {
         let _turn = self.turn.lock().await;
         let prompt = prompt.trim();
         if prompt.is_empty() {
-            return Ok(ToolLoopOutcome::Completed);
+            return Ok(ToolLoopOutcome::Completed(None));
         }
         // Failures before the user turn boundary is persisted must still
         // reach the transcript: frontends track turn state through session
@@ -1035,20 +1071,23 @@ impl AgentRuntime {
                 .await
                 .clone()
                 .ok_or_else(|| anyhow!("no credential configured; press :login"))?;
-            backend.prepare().await?;
-            let content = match prepared_content {
-                Some(content) => {
-                    if content
-                        .iter()
-                        .any(|item| matches!(item, UserContent::Image(_)))
-                        && !backend.accepts_image_input()
-                    {
-                        bail!("the active model does not accept image input");
+            tokio::select! {
+                biased;
+                changed = cancel.changed() => {
+                    changed?;
+                    if let Some(reason) = *cancel.borrow() {
+                        bail!(reason);
                     }
-                    content
                 }
-                None => vec![UserContent::text(prompt)],
-            };
+                result = backend.prepare() => result?,
+            }
+            if content
+                .iter()
+                .any(|item| matches!(item, UserContent::Image(_)))
+                && !backend.accepts_image_input()
+            {
+                bail!("the active model does not accept image input");
+            }
             self.rollover_with(false, false, cancel).await?;
             self.append_user_input(
                 prompt.to_string(),
@@ -1064,10 +1103,8 @@ impl AgentRuntime {
             Ok(backend) => backend,
             Err(error) => {
                 let text = format!("{error:#}");
-                self.session
-                    .append(EventKind::Error { text: text.clone() })
-                    .await?;
-                return Err(anyhow!(text));
+                self.session.append(EventKind::Error { text }).await?;
+                return Err(error);
             }
         };
         *input_delivered = true;
@@ -1083,12 +1120,9 @@ impl AgentRuntime {
             Err(error) => {
                 let text = format!("{error:#}");
                 self.session
-                    .append_batch(vec![
-                        EventKind::Error { text: text.clone() },
-                        EventKind::TurnFinished,
-                    ])
+                    .append_batch(vec![EventKind::Error { text }, EventKind::TurnFinished])
                     .await?;
-                Err(anyhow!(text))
+                Err(error)
             }
         }
     }
@@ -1132,7 +1166,7 @@ impl AgentRuntime {
     ) -> Result<bool> {
         let _active = self.active_turn.lock().await;
         let mut pending = self.pending.lock().await;
-        if !take_steer {
+        if !take_steer || self.shutting_down.load(Ordering::Acquire) {
             return Ok(false);
         }
         let index = pending
@@ -1165,8 +1199,15 @@ impl AgentRuntime {
         Ok(true)
     }
 
-    async fn take_next_pending_or_stop(&self) -> Result<Option<(usize, PendingMessageEntry)>> {
+    async fn take_next_pending_or_stop(
+        &self,
+        cancel: &mut watch::Receiver<Option<TurnCancellation>>,
+    ) -> Result<Option<(usize, PendingMessageEntry)>> {
         let mut active = self.active_turn.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            self.stop_accepting_pending().await;
+            return Ok(None);
+        }
         let active_id = active.as_ref().map(|turn| turn.submission_id);
         let mut pending = self.pending.lock().await;
         self.merge_durable_pending_inputs(active_id, &mut pending)
@@ -1186,6 +1227,7 @@ impl AgentRuntime {
             .expect("the selected pending input exists");
         if let Some(active) = active.as_mut() {
             active.submission_id = entry.message.id;
+            (active.cancel, *cancel) = watch::channel(None);
         }
         self.publish_pending(&pending);
         Ok(Some((index, entry)))
@@ -1249,7 +1291,6 @@ impl AgentRuntime {
                 .append_batch(events)
                 .await
                 .context("cannot persist assistant turn boundary")?;
-            self.refresh_context_estimate().await;
             has_model_response = true;
 
             let tool_calls = response
@@ -1262,9 +1303,20 @@ impl AgentRuntime {
                 .collect::<Vec<_>>();
             let mut tool_results = Vec::with_capacity(tool_calls.len());
             let mut cancellation = None;
+            self.refresh_tool_boundary(&tool_calls).await?;
             for (index, call) in tool_calls.iter().cloned().enumerate() {
                 let (result, interrupted, stop_turn) =
-                    self.execute_tool(call, backend.as_ref(), cancel).await?;
+                    match AssertUnwindSafe(self.execute_tool(call, backend.as_ref(), cancel))
+                        .catch_unwind()
+                        .await
+                    {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            self.fail_unpaired_calls(&tool_calls[index..]).await?;
+                            bail!("tool {} panicked", tool_calls[index].function.name);
+                        }
+                    };
+                self.refresh_tool_boundary(&tool_calls[index + 1..]).await?;
                 cancellation = cancellation.or(interrupted);
                 tool_results.push(result);
                 if stop_turn {
@@ -1283,7 +1335,7 @@ impl AgentRuntime {
             }
             let requested_rollover = self.context_state.take_rollover_request().await;
             if let Some(cancellation) = cancellation.or(*cancel.borrow()) {
-                bail!(cancellation.message())
+                bail!(cancellation)
             }
             if let Some(handoff) = requested_rollover {
                 self.rollover_context(&handoff, false).await?;
@@ -1310,7 +1362,9 @@ impl AgentRuntime {
                         })
                         .await?;
                 }
-                return Ok(ToolLoopOutcome::Completed);
+                return Ok(ToolLoopOutcome::Completed(crate::session::assistant_text(
+                    &response.content,
+                )));
             }
         }
     }
@@ -1410,7 +1464,7 @@ impl AgentRuntime {
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
     ) -> Result<bool> {
         if let Some(cancellation) = *cancel.borrow() {
-            bail!(cancellation.message());
+            bail!(cancellation);
         }
         let settings = *self.rollover_settings.read().await;
         if !force && !settings.enabled {
@@ -1539,7 +1593,7 @@ impl AgentRuntime {
                     if changed.is_ok()
                         && let Some(cancellation) = *cancel.borrow()
                     {
-                        bail!(cancellation.message())
+                        bail!(cancellation)
                     }
                 }
             }
@@ -1583,7 +1637,7 @@ impl AgentRuntime {
                 if changed.is_ok()
                     && let Some(cancellation) = *cancel.borrow()
                 {
-                    bail!(cancellation.message())
+                    bail!(cancellation)
                 }
                 sleep.await;
             }
@@ -1607,43 +1661,42 @@ impl AgentRuntime {
     ) -> Result<(String, Option<TurnCancellation>, bool)> {
         let name = call.function.name.clone();
         let (result, cancellation) = if let Some(cancellation) = *cancel.borrow() {
-            (Err(anyhow!(cancellation.message())), Some(cancellation))
+            (Err(anyhow!(cancellation)), Some(cancellation))
         } else {
             let tool_cancel = tokio_util::sync::CancellationToken::new();
             let watcher_cancel = tool_cancel.clone();
             let mut watcher = cancel.clone();
-            let watcher_task = tokio::spawn(async move {
-                loop {
-                    if watcher.borrow().is_some() {
-                        watcher_cancel.cancel();
-                        return;
+            let _watcher_task =
+                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                    loop {
+                        if watcher.borrow().is_some() {
+                            watcher_cancel.cancel();
+                            return;
+                        }
+                        if watcher.changed().await.is_err() {
+                            return;
+                        }
                     }
-                    if watcher.changed().await.is_err() {
-                        return;
-                    }
-                }
-            });
+                }));
             let dispatch = self.model_tools.dispatch_with_cancel(
                 &name,
                 &call.function.arguments,
                 &tool_cancel,
             );
             tokio::pin!(dispatch);
-            let outcome = tokio::select! {
+            tokio::select! {
                 result = &mut dispatch => (result, None),
                 changed = cancel.changed() => {
                     if changed.is_ok()
                         && let Some(cancellation) = *cancel.borrow()
                     {
                         tool_cancel.cancel();
-                        (Err(anyhow!(cancellation.message())), Some(cancellation))
+                        (Err(anyhow!(cancellation)), Some(cancellation))
                     } else {
                         (dispatch.await, None)
                     }
                 }
-            };
-            watcher_task.abort();
-            outcome
+            }
         };
         let (mut output, mut images, failed, stop_turn) = match result {
             Ok(output) => {
@@ -1664,8 +1717,32 @@ impl AgentRuntime {
         }
         self.persist_tool_result(call, output, images, failed)
             .await?;
-        self.refresh_context_estimate().await;
         Ok((String::new(), cancellation, stop_turn))
+    }
+
+    async fn refresh_tool_boundary(&self, outstanding: &[ToolCall]) -> Result<()> {
+        if AssertUnwindSafe(self.refresh_context_estimate())
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            self.fail_unpaired_calls(outstanding).await?;
+            bail!("context estimation panicked");
+        }
+        Ok(())
+    }
+
+    async fn fail_unpaired_calls(&self, calls: &[ToolCall]) -> Result<()> {
+        for call in calls {
+            self.persist_tool_result(
+                call.clone(),
+                "Error: tool batch interrupted by panic".into(),
+                Vec::new(),
+                true,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn persist_tool_result(
@@ -1870,9 +1947,12 @@ fn tool_image_content(image: ModelToolImage) -> Option<ToolResultContent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{AgentHost, AgentSpec};
     use crate::context_block::encode_handoff;
     use rig::message::{ToolCall, ToolCallId, ToolFunction};
     use serde_json::json;
+    use tokio::time::{Duration, timeout};
+    use tokio_util::sync::CancellationToken;
 
     struct ScriptedBackend {
         responses: Mutex<VecDeque<Result<ModelResponse>>>,
@@ -1891,7 +1971,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "code-exec")]
     fn tool_call(id: &str, name: &str, arguments: Value) -> AssistantContent {
         AssistantContent::ToolCall(ToolCall::new(
             ToolCallId::new(id).unwrap(),
@@ -1921,6 +2000,492 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    async fn scripted_host(
+        root: &std::path::Path,
+        responses: Vec<Result<ModelResponse>>,
+    ) -> Result<(AgentHost, AgentSpec, Arc<ScriptedBackend>)> {
+        let backend = Arc::new(ScriptedBackend {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let host = AgentHost::builder()
+            .working_directory(root)
+            .data_directory(root)
+            .builtin_plugins(false)
+            .local_tools_only(true)
+            .model_backend(backend.clone(), ModelLimits::default())
+            .build()
+            .await?;
+        Ok((
+            host,
+            AgentSpec::root("test", "fixture", Default::default(), root),
+            backend,
+        ))
+    }
+
+    #[tokio::test]
+    async fn textless_turn_never_reuses_an_earlier_answer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty = || {
+            Ok(ModelResponse {
+                content: vec![],
+                ..text_response("")
+            })
+        };
+        let (host, spec, _) = scripted_host(
+            dir.path(),
+            vec![empty(), Ok(text_response("previous")), empty()],
+        )
+        .await?;
+        let handle = host.open_root(None, spec).await?;
+        let missing = handle.run_turn("first").await.unwrap_err().to_string();
+        assert_eq!(missing, "the turn finished without an assistant answer");
+        assert_eq!(
+            handle.run_turn("second").await?.text.as_deref(),
+            Some("previous")
+        );
+        assert_eq!(
+            handle.run_turn("third").await.unwrap_err().to_string(),
+            missing
+        );
+        handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_worker_and_preserves_queued_prompt_on_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, spec, backend) =
+            scripted_host(dir.path(), vec![Ok(text_response("recovered"))]).await?;
+        let handle = host.open_root(None, spec.clone()).await?;
+        let runtime = &handle.services().runtime;
+        let mut updates = runtime.session().subscribe();
+        let mut completions = runtime.subscribe_turn_completions();
+        let turn = runtime.turn.lock().await;
+        let first = runtime.submit_exclusive("first".into()).await?;
+        let queued = runtime.submit("second".into(), SubmitKind::Prompt).await?;
+        let steer = runtime.submit("third".into(), SubmitKind::Steer).await?;
+        // Put shutdown ahead of the worker's first steer reconciliation in the mutex FIFO.
+        let active = runtime.active_turn.lock().await;
+        let mut shutdown = Box::pin(runtime.shutdown());
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        drop(turn);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let SessionUpdate::Persisted(event) = updates.recv().await.unwrap()
+                    && matches!(event.kind, EventKind::User { .. })
+                {
+                    break;
+                }
+            }
+            drop(active);
+            shutdown.await;
+        })
+        .await?;
+        assert_eq!(
+            completions.try_recv()?,
+            TurnCompletion {
+                submission_id: first.id,
+                outcome: TurnOutcome::Failed(TURN_INTERRUPTED_BY_SHUTDOWN.into())
+            }
+        );
+        let pending = runtime.session().pending_inputs().await?;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id as u64, queued.id);
+        assert_eq!(pending[1].id as u64, steer.id);
+        handle.close().await;
+        let reopened = host.open_root(Some(handle.session_id()), spec).await?;
+        let runtime = &reopened.services().runtime;
+        timeout(Duration::from_secs(5), runtime.wait_until_idle()).await?;
+        assert_eq!(reopened.result().await.as_deref(), Some("recovered"));
+        assert_eq!(backend.requests.lock().await.len(), 1);
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        let users = runtime
+            .session()
+            .snapshot()
+            .await?
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::User { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(users, ["first", "second", "third"]);
+        reopened.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_durable_failure_preserves_worker_and_caller_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, spec, backend) =
+            scripted_host(dir.path(), vec![Err(anyhow!("model failed"))]).await?;
+        let handle = host.open_root(None, spec).await?;
+        let runtime = &handle.services().runtime;
+        let mut updates = runtime.session().subscribe();
+        let mut completions = runtime.subscribe_turn_completions();
+        let token = CancellationToken::new();
+        let run = handle.run_turn_with_options("fail", |_| {}, token.clone());
+        let responses = backend.responses.lock().await;
+        let interrupt = async {
+            while backend.requests.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let pending = runtime.pending.lock().await;
+            drop(responses);
+            loop {
+                if let SessionUpdate::Persisted(event) = updates.recv().await.unwrap()
+                    && matches!(event.kind, EventKind::TurnFinished)
+                {
+                    break;
+                }
+            }
+            token.cancel();
+            let mut receiver = runtime
+                .active_turn
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .cancel
+                .subscribe();
+            receiver.changed().await.unwrap();
+            drop(pending);
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(run, interrupt)
+        })
+        .await?;
+        assert_eq!(
+            completions.try_recv()?.outcome,
+            TurnOutcome::Failed("model failed".into())
+        );
+        assert_eq!(result.unwrap_err().to_string(), "model failed");
+        handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn progress_starts_at_exclusive_admission() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, spec, backend) = scripted_host(
+            dir.path(),
+            vec![Err(anyhow!("unrelated X")), Err(anyhow!("own A"))],
+        )
+        .await?;
+        let handle = host.open_root(None, spec).await?;
+        let runtime = &handle.services().runtime;
+        let mutation = runtime.session_mutation_lock().await;
+        let mut progress = Vec::new();
+        let mut run = Box::pin(handle.run_turn_with_options(
+            "A",
+            |line| progress.push(line),
+            CancellationToken::new(),
+        ));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        runtime.submit("X".into(), SubmitKind::Prompt).await?;
+        timeout(Duration::from_secs(5), runtime.wait_until_idle()).await?;
+        assert_eq!(backend.requests.lock().await.len(), 1);
+        drop(mutation);
+        assert_eq!(run.await.unwrap_err().to_string(), "own A");
+        assert_eq!(progress, ["error: own A"]);
+        handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_caller_receives_only_its_own_answer_and_progress() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, spec, backend) = scripted_host(
+            dir.path(),
+            vec![
+                Ok(text_response("answer A")),
+                Ok(text_response("answer B")),
+                Err(anyhow!("error C")),
+            ],
+        )
+        .await?;
+        let handle = host.open_root(None, spec).await?;
+        let runtime = &handle.services().runtime;
+        let responses = backend.responses.lock().await;
+        let mut progress = Vec::new();
+        let mut run = Box::pin(handle.run_turn_with_options(
+            "A",
+            |line| progress.push(line),
+            CancellationToken::new(),
+        ));
+        let mut completions = runtime.subscribe_turn_completions();
+        tokio::select! {
+            _ = &mut run => panic!("A completed while backend blocked"),
+            _ = async { while backend.requests.lock().await.is_empty() { tokio::task::yield_now().await; } } => {}
+        }
+        runtime
+            .session()
+            .append(EventKind::Notice {
+                text: "notice A".into(),
+            })
+            .await?;
+        runtime.submit("B".into(), SubmitKind::Prompt).await?;
+        runtime.submit("C".into(), SubmitKind::Prompt).await?;
+        drop(responses);
+        timeout(Duration::from_secs(5), runtime.wait_until_idle()).await?;
+        assert_eq!(completions.try_recv()?.outcome, TurnOutcome::Completed);
+        assert_eq!(completions.try_recv()?.outcome, TurnOutcome::Completed);
+        assert_eq!(
+            completions.try_recv()?.outcome,
+            TurnOutcome::Failed("error C".into())
+        );
+        assert_eq!(handle.result().await.as_deref(), Some("answer B"));
+        assert_eq!(run.await?.text.as_deref(), Some("answer A"));
+        assert_eq!(progress, ["notice A"]);
+        handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_interrupt_does_not_follow_the_worker_to_the_next_prompt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, spec, backend) = scripted_host(
+            dir.path(),
+            vec![Ok(text_response("A")), Ok(text_response("B"))],
+        )
+        .await?;
+        let handle = host.open_root(None, spec).await?;
+        let runtime = &handle.services().runtime;
+        let mut completions = runtime.subscribe_turn_completions();
+        let responses = backend.responses.lock().await;
+        let first = runtime.submit_exclusive("first".into()).await?;
+        let second = runtime.submit("second".into(), SubmitKind::Prompt).await?;
+        timeout(Duration::from_secs(5), async {
+            while backend.requests.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // Queue the interrupt behind final steer reconciliation but ahead of dequeue.
+            let pending = runtime.pending.lock().await;
+            drop(responses);
+            while runtime.active_turn.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            let mut interrupt = Box::pin(runtime.interrupt_submission(first.id));
+            assert!(futures_util::poll!(&mut interrupt).is_pending());
+            drop(pending);
+            assert_eq!(
+                completions.recv().await.unwrap().outcome,
+                TurnOutcome::Completed
+            );
+            assert!(interrupt.await);
+            runtime.wait_until_idle().await;
+        })
+        .await?;
+        assert_eq!(
+            completions.try_recv()?,
+            TurnCompletion {
+                submission_id: second.id,
+                outcome: TurnOutcome::Completed
+            }
+        );
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert_eq!(handle.result().await.as_deref(), Some("B"));
+        handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn descriptor_panic_pairs_only_outstanding_calls() -> Result<()> {
+        use crate::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput};
+        #[derive(Clone)]
+        struct Fixture {
+            armed: Arc<AtomicBool>,
+            before: bool,
+        }
+        #[async_trait]
+        impl ModelBackend for Fixture {
+            async fn complete(
+                &self,
+                _: ModelRequest,
+                _: mpsc::UnboundedSender<ModelDelta>,
+            ) -> Result<ModelResponse> {
+                self.armed.store(self.before, Ordering::Release);
+                Ok(ModelResponse {
+                    content: vec![
+                        tool_call("one", "probe", json!({})),
+                        tool_call("two", "probe", json!({})),
+                    ],
+                    finish_reason: Some(FinishReason::ToolCalls),
+                    ..text_response("")
+                })
+            }
+        }
+        #[async_trait]
+        impl ModelTool for Fixture {
+            fn descriptor(&self) -> ModelToolDescriptor {
+                assert!(
+                    !self.armed.swap(false, Ordering::AcqRel),
+                    "descriptor panic"
+                );
+                ModelToolDescriptor {
+                    name: "probe".into(),
+                    description: "test".into(),
+                    parameters: json!({"type":"object","properties":{},"required":[],"additionalProperties":false}),
+                }
+            }
+            async fn execute(&self, _: &Value) -> Result<ModelToolOutput> {
+                self.armed.store(true, Ordering::Release);
+                Ok("committed".into())
+            }
+        }
+        let mut observed = vec![];
+        for before in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let session = test_session(dir.path(), "descriptor").await;
+            let fixture = Fixture {
+                armed: Arc::new(AtomicBool::new(false)),
+                before,
+            };
+            let mut tools = ModelToolRegistry::new();
+            tools.register(fixture.clone())?;
+            let runtime = Arc::new(AgentRuntime::new_with_context(
+                Some(Arc::new(fixture)),
+                Arc::new(tools),
+                session.clone(),
+                "system".into(),
+                ModelLimits::default(),
+                ContextState::new(session.clone()),
+            ));
+            let mut completions = runtime.subscribe_turn_completions();
+            runtime.submit_exclusive("go".into()).await?;
+            timeout(Duration::from_secs(5), runtime.wait_until_idle()).await?;
+            assert!(matches!(
+                completions.try_recv()?.outcome,
+                TurnOutcome::Failed(_)
+            ));
+            let mut results = vec![];
+            let mut replay = vec![];
+            for event in session.snapshot().await? {
+                match event.kind {
+                    EventKind::ToolResult {
+                        call_id, failed, ..
+                    } => results.push((call_id, failed)),
+                    EventKind::ModelMessage {
+                        message: Message::User { content },
+                    } => {
+                        for part in content {
+                            if let UserContent::ToolResult(result) = part {
+                                replay.push(result.call.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            observed.push((results, replay));
+        }
+        assert_eq!(
+            observed,
+            [true, false].map(|before| (
+                vec![("one".to_string(), before), ("two".to_string(), true)],
+                vec!["one".to_string(), "two".to_string()]
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn panics_settle_once_pair_siblings_and_allow_another_turn() -> Result<()> {
+        use crate::plugin::{ModelTool, ModelToolDescriptor, ModelToolOutput};
+        struct PanicTool;
+        #[async_trait]
+        impl ModelTool for PanicTool {
+            fn descriptor(&self) -> ModelToolDescriptor {
+                ModelToolDescriptor {
+                    name: "crash".into(),
+                    description: "panic".into(),
+                    parameters: json!({"type":"object","properties":{},"required":[],"additionalProperties":false}),
+                }
+            }
+            async fn execute(&self, _: &Value) -> Result<ModelToolOutput> {
+                panic!("tool panic")
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let session = test_session(dir.path(), "panic").await;
+        let backend = Arc::new(ScriptedBackend {
+            responses: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut tools = ModelToolRegistry::new();
+        tools.register(PanicTool)?;
+        let runtime = Arc::new(AgentRuntime::new_with_context(
+            Some(backend.clone()),
+            Arc::new(tools),
+            session.clone(),
+            "system".into(),
+            ModelLimits::default(),
+            ContextState::new(session.clone()),
+        ));
+        let mut completions = runtime.subscribe_turn_completions();
+        let run = |prompt| {
+            crate::execute::drive_turn(
+                &runtime,
+                AgentPrompt::text(prompt),
+                session.subscribe(),
+                |_| {},
+                CancellationToken::new(),
+            )
+        };
+        // An exhausted ScriptedBackend panics; the second turn panics inside tool dispatch.
+        for expected in ["turn worker panicked", "tool crash panicked"] {
+            let error = timeout(Duration::from_secs(5), run("fail"))
+                .await?
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            timeout(Duration::from_secs(5), runtime.wait_until_idle()).await?;
+            assert_eq!(
+                completions.try_recv()?.outcome,
+                TurnOutcome::Failed(expected.into())
+            );
+            assert!(completions.is_empty());
+            if expected == "turn worker panicked" {
+                backend.responses.lock().await.push_back(Ok(ModelResponse {
+                    content: vec![
+                        tool_call("one", "crash", json!({})),
+                        tool_call("two", "crash", json!({})),
+                    ],
+                    finish_reason: Some(FinishReason::ToolCalls),
+                    ..text_response("")
+                }));
+            }
+        }
+        let events = session.snapshot().await?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnFinished))
+                .count(),
+            2
+        );
+        let failed = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ToolResult {
+                    call_id,
+                    failed: true,
+                    ..
+                } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(failed, ["one", "two"]);
+        backend
+            .responses
+            .lock()
+            .await
+            .push_back(Ok(text_response("ok")));
+        assert_eq!(run("retry").await?.text.as_deref(), Some("ok"));
+        runtime.shutdown().await;
+        Ok(())
     }
 
     #[cfg(feature = "code-exec")]

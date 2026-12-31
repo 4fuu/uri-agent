@@ -1,0 +1,10 @@
+Jitter Entropy RNG copyright lines extracted verbatim from the five linked .c translation units (base, gcd, health, noise, sha3) inside hash-pinned aws-lc-sys crate (jitterentropy-gcd.c includes Joshua E. Hill copyright omitted from upstream LICENSE header block). Provenance member paths in aws-lc-sys-0.45.0 crate:
+- aws-lc-sys-0.45.0/aws-lc/third_party/jitterentropy/jitterentropy-library/src/jitterentropy-base.c
+- aws-lc-sys-0.45.0/aws-lc/third_party/jitterentropy/jitterentropy-library/src/jitterentropy-gcd.c
+- aws-lc-sys-0.45.0/aws-lc/third_party/jitterentropy/jitterentropy-library/src/jitterentropy-health.c
+- aws-lc-sys-0.45.0/aws-lc/third_party/jitterentropy/jitterentropy-library/src/jitterentropy-noise.c
+- aws-lc-sys-0.45.0/aws-lc/third_party/jitterentropy/jitterentropy-library/src/jitterentropy-sha3.c
+
+Copyright Stephan Mueller <smueller@chronox.de>, 2014 - 2025
+Copyright (C) 2021 - 2025, Joshua E. Hill <josh@keypair.us>
+Copyright (C) 2021 - 2025, Stephan Mueller <smueller@chronox.de>

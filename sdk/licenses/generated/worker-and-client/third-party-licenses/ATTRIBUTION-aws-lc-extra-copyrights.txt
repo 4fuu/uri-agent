@@ -1,0 +1,12 @@
+Additional non-umbrella copyright lines from x86_64 AWS-LC assembly/crypto source headers in hash-pinned aws-lc-sys crate (mlkem-native exact year line, HRSS authors, Brian Smith, Amazon, OpenSSL source headers) not already reproduced verbatim in top LICENSE blocks. Provenance member paths in aws-lc-sys-0.45.0 crate:
+- aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/bn/montgomery_inv.c
+- aws-lc-sys-0.45.0/aws-lc/crypto/hrss/asm/poly_rq_mul.S
+- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/curve25519/bignum_add_p25519.S
+- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/mlkem/mlkem_basemul_k2.S
+- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/sha3/sha3_keccak_f1600.S
+
+Copyright 2016 Brian Smith.
+Copyright (c) 2017, the HRSS authors.
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Copyright (c) 2024 The mlkem-native project authors
+Copyright (c) 2017-2024 The OpenSSL Project Authors

@@ -832,7 +832,17 @@ impl PluginRegistry {
     pub async fn shutdown(&self) -> Result<()> {
         let mut failure = None;
         for plugin in self.plugins.iter().rev() {
-            if let Err(error) = plugin.shutdown().await
+            #[cfg(feature = "agent")]
+            let result = {
+                use futures_util::FutureExt;
+                std::panic::AssertUnwindSafe(async { plugin.shutdown().await })
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("plugin shutdown panicked")))
+            };
+            #[cfg(not(feature = "agent"))]
+            let result = plugin.shutdown().await;
+            if let Err(error) = result
                 && failure.is_none()
             {
                 failure = Some(error);

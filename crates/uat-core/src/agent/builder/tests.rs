@@ -210,6 +210,127 @@ async fn factory_fallback_uses_database_parent_for_config() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn concurrent_close_waits_for_shared_cleanup_even_if_first_caller_leaves() -> Result<()> {
+    struct BlockingCleanup(Arc<Notify>, Arc<Notify>);
+    #[async_trait]
+    impl Plugin for BlockingCleanup {
+        async fn shutdown(&self) -> Result<()> {
+            self.0.notify_one();
+            self.1.notified().await;
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let host = AgentHost::builder()
+        .working_directory(root.path())
+        .data_directory(root.path())
+        .builtin_plugins(false)
+        .plugin(BlockingCleanup(started.clone(), release.clone()))
+        .model_backend(Arc::new(LookupBackend), ModelLimits::default())
+        .build()
+        .await?;
+    let handle = host.open_root(None, spec(root.path())).await?;
+    let mut first = Box::pin(handle.close());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+    let other = handle.clone();
+    let mut second = Box::pin(other.close());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    drop(first);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), second).await?;
+    assert!(host.active(handle.session_id()).await.is_none());
+    assert!(futures_util::poll!(Box::pin(started.notified())).is_pending());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_panic_does_not_skip_hooks_or_leave_a_closed_session() -> Result<()> {
+    struct Cleanup(Option<Arc<Notify>>);
+    #[async_trait]
+    impl Plugin for Cleanup {
+        async fn shutdown(&self) -> Result<()> {
+            self.0.as_ref().expect("shutdown panic").notify_one();
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let done = Arc::new(Notify::new());
+    let host = AgentHost::builder()
+        .working_directory(root.path())
+        .data_directory(root.path())
+        .builtin_plugins(false)
+        .plugin(Cleanup(Some(done.clone())))
+        .plugin(Cleanup(None))
+        .model_backend(Arc::new(LookupBackend), ModelLimits::default())
+        .build()
+        .await?;
+    let handle = host.open_root(None, spec(root.path())).await?;
+    handle.services().runtime.session().persist().await?;
+    handle.close().await;
+    let reopened = host
+        .open_root(Some(handle.session_id()), spec(root.path()))
+        .await?;
+    assert_eq!(
+        (
+            futures_util::poll!(Box::pin(done.notified())).is_ready(),
+            reopened.status().await
+        ),
+        (true, AgentStatus::Idle)
+    );
+    reopened.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_interrupts_pending_backend_preparation() -> Result<()> {
+    struct Preparing(Notify);
+    #[async_trait]
+    impl ModelBackend for Preparing {
+        async fn prepare(&self) -> Result<()> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            _: mpsc::UnboundedSender<ModelDelta>,
+        ) -> Result<ModelResponse> {
+            unreachable!()
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let backend = Arc::new(Preparing(Notify::new()));
+    let host = AgentHost::builder()
+        .working_directory(root.path())
+        .data_directory(root.path())
+        .builtin_plugins(false)
+        .model_backend(backend.clone(), ModelLimits::default())
+        .build()
+        .await?;
+    let handle = host.open_root(None, spec(root.path())).await?;
+    let mut run = Box::pin(handle.run_turn("prepare"));
+    tokio::select! { _ = &mut run => panic!("turn finished before preparation"), _ = backend.0.notified() => {} }
+    tokio::time::timeout(Duration::from_secs(5), handle.close()).await?;
+    assert_eq!(
+        run.await.unwrap_err().to_string(),
+        "turn interrupted by shutdown"
+    );
+    assert!(
+        handle
+            .services()
+            .runtime
+            .session()
+            .pending_inputs()
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
 struct BlockingBackend(Notify);
 
 #[async_trait]

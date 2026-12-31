@@ -1,0 +1,19 @@
+{
+  "name": "@uat/node",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc && sh build.sh",
+    "test": "npm run build && node --expose-gc --test --test-timeout=30000 test/*.mjs",
+    "test:fault": "npm run build && node --expose-gc --test --test-timeout=180000 test/fault/fault-injection.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "node-addon-api": "8.9.2",
+    "typescript": "~5.9.3"
+  }
+}
