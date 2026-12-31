@@ -2554,6 +2554,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uat-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

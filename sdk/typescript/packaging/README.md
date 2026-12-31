@@ -1,7 +1,7 @@
 # Private Linux x86_64 Node candidate packaging
 
 This directory contains a local-only packaging flow for the private
-`@uat/node` candidate. It builds directly from the current
+`uat-sdk` candidate. It builds directly from the current
 `sdk/typescript` source and a supplied matching native pair
 (`libuat_ffi.so` and `uat-worker`), then verifies a fresh offline installation.
 It never runs Cargo, edits the checkout, downloads native inputs, or publishes.

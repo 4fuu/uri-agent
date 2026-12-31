@@ -32,7 +32,7 @@ lifetime through the addon's `NODELETE` setting.
 ## Open a session
 
 ```js
-import { openSession } from '@uat/node';
+import { openSession } from 'uat-sdk';
 
 // Supply explicit credentials and absolute directories from your application.
 const session = await openSession({

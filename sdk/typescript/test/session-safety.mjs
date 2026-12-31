@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
-import { SessionOpenError, openSession } from '@uat/node';
+import { SessionOpenError, openSession } from 'uat-sdk';
 
 const execFileAsync = promisify(execFile);
 
@@ -212,7 +212,7 @@ test('strict unhandled-rejections subprocess survives fake and throwing signals 
       import assert from 'node:assert/strict';
       import { createServer } from 'node:http';
       import { once } from 'node:events';
-      import { openSession } from '@uat/node';
+      import { openSession } from 'uat-sdk';
       const opts = JSON.parse(process.argv[1]);
       const server = createServer(async (req, res) => {
         for await (const _ of req) {}
@@ -253,7 +253,7 @@ test('terminating an unrelated Worker never disturbs an active main-thread sessi
   });
   const s = await f.open();
   const pending = s.run('busy while worker dies');
-  const worker = new Worker(`import('@uat/node').then(() => { setInterval(() => {}, 1000); });`, { eval: true });
+  const worker = new Worker(`import('uat-sdk').then(() => { setInterval(() => {}, 1000); });`, { eval: true });
   await once(worker, 'online');
   await worker.terminate();
   gate.resolve();
@@ -293,7 +293,7 @@ test('abandoned sessions and in-flight turns are reclaimed without leaks or proc
         key: 'fixture', cwd, data: join(root, 'data'),
       };
       const script = `
-        import { openSession } from '@uat/node';
+        import { openSession } from 'uat-sdk';
         const opts = JSON.parse(process.argv[1]);
         const mode = process.argv[2];
         let s = await openSession(opts);

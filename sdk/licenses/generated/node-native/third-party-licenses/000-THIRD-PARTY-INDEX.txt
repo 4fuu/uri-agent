@@ -1,8 +1,8 @@
 THIRD-PARTY LICENSES AND ATTRIBUTION INDEX (DRAFT)
 ========================================================================
 Bundle: node-native
-Purpose: Full native bundle plus Node native addon third-party material (node-addon-api MIT and N-API scope notes) for packages shipping uat.node + libuat_ffi.so + uat-worker.
-Manifest SHA-256: 5c45f00c1a1ec14d643e33e11a7188df86ff77b4002e3f732895c1e29d41658d
+Purpose: Native library and private worker for Linux x86_64, macOS arm64 and Windows x86_64 MSVC. Includes uat.node and Node header attributions.
+Manifest SHA-256: 42ea38eafba04fd222db1fa86054273190cbd469ce2c610e01efe140c9147340
 Notice: Technical draft third-party license and attribution materials generated from hash-pinned sources. This is NOT legal advice; items listed under professional judgment require review by qualified counsel before publication.
 
 1. PACKAGE LICENSE (UAT FIRST-PARTY)
@@ -45,6 +45,9 @@ color_quant@1.1.0 | declared=MIT | selected=MIT | files=MIT-592dc80f1a86.txt
 compression-codecs@0.4.43 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-88d1e3160df4.txt
 compression-core@0.4.33 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-88d1e3160df4.txt
 const-oid@0.10.2 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-73b9dc2e79c7.txt
+core-foundation-sys@0.8.7 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-62065228e42c.txt
+core-foundation@0.10.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-62065228e42c.txt
+core-foundation@0.9.4 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-62065228e42c.txt
 core_detect@1.0.0 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-8569ebf6bf52.txt | notes: Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention).
 cpufeatures@0.2.17 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-ae9baa7beea9.txt
 cpufeatures@0.3.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-73b9dc2e79c7.txt
@@ -151,6 +154,8 @@ rustls-webpki@0.103.15 | declared=ISC | selected=ISC | files=ISC-5b698ca13897.tx
 rustls@0.23.45 | declared=Apache-2.0 OR ISC OR MIT | selected=Apache-2.0 OR ISC OR MIT | files=MIT-709e3175b421.txt
 schemars@1.2.2 | declared=MIT | selected=MIT | files=MIT-1954992a2b32.txt
 scopeguard@1.2.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-fb77f0a9c53e.txt
+security-framework-sys@2.17.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-91e934255ba3.txt
+security-framework@3.7.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-91e934255ba3.txt
 serde@1.0.229 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
 serde_core@1.0.229 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
 serde_json@1.0.151 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
@@ -166,6 +171,8 @@ socket2@0.6.5 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=
 stable_deref_trait@1.2.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-5e05b024f653.txt
 subtle@2.6.1 | declared=BSD-3-Clause | selected=BSD-3-Clause | files=BSD-3-Clause-d1fc1bc0d155.txt
 sync_wrapper@1.0.2 | declared=Apache-2.0 | selected=Apache-2.0 | files=Apache-20-0d542e0c8804.txt
+system-configuration-sys@0.6.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-000cbb5bea6f.txt
+system-configuration@0.7.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-000cbb5bea6f.txt
 tar@0.4.46 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-8ca6b96cea9e.txt
 thiserror@2.0.20 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
 tinystr@0.8.4 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
@@ -194,6 +201,12 @@ want@0.3.1 | declared=MIT | selected=MIT | files=MIT-a65f5d0a945d.txt
 webpki-roots@0.26.11 | declared=CDLA-Permissive-2.0 | selected=CDLA-Permissive-2.0 | files=CDLA-Permissive-20-e271993808fe.txt
 webpki-roots@1.0.9 | declared=CDLA-Permissive-2.0 | selected=CDLA-Permissive-2.0 | files=CDLA-Permissive-20-e271993808fe.txt
 weezl@0.1.12 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-573f5227db83.txt
+winapi@0.3.9 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-ce7bc3499fee.txt | notes: Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention).
+windows-link@0.2.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c2cfccb812fe.txt
+windows-registry@0.6.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c2cfccb812fe.txt
+windows-result@0.4.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c2cfccb812fe.txt
+windows-strings@0.5.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c2cfccb812fe.txt
+windows-sys@0.61.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c2cfccb812fe.txt
 writeable@0.6.4 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
 yoke@0.8.3 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
 zerofrom@0.1.8 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
@@ -226,17 +239,18 @@ Group 2: Bundled AWS-LC C sublibraries and SQLite amalgamation
 - s2n-bignum-41c6380384dc.txt: s2n-bignum LICENSE referenced by aws-lc-sys/LICENSE (absent in published crate; fetched at pinned aws-lc commit 02561621)
 - jitterentropy-088d208b9d22.txt: jitterentropy LICENSE referenced by aws-lc-sys/LICENSE (absent in published crate; BSD/GPL2 dual text with AWS election note in aws-lc-sys LICENSE)
 - ATTRIBUTION-jitterentropy-source-copyrights.txt: Jitter Entropy source-header copyright lines including Joshua E. Hill from linked .c files
-- ATTRIBUTION-aws-lc-extra-copyrights.txt: Additional AWS-LC x86 assembly/crypto source-header copyright lines
+- ATTRIBUTION-aws-lc-extra-copyrights.txt: Additional AWS-LC x86_64 and AArch64 assembly/crypto source-header copyright lines
 aws-lc-sys/LICENSE, third_party/fiat/LICENSE, and crate license texts are listed in the
     crate rows above. Upstream 'NOT compiled into libcrypto/libssl' components (Google Test,
     Go ssl/test/runner, Wycheproof vectors) are excluded per aws-lc-sys/LICENSE statement.
     SQLite public domain and libsqlite3-sys MIT wrapper apply to static SQLite inside uat-
-    worker; client libuat_ffi.so has 0 SQLite symbols.
+    worker.
 
 Group 3: Worker/client system dynamic libraries (not redistributed)
-libuat_ffi.so DT_NEEDED: libgcc_s.so.1, libc.so.6, ld-linux. uat-worker DT_NEEDED:
-    libgcc_s.so.1, libm.so.6, libc.so.6, ld-linux. These system runtime libraries are
-    supplied by the operating system and are not copied into the SDK packages.
+Linux ships libuat_ffi.so beside uat-worker, macOS ships libuat_ffi.dylib beside uat-worker,
+    and Windows ships uat_ffi.dll beside uat-worker.exe. Each Node addon sits beside its
+    platform pair. System frameworks and dynamically loaded OS runtimes are supplied by the
+    host. Review any additional redistributed libraries separately.
 
 Group 4: Node native addon (node-addon-api and N-API headers)
 - node-addon-api-MIT-89024017b88a.txt: node-addon-api 8.9.2 MIT license (header-only C++ wrappers compiled into uat.node)
@@ -292,14 +306,17 @@ See section on professional judgment below for source-offer review items.
 
 6. TOOLCHAIN VERSION, TARGET, AND BUILD BASELINE
 ------------------------------------------------------------------------
-Base commit: 2f1d243d8890df279767d73c58135a5b9de203dc
+Linker, symbol and ELF observations refer only to the historical Linux build.
+Linux base commit: 2f1d243d8890df279767d73c58135a5b9de203dc
 ELF/map audit capture ID: cap_01a2cb736d72774b9ba7e87f39b90d72
 Graph-reverified capture IDs: cap_01a2cb736d72774b9ba7e87f39b90d72, cap_01a2cb9e4f7072b699b4bf6d3b7380a7
-Target triple: x86_64-unknown-linux-gnu
+Distribution bundles cover the union of target normal dependencies excluding proc macros.
+aarch64-apple-darwin: 189 registry crates, set SHA-256: 20be54c9271bdcf55a9e87af1c4a973080e4df6f8ad6a320ca5a839ea56e5045
+x86_64-pc-windows-msvc: 187 registry crates, set SHA-256: eea5e129043ee9eba313e331987d736b78ff62c766702fba62617ad2a10c178f
+x86_64-unknown-linux-gnu: 186 registry crates, set SHA-256: 04d8ace6c1270e3550087e0c102ff3a9160acc7a1d96310f319391b1bf6bc661
 rustc version: rustc 1.101.0 (4fe83d837 2026-12-22) (commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25, LLVM 23.1.8)
-Audited target normal non-proc-macro registry crate count: 186
-Audited target candidate set SHA-256: 04d8ace6c1270e3550087e0c102ff3a9160acc7a1d96310f319391b1bf6bc661
-Seeded sdk/uat-ffi/Cargo.lock SHA-256: f320b115a51297da92718b4f082c2e6ddd86202368fdcafe600a42490e628c1e
+Union: 199 registry crates, set SHA-256: ab4b4c5cd7e0de1401088d1a0f60a556334a9114bcd646949fce7ee4ec8b1843
+sdk/uat-ffi/Cargo.lock SHA-256: da3a7e9cc5aa2a9e55a02863910468d47342fc1991f515473302c26c086ea4e9
 Toolchain pins:
   licenses/Unicode-3.0.txt sha256=f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443 (Copyright 1991-2024 Unicode, Inc. version shipped in this rust-std toolchain)
   licenses/LLVM-exception.txt sha256=e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e (LLVM exception text)
@@ -311,21 +328,17 @@ Policy settings:
 
 7. SYSTEM LIBRARIES, BUILD-HOST CRATES, AND POLICY EXCLUSIONS
 ------------------------------------------------------------------------
-- System dynamic libraries linked but not redistributed: libgcc_s.so.1, libc.so.6, ld-
-  linux-x86-64.so.2 (both ELF files), libm.so.6 (uat-worker), and libstdc++.so.6 / libstdc++
-  runtime for Node uat.node / C++ consumers (uat.node links libstdc++.so.6, libgcc_s.so.1,
-  libc.so.6, libuat_ffi.so per packaging-thread readelf). No GPL/LGPL runtime library is
-  copied into these bundles.
-- Rust standard library unwinding links libgcc_s.so.1 dynamically on this GNU target;
-  libunwind sysroot rlib has one Rust .o member and bundles no LLVM C++ libunwind objects
-  (verified via ar t).
-- Build-host only Rust crates are not linked into shipped ELFs and are excluded from target
-  crate notices: 32 proc-macro closure crates (serde_derive, tokio-macros, syn/quote/proc-
-  macro2/unicode-ident host deps, etc.) and 11 pure build-script helper crates (cc, cmake,
-  pkg-config, autocfg, jobserver, shlex, dunce, fs_extra, find-msvc-tools, vcpkg,
-  version_check). cargo tree --edges normal (218 registry) and --edges normal,build (229
-  registry) include these host crates; our verified target normal non-proc-macro baseline is
-  186 registry crates.
+- Historical Linux build only. System dynamic libraries linked but not redistributed:
+  libgcc_s.so.1, libc.so.6, ld-linux-x86-64.so.2 (both ELF files), libm.so.6 (uat-worker),
+  and libstdc++.so.6 / libstdc++ runtime for Node uat.node / C++ consumers (uat.node links
+  libstdc++.so.6, libgcc_s.so.1, libc.so.6, libuat_ffi.so per packaging-thread readelf). No
+  GPL/LGPL runtime library is copied into these bundles.
+- Historical Linux build only. Rust standard library unwinding links libgcc_s.so.1
+  dynamically on this GNU target; libunwind sysroot rlib has one Rust .o member and bundles
+  no LLVM C++ libunwind objects (verified via ar t).
+- Target graphs exclude build-only dependencies, proc macros and their host-only
+  dependencies. Each distribution bundle includes notices for the full union, including
+  crates that apply only to other targets.
 - ring, zvec/zvec-rust/zvec-rust-sys, clap, boa_engine, rmcp, jsonschema, axum, agent-
   client-protocol, openssl-sys/OpenSSL system libraries are absent from the Linux target
   Cargo graph (0 matches verified with cargo tree). No zvec/Jieba/model2vec retrieval assets
@@ -375,19 +388,20 @@ LR-03: Missing copyright line and port provenance: zmij 1.0.23
     line, and YaoYuan verbatim copyright line with provenance. Counsel to confirm
     attribution wording and whether yy attribution is required for algorithm citation vs
     code derivation.
-LR-04: Non-SPDX slash license strings (10 of 186 target candidates)
+LR-04: Non-SPDX slash license strings (11 of 199 target candidates)
     brotli-decompressor declares BSD-3-Clause/MIT (ambiguous OR vs AND): draft selects
     verbatim crate LICENSE BSD-3-Clause (Dropbox) and flags for counsel; MIT option text is
     NOT substituted with mismatched copyright.
-    fnv (Apache-2.0 / MIT) and 8 crates with MIT/Apache-2.0 are normalized to MIT OR
+    fnv (Apache-2.0 / MIT) and 9 crates with MIT/Apache-2.0 are normalized to MIT OR
     Apache-2.0 (standard Rust legacy dual-license convention); MIT branch selected via
     accepted priority list with crate LICENSE-MIT verbatim text and copyright lines.
     Counsel confirm slash normalization and brotli-decompressor branch selection, or ask
     counsel whether to include an additional MIT block from brotli upstream.
 LR-05: Jitter Entropy BSD-style clause 1 wording and GPL2 alternative paragraph
-    5 jitterentropy .o objects are linked in uat-worker. Both aws-lc-sys/LICENSE (stating
-    Amazon elects BSD-3-Clause, NOT GPL2) and upstream jitterentropy LICENSE verbatim text
-    (non-standard clause 1 wording plus GPL2 alternative paragraph) are included.
+    Linux linker evidence only. 5 jitterentropy .o objects are linked in uat-worker. Both
+    aws-lc-sys/LICENSE (stating Amazon elects BSD-3-Clause, NOT GPL2) and upstream
+    jitterentropy LICENSE verbatim text (non-standard clause 1 wording plus GPL2 alternative
+    paragraph) are included.
     The SDK uses the BSD-style option and preserves its conditions, disclaimer and the
     Joshua E. Hill source-header copyright from jitterentropy-gcd.c. GPLv2 is an
     alternative.
@@ -422,10 +436,10 @@ LR-08: Sysroot crate version discrepancy object 0.39.1 vs 0.40.0 and other toolc
 ------------------------------------------------------------------------
 This index file itself is excluded from this embedded list and is hashed in the
 bundle root SHA256SUMS and in generated/bundles.lock.json.
-5a05c12458a90e092251918dacd83e8667d9974fc818ec06efe7c069bc1bf32c  ATTRIBUTION-aws-lc-extra-copyrights.txt
+9b15725c3bb046d2109610aef1458bb90db59e10100d26502f43bc3fb17e6fe4  ATTRIBUTION-aws-lc-extra-copyrights.txt
 f91dca40904210f4d1ab8b70b262357828b3b1724a6aa0b575b950b8d0b96a3c  ATTRIBUTION-eventsource-stream-0.2.3.txt
 d73f5d0bb22ac21cbeed793cb8c742b21f460c7564b3c9cd50f45b6c5864e63e  ATTRIBUTION-jitterentropy-source-copyrights.txt
-9d38be034fae426d47503a4f7995e14487834f8900c5556e6dca86ea8526eb12  ATTRIBUTION-node-napi-scope.txt
+8eed6b7b5d573dd7928dba3cf3c12735948ce04d77d12f3a574c57a92af339af  ATTRIBUTION-node-napi-scope.txt
 56ea6ada02445c1e5a3d1d26420b8d3f42003748502f5582bfb0ed14496af25d  ATTRIBUTION-nodejs-own-license.txt
 a23f3fa00101ff162d8c3b4c9d85256b138f2a74449e8c925685b87bef86d48d  ATTRIBUTION-rust-std-intree.txt
 cc5572077b3f1462e1c5b6b1cb5079184df6f268cfe38706e14dbb9c03c5627c  ATTRIBUTION-zmij-1.0.23.txt
@@ -445,6 +459,7 @@ e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8  CDLA-Permissiv
 7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785f1621  ISC-7abd9b6960dc.txt
 a9901f47a089da41e4690682d00ce4cedaa2baf41fedbe79beee366d43ac2461  LLVM-CREDITS-a9901f47a089.txt
 e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e  LLVM-exception-e34c58338bd8.txt
+000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824  MIT-000cbb5bea6f.txt
 025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112  MIT-025436edff4c.txt
 058f01fe181608d027fcde7e528fc03ea3cf90f30903c407644b0a9bbc54f500  MIT-058f01fe1816.txt
 07919255c7e04793d8ea760d6c2ce32d19f9ff02bdbdde3ce90b1e1880929a9b  MIT-07919255c7e0.txt
@@ -486,6 +501,7 @@ e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e  LLVM-exception
 592dc80f1a865d20d61a2006a2d29ce34a2bc28cd7e868ab300fdeed6da154ca  MIT-592dc80f1a86.txt
 5e05b024f653a5ce199e77cbbbd42fb5553562ec714b819421ed0c3e552a75d7  MIT-5e05b024f653.txt
 61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf  MIT-61d383b05b87.txt
+62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3  MIT-62065228e42c.txt
 6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb  MIT-6485b8ed310d.txt
 65fdb6c76cd61612070c066eec9ecdb30ee74fb27859d0d9af58b9f499fd0c3e  MIT-65fdb6c76cd6.txt
 6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd  MIT-6652c868f35d.txt
@@ -511,6 +527,7 @@ e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e  LLVM-exception
 8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18  MIT-8ce0830173fd.txt
 8dcec5569a9be5b0e086c80faed6f1aefa670af0ec29cecc2f714303096887e0  MIT-8dcec5569a9b.txt
 9117d922e667125508dde62b02c1f57ed22f5ad21eb536aa2e2d99e1c796e639  MIT-9117d922e667.txt
+91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69  MIT-91e934255ba3.txt
 946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831  MIT-946c9835d803.txt
 98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01  MIT-98181e7249d0.txt
 9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2  MIT-9df9ba60a11a.txt
@@ -528,8 +545,10 @@ b68ad1a3367b825447089e1f8d6829b97f47a89eb78d2f4ebaef4672f5606186  MIT-b68ad1a336
 b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0  MIT-b8c6939380a4.txt
 c09aae9d3c77b531f56351a9947bc7446511d6b025b3255312d3e3442a9a7583  MIT-c09aae9d3c77.txt
 c10c1f27337546471e5f7e4e97fdd398b35b9d4e126115dcd22de8d8e65abf6f  MIT-c10c1f273375.txt
+c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383  MIT-c2cfccb812fe.txt
 c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3  MIT-c77a4cf9da72.txt
 c816a0749cdc6bf062a5111c159723de51b2bfac66a1dac2655abd9e6b1583eb  MIT-c816a0749cdc.txt
+ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b  MIT-ce7bc3499fee.txt
 d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963  MIT-d2e7ec5355c9.txt
 d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745  MIT-d30047bca3b5.txt
 d5c22aa3118d240e877ad41c5d9fa232f9c77d757d4aac0c2f943afc0a95e0ef  MIT-d5c22aa3118d.txt

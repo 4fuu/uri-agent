@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isMainThread } from 'node:worker_threads';
 
@@ -108,7 +109,10 @@ interface NativeSessionHandle {
   dispose(): void;
 }
 
-const native = isMainThread ? createRequire(import.meta.url)('./uat.node') as {
+const addon = existsSync(new URL('./uat.node', import.meta.url))
+  ? './uat.node'
+  : `./${process.platform}-${process.arch}/uat.node`;
+const native = isMainThread ? createRequire(import.meta.url)(addon) as {
   start(model: string, endpoint: string, key: string, cwd: string, data: string,
         prompt: string, read: boolean): Pick<Turn, 'result' | 'cancel'>;
   openSession(model: string, endpoint: string, key: string, cwd: string, data: string,

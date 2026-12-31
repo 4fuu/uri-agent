@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { openSession } from '@uat/node';
+import { openSession } from 'uat-sdk';
 
 for (const name of ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'NODE_PATH', 'NODE_OPTIONS']) {
   assert.equal(process.env[name], undefined);
 }
-const dist = dirname(fileURLToPath(import.meta.resolve('@uat/node')));
-assert.ok(dist.includes('/node_modules/@uat/node/dist'));
-assert.ok(readFileSync('/proc/self/maps', 'utf8').split('\n').some(
+const entry = dirname(fileURLToPath(import.meta.resolve('uat-sdk')));
+assert.ok(entry.endsWith(join('node_modules', 'uat-sdk', 'dist')));
+const dist = dirname(Object.keys(createRequire(import.meta.url).cache).find(file => file.endsWith('uat.node')));
+assert.ok(dist === entry || dist === join(entry, `${process.platform}-${process.arch}`));
+if (process.platform === 'linux') assert.ok(readFileSync('/proc/self/maps', 'utf8').split('\n').some(
   line => line.endsWith(` ${join(dist, 'libuat_ffi.so')}`)), 'library mapped from installed sibling');
 const root = mkdtempSync(join(tmpdir(), 'uat-installed-loader-'));
 mkdirSync(join(root, 'work'));
@@ -20,12 +23,12 @@ try {
     cwd: join(root, 'work'), data: join(root, 'private'),
   });
   try {
-    const children = readFileSync(`/proc/self/task/${process.pid}/children`, 'utf8').trim().split(/\s+/).filter(Boolean);
-    const executables = children.map(pid => readlinkSync(`/proc/${pid}/exe`));
-    assert.ok(executables.includes(join(dist, 'uat-worker')), 'worker spawned from installed sibling');
-    console.log(JSON.stringify({ addon: join(dist, 'uat.node'), library: join(dist, 'libuat_ffi.so'),
-      worker: join(dist, 'uat-worker'), sessionIdPresent: session.id.length > 0,
-      loaderEnvironmentUnset: true }));
+    assert.ok(session.id.length > 0);
+    if (process.platform === 'linux') {
+      const children = readFileSync(`/proc/self/task/${process.pid}/children`, 'utf8').trim().split(/\s+/).filter(Boolean);
+      const executables = children.map(pid => readlinkSync(`/proc/${pid}/exe`));
+      assert.ok(executables.includes(join(dist, 'uat-worker')), 'worker spawned from installed sibling');
+    }
   } finally {
     assert.deepEqual(await session.close(), { status: 'closed' });
   }

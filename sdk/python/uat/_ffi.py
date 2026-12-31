@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 import threading
 from enum import IntEnum
 from pathlib import Path
@@ -64,7 +65,9 @@ def load() -> ctypes.CDLL:
         path = (
             Path(override).resolve()
             if override
-            else Path(__file__).resolve().with_name("libuat_ffi.so")
+            else Path(__file__).resolve().with_name(
+                {"win32": "uat_ffi.dll", "darwin": "libuat_ffi.dylib"}.get(sys.platform, "libuat_ffi.so")
+            )
         )
         lib = ctypes.CDLL(str(path))
         lib.uat_v1_start.argtypes = [

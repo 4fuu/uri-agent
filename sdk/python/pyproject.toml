@@ -4,16 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "uat-sdk"
-version = "2026.1231.0"
-description = "UAT Python SDK for Linux x86_64"
+version = "2027.101.0"
+description = "Async Python bindings for UAT on Linux, macOS and Windows"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE", "third-party-licenses/*"]
 classifiers = [
   "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: Microsoft :: Windows",
   "Programming Language :: Python :: 3",
 ]
+
+[project.urls]
+Repository = "https://github.com/4fuu/uri-agent"
 
 [tool.hatch.build]
 reproducible = true

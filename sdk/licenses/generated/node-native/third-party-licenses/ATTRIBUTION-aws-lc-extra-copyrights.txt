@@ -1,12 +1,23 @@
-Additional non-umbrella copyright lines from x86_64 AWS-LC assembly/crypto source headers in hash-pinned aws-lc-sys crate (mlkem-native exact year line, HRSS authors, Brian Smith, Amazon, OpenSSL source headers) not already reproduced verbatim in top LICENSE blocks. Provenance member paths in aws-lc-sys-0.45.0 crate:
+Additional copyright lines from x86_64 and AArch64 AWS-LC source headers. Representative paths in the hash-pinned crate:
 - aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/bn/montgomery_inv.c
 - aws-lc-sys-0.45.0/aws-lc/crypto/hrss/asm/poly_rq_mul.S
 - aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/curve25519/bignum_add_p25519.S
 - aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/mlkem/mlkem_basemul_k2.S
 - aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/sha3/sha3_keccak_f1600.S
+- aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/ml_dsa/mldsa/native/aarch64/src/mldsa_intt_aarch64_asm.S
+- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/arm/sha3/sha3_keccak2_f1600.S
+- aws-lc-sys-0.45.0/aws-lc/generated-src/ios-aarch64/crypto/fipsmodule/sha256-armv8.S
 
 Copyright 2016 Brian Smith.
 Copyright (c) 2017, the HRSS authors.
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 Copyright (c) 2024 The mlkem-native project authors
 Copyright (c) 2017-2024 The OpenSSL Project Authors
+Copyright (c) 2022 Arm Limited
+Copyright (c) 2022 Hanno Becker
+Copyright (c) 2023 Amin Abdulrahman, Matthias Kannwischer
+Copyright (c) The mlkem-native project authors
+Copyright (c) The mldsa-native project authors
+Copyright (c) 2021-2022 Arm Limited
+Copyright (c) 2022 Matthias Kannwischer
+Copyright 2014-2020 The OpenSSL Project Authors. All Rights Reserved.

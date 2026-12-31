@@ -16,7 +16,7 @@ typedef struct {
     uint32_t tools;
 } uat_v1_options;
 
-/* Linux experiment. Install the matching uat-worker beside the library.
+/* Install the matching uat-worker beside the library.
    Copies nonempty UTF-8 inputs. Use a dedicated private data
    directory: core may chmod it to 0700 and writes sessions.key and sessions.db.
    Output slots may be uninitialized. Keep them disjoint from all inputs. */

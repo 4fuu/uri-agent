@@ -6,6 +6,7 @@ Uses the checkout's loopback provider fixture, never its uat package or Cargo.
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
@@ -22,8 +23,9 @@ async def main() -> None:
     if os.environ.get("UAT_FFI_LIBRARY"):
         raise RuntimeError("Unset UAT_FFI_LIBRARY to test installed library resolution")
     library = uat._ffi.load()
-    assert Path(library._name) == package / "libuat_ffi.so"
-    assert (package / "uat-worker").stat().st_mode & 0o111
+    assert Path(library._name).parent == package
+    worker = package / ("uat-worker.exe" if os.name == "nt" else "uat-worker")
+    assert worker.is_file() and os.access(worker, os.X_OK)
     sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
     from fixture import FixtureServer, Scenario, worker_child_pids
 
@@ -73,7 +75,7 @@ async def main() -> None:
             assert worker_child_pids() == before, "worker not reaped"
             scenario.check()
             assert len(scenario.requests) == 5
-            with sqlite3.connect(f"file:{data}/sessions.db?mode=ro", uri=True) as db:
+            with closing(sqlite3.connect((data / "sessions.db").as_uri() + "?mode=ro", uri=True)) as db:
                 assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
                 finished = db.execute("SELECT count(*) FROM events WHERE kind='turn_finished'").fetchone()[0]
                 assert finished == 3

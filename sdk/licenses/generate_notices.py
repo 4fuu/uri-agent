@@ -319,6 +319,9 @@ def render_block(block: dict[str, Any], manifest: dict[str, Any], resolver: Sour
 def render_document(doc: dict[str, Any], manifest: dict[str, Any], resolver: SourceResolver) -> bytes:
     if doc["kind"] == "verbatim":
         data = resolver.member_bytes(doc["source"], doc.get("member"), doc["sha256"])
+        for origin in doc.get("provenance", []):
+            if resolver.member_bytes(origin["source"], origin["member"], origin["sha256"]) != data:
+                raise SourceError(f"Deduplicated license differs for {origin['source']}")
     elif doc["kind"] == "composed":
         parts = [render_block(b, manifest, resolver) for b in doc["blocks"]]
         data = b"\n".join(parts)
@@ -430,14 +433,16 @@ def render_index(
         w("")
 
     sec("TOOLCHAIN VERSION, TARGET, AND BUILD BASELINE")
-    w(f"Base commit: {base['base_commit']}")
+    w("Linker, symbol and ELF observations refer only to the historical Linux build.")
+    w(f"Linux base commit: {base['base_commit']}")
     w(f"ELF/map audit capture ID: {base['elf_audit_capture_id']}")
     w("Graph-reverified capture IDs: " + ", ".join(base["graph_reverified_capture_ids"]))
-    w(f"Target triple: {base['target']}")
+    w("Distribution bundles cover the union of target normal dependencies excluding proc macros.")
+    for target, graph in base["targets"].items():
+        w(f"{target}: {graph['count']} registry crates, set SHA-256: {graph['sha256']}")
     w(f"rustc version: {base['rustc_version']} (commit {base['rustc_commit']}, LLVM {base['llvm_version']})")
-    w(f"Audited target normal non-proc-macro registry crate count: {base['target_candidate_count']}")
-    w(f"Audited target candidate set SHA-256: {base['target_candidate_set_sha256']}")
-    w(f"Seeded sdk/uat-ffi/Cargo.lock SHA-256: {base['seeded_lockfile_sha256']}")
+    w(f"Union: {base['target_candidate_count']} registry crates, set SHA-256: {base['target_candidate_set_sha256']}")
+    w(f"sdk/uat-ffi/Cargo.lock SHA-256: {base['seeded_lockfile_sha256']}")
     w("Toolchain pins:")
     for tp in manifest["toolchain_pins"]:
         w(f"  {tp['relpath']} sha256={tp['sha256']} ({tp['note']})")
@@ -486,6 +491,22 @@ def build_all_bundles(
     manifest_bytes: bytes,
     resolver: SourceResolver,
 ) -> dict[str, dict[str, bytes]]:
+    base = manifest["baseline"]
+    crates = set(manifest["crates"])
+    union = set()
+    for target, graph in base["targets"].items():
+        candidates = crates.difference(graph["excluded_from_union"])
+        digest = sha256_hex(("\n".join(sorted(candidates)) + "\n").encode())
+        if len(candidates) != graph["count"] or digest != graph["sha256"]:
+            raise SourceError(f"Target crate set mismatch for {target}")
+        union.update(candidates)
+    digest = sha256_hex(("\n".join(sorted(union)) + "\n").encode())
+    if union != crates or len(union) != base["target_candidate_count"] or digest != base["target_candidate_set_sha256"]:
+        raise SourceError("Target crate union mismatch")
+    for name in ("worker-and-client", "node-native"):
+        if set(manifest["bundles"][name]["crates"]) != union:
+            raise SourceError(f"Incomplete target crate coverage for {name}")
+
     doc_cache: dict[str, bytes] = {}
     for did, doc in sorted(manifest["documents"].items()):
         doc_cache[did] = render_document(doc, manifest, resolver)
@@ -589,6 +610,12 @@ def lock_markers_for_bundle(bname: str) -> list[str]:
         "2003-2019 University of Illinois at Urbana-Champaign",
         "2019 The Crossbeam Project Developers",
         "Copyright 2013-2014 RAD Game Tools and Valve Software",
+        "Copyright (c) 2012-2013 Mozilla Foundation",
+        "Copyright (c) 2015 Steven Fackler",
+        "Copyright (c) 2024 Mullvad VPN AB",
+        "Copyright (c) 2015-2018 The winapi-rs Developers",
+        "Copyright (c) Microsoft Corporation.",
+        "Copyright (c) 2022 Hanno Becker",
         "Julian Popescu",
         "SQLite",
     ]
@@ -634,7 +661,7 @@ def diff_outputs(out_dir: Path, bundles_files: dict[str, dict[str, bytes]], lock
         for rel in bundles_files[bname]:
             expected_rel_paths.add(f"{bname}/{rel}")
     actual_rel_paths = {
-        str(p.relative_to(out_dir)) for p in out_dir.rglob("*") if p.is_file()
+        p.relative_to(out_dir).as_posix() for p in out_dir.rglob("*") if p.is_file()
     } if out_dir.exists() else set()
     for extra in sorted(actual_rel_paths - expected_rel_paths):
         problems.append(f"Unexpected extra file in output dir: {extra}")

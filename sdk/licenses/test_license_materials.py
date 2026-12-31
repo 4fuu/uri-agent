@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent.parent
@@ -298,6 +299,13 @@ class OfflineBundleTests(unittest.TestCase):
             write_tar(ctar, {"uat-sdk-0.0.0/" + k: v for k, v in make_c_tree_entries().items()})
             self.assertTrue(vs.verify_path(ctar, kind="c-archive")["ok"])
 
+            win = make_c_tree_entries()
+            win["bin/uat_ffi.dll"] = win.pop("lib/libuat_ffi.so")
+            win["bin/uat-worker.exe"] = (win.pop("lib/uat-worker")[0], 0o644)
+            archive = t / "windows.zip"
+            write_zip(archive, win)
+            self.assertTrue(vs.verify_path(archive)["ok"])
+
     def test_04_omitting_each_unique_notice_content_fails(self):
         # Strong sweep: for EVERY distinct required license/notice content hash, remove every file carrying
         # that hash AND remove their License-File lines so metadata remains self-consistent. Must fail.
@@ -417,7 +425,7 @@ class OfflineBundleTests(unittest.TestCase):
         # uat.node without libuat_ffi.so beside it
         e = make_npm_tree_entries()
         del e["dist/libuat_ffi.so"]
-        self.assertFail(e, "npm-tree", expect_substr="libuat_ffi.so missing beside uat.node")
+        self.assertFail(e, "npm-tree", expect_substr="Native library missing beside uat.node")
 
         # uat-worker exposed as public npm bin
         e = make_npm_tree_entries()
@@ -436,6 +444,32 @@ class OfflineBundleTests(unittest.TestCase):
 
         # auto bundle on client-only package with no worker -> rejects because worker hashes absent
         self.assertFail(make_python_tree_entries("client-only", with_worker=False), "python-tree", bundle="auto")
+
+    def test_07b_platform_pairs_are_local_to_each_addon(self):
+        e = make_npm_tree_entries()
+        for platform, lib, worker, mode in (
+            ("darwin-arm64", "libuat_ffi.dylib", "uat-worker", 0o755),
+            ("win32-x64", "uat_ffi.dll", "uat-worker.exe", 0o644),
+        ):
+            d = f"dist/{platform}"
+            put(e, f"{d}/uat.node", b"addon")
+            put(e, f"{d}/{lib}", b"client")
+            self.assertFail(e, "npm-tree", expect_substr=f"{worker} missing beside {lib}")
+            put(e, f"{d}/{worker}", b"worker", mode)
+            self.assertOk(e, "npm-tree")
+            broken = e.copy()
+            del broken[f"{d}/{lib}"]
+            self.assertFail(broken, "npm-tree", expect_substr=f"missing beside uat.node at {d}")
+            del broken[f"{d}/uat.node"]
+            self.assertFail(broken, "npm-tree", expect_substr="no matching client")
+
+        put(e, "dist/darwin-arm64/uat-worker", b"worker", 0o644)
+        self.assertFail(e, "npm-tree", expect_substr="not executable")
+        with patch.object(vs.os, "name", "nt"):
+            tree = vs.verify_entries(e, "npm-tree", "auto", MANIFEST, LOCK, ROOT, False, False, True)
+            self.assertTrue(tree["ok"], tree["errors"])
+            archive = {"package/" + k: v for k, v in e.items()}
+            self.assertFail(archive, "npm-tarball", expect_substr="not executable")
 
     def test_08_python_metadata_and_pyproject_negatives(self):
         # Missing one License-File line while file remains in wheel

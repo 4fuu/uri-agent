@@ -45,16 +45,21 @@ home.mkdir()
 env = {"PATH": os.environ["PATH"], "HOME": str(home),
        "npm_config_cache": str(args.output / "empty-npm-cache"),
        "npm_config_registry": "http://127.0.0.1:9", "LC_ALL": "C"}
+if os.name == 'nt':
+    env.update({key: os.environ[key] for key in ('SystemRoot', 'TEMP', 'TMP', 'ComSpec', 'PATHEXT')})
+    env['USERPROFILE'] = str(home)
 
 
 def run(command):
+    if command[0] == 'npm':
+        command[0] = shutil.which('npm')
     print("+", " ".join(map(str, command)), flush=True)
     subprocess.run(list(map(str, command)), cwd=args.output, env=env, check=True)
 
 
 run(["npm", "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
      "--maxsockets=1", args.tarball])
-installed = args.output / "node_modules/@uat/node"
+installed = args.output / "node_modules/uat-sdk"
 assert installed.is_dir() and not installed.is_symlink()
 assert (args.output / "package-lock.json").is_file()
 run(["npm", "ls", "--all", "--offline"])

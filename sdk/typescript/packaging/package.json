@@ -1,8 +1,8 @@
 {
-  "name": "@uat/node",
-  "version": "2026.1231.0",
-  "description": "UAT Node.js SDK for Linux x86_64 glibc 2.39+",
-  "private": true,
+  "name": "uat-sdk",
+  "version": "2027.101.0",
+  "description": "UAT SDK for Node.js and TypeScript on Linux, macOS and Windows",
+  "repository": { "type": "git", "url": "git+https://github.com/4fuu/uri-agent.git", "directory": "sdk/typescript" },
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "exports": {
@@ -13,14 +13,7 @@
   },
   "types": "./dist/index.d.ts",
   "engines": { "node": ">=26.15.1 <27" },
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "libc": ["glibc"],
-  "files": ["dist", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_LICENSES"],
-  "uat": {
-    "target": "x86_64-unknown-linux-gnu",
-    "glibcMinimum": "2.39",
-    "testedNode": "26.15.1",
-    "distribution": "tarball-only"
-  }
+  "os": ["linux", "darwin", "win32"],
+  "cpu": ["x64", "arm64"],
+  "files": ["dist", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_LICENSES"]
 }

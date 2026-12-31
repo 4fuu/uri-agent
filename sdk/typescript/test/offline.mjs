@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { startTurn } from '@uat/node';
+import { startTurn } from 'uat-sdk';
 
 async function fixture(t, respond) {
   const root = mkdtempSync(join(tmpdir(), 'uat-node-'));
@@ -140,7 +140,7 @@ test('invalid inputs and a provider failure stay distinct from cancellation', as
 test('abandoning the entire JS turn still finishes the native work', async t => {
   const options = await fixture(t, (_, res) => reply(res, { content: 'finished' }));
   await promisify(execFile)(process.execPath, ['--expose-gc', '--input-type=module', '-e', `
-    import { startTurn } from '@uat/node';
+    import { startTurn } from 'uat-sdk';
     startTurn(JSON.parse(process.argv[1]));
     global.gc();
   `, JSON.stringify(options)], { timeout: 10000 });

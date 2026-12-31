@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { SessionOpenError, openSession } from '@uat/node';
+import { SessionOpenError, openSession } from 'uat-sdk';
 
 async function fixture(t, respond) {
   const root = mkdtempSync(join(tmpdir(), 'uat-node-session-'));

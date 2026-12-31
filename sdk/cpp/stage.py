@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Stage existing Linux x86_64 SDK binaries and create a deterministic archive."""
+"""Stage native SDK binaries and create a deterministic archive."""
 
 import argparse
 import gzip
 import hashlib
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -38,10 +39,21 @@ def stage(build_dir, output, version, epoch):
         raise ValueError("Version must contain only ASCII letters, numbers, dots, underscores or hyphens")
     if epoch < 0 or epoch > 0xFFFFFFFF:
         raise ValueError("Epoch must fit an unsigned 32-bit timestamp")
-    library, worker = build_dir / "libuat_ffi.so", build_dir / "uat-worker"
-    check_elf(library, {3})
-    check_elf(worker, {2, 3})
-    name = f"libuat-sdk-cpp-{version}-linux-x86_64-gnu"
+    host = platform.system(), platform.machine()
+    if host == ("Windows", "AMD64"):
+        target = "windows-x86_64-msvc"
+        binaries = ["uat_ffi.dll", "uat-worker.exe", "uat_ffi.dll.lib"]
+    elif host == ("Darwin", "arm64"):
+        target = "macos-arm64"
+        binaries = ["libuat_ffi.dylib", "uat-worker"]
+    elif host == ("Linux", "x86_64"):
+        target = "linux-x86_64-gnu"
+        binaries = ["libuat_ffi.so", "uat-worker"]
+        check_elf(build_dir / binaries[0], {3})
+        check_elf(build_dir / binaries[1], {2, 3})
+    else:
+        raise ValueError(f"Unsupported SDK build host: {host}")
+    name = f"libuat-sdk-cpp-{version}-{target}"
     output.mkdir(parents=True, exist_ok=True)
     destinations = [output / name, output / f"{name}.tar.gz", output / f"{name}.tar.gz.sha256"]
     if any(p.exists() or p.is_symlink() for p in destinations):
@@ -52,8 +64,7 @@ def stage(build_dir, output, version, epoch):
         files = {
             "include/uat.h": SDK / "uat-ffi/include/uat.h",
             "include/uat/uat.hpp": CPP / "include/uat/uat.hpp",
-            "lib/libuat_ffi.so": library,
-            "lib/uat-worker": worker,
+            **{f"lib/{binary}": build_dir / binary for binary in binaries},
             "INSTALL.md": CPP / "INSTALL.md",
         }
         notices = SDK / "licenses/generated/worker-and-client"
@@ -70,7 +81,7 @@ def stage(build_dir, output, version, epoch):
             destination.chmod(0o755 if relative.startswith("lib/") else 0o644)
         sums = "".join(f"{hashlib.sha256((prefix / rel).read_bytes()).hexdigest()}  {rel}\n"
                        for rel in sorted(files))
-        (prefix / "SHA256SUMS").write_text(sums, encoding="utf-8")
+        (prefix / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
         (prefix / "SHA256SUMS").chmod(0o644)
         for directory in [prefix, *(p for p in prefix.rglob("*") if p.is_dir())]:
             directory.chmod(0o755)
@@ -79,7 +90,7 @@ def stage(build_dir, output, version, epoch):
         with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as gz:
             with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar:
                 for path in [prefix, *sorted(prefix.rglob("*"))]:
-                    info = tar.gettarinfo(str(path), arcname=str(path.relative_to(root)))
+                    info = tar.gettarinfo(str(path), arcname=path.relative_to(root).as_posix())
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
                     info.mtime = epoch

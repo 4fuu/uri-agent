@@ -15,6 +15,9 @@ from typing import Any, Callable, List, Optional
 
 
 def worker_child_pids() -> List[int]:
+    if sys.platform != "linux":
+        import psutil
+        return sorted(p.pid for p in psutil.Process().children() if p.name() in {"uat-worker", "uat-worker.exe"})
     pids: List[int] = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():

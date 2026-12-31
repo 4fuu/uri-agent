@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and npm-pack a private Linux x86_64 Node candidate from current SDK sources."""
+"""Build and test the Node SDK for the current host."""
 
 import argparse
 import hashlib
@@ -21,6 +21,8 @@ def sha256(path: Path) -> str:
 
 
 def run(args, cwd, **kwargs):
+    if args[0] == "npm":
+        args[0] = shutil.which("npm")
     print("+", " ".join(map(str, args)), flush=True)
     return subprocess.run(list(map(str, args)), cwd=cwd, check=True, **kwargs)
 
@@ -43,8 +45,12 @@ def main():
         value = getattr(args, field)
         if value is not None:
             setattr(args, field, value.resolve())
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise SystemExit("This candidate is Linux x86_64 only")
+    host = platform.system(), platform.machine()
+    library, worker = {
+        ("Linux", "x86_64"): ("libuat_ffi.so", "uat-worker"),
+        ("Darwin", "arm64"): ("libuat_ffi.dylib", "uat-worker"),
+        ("Windows", "AMD64"): ("uat_ffi.dll", "uat-worker.exe"),
+    }[host]
 
     node = shutil.which("node")
     if node is None:
@@ -70,7 +76,7 @@ def main():
             raise SystemExit(f"Missing SDK source input: {args.source / name}")
     if not (args.ffi_include / "uat.h").is_file():
         raise SystemExit(f"Missing FFI header: {args.ffi_include / 'uat.h'}")
-    for name in ("libuat_ffi.so", "uat-worker"):
+    for name in (library, worker):
         if not (args.native_dir / name).is_file():
             raise SystemExit(f"Missing native input: {args.native_dir / name}")
     verifier = args.licenses / "verify_sdk_licenses.py"
@@ -88,8 +94,8 @@ def main():
         pin_lines.append(f"{sha256(args.source / name)}  sdk/typescript/{name}\n")
     for label, path in (
         ("sdk/uat-ffi/include/uat.h", args.ffi_include / "uat.h"),
-        ("native/libuat_ffi.so", args.native_dir / "libuat_ffi.so"),
-        ("native/uat-worker", args.native_dir / "uat-worker"),
+        (f"native/{library}", args.native_dir / library),
+        (f"native/{worker}", args.native_dir / worker),
         ("sdk/licenses/manifest.json", args.licenses / "manifest.json"),
         ("sdk/licenses/generated/bundles.lock.json", args.licenses / "generated/bundles.lock.json"),
         ("sdk/licenses/verify_sdk_licenses.py", verifier),
@@ -109,21 +115,31 @@ def main():
     dist.mkdir(parents=True)
     for name in ("index.js", "index.d.ts"):
         shutil.copyfile(source / "dist" / name, dist / name)
-    for name in ("libuat_ffi.so", "uat-worker"):
+    for name in (library, worker):
         shutil.copyfile(args.native_dir / name, dist / name)
         (dist / name).chmod(0o755)
-    # Link against the staged sibling only; never embed an absolute library path.
-    run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-         "-shared", "-fPIC", "-pthread", "-DNAPI_VERSION=8",
-         f"-I{headers}", f"-I{source / 'node_modules/node-addon-api'}",
-         f"-I{args.ffi_include}", "binding.cc", f"-L{dist}",
-         "-Wl,--enable-new-dtags,-rpath,$ORIGIN", "-Wl,-z,origin", "-Wl,-z,nodelete",
-         "-Wl,-z,now", "-luat_ffi", "-o", dist / "uat.node"], source)
+    includes = [headers, source / 'node_modules/node-addon-api', args.ffi_include]
+    if os.name == 'nt':
+        run(['cl', '/nologo', '/std:c++17', '/EHsc', '/MD', '/O2', '/LD', '/DNAPI_VERSION=8',
+             '/DNOMINMAX', *(f'/I{p}' for p in includes), 'binding.cc', '/link',
+             headers.parent.parent / 'node.lib', args.native_dir / 'uat_ffi.dll.lib',
+             f'/OUT:{dist / "uat.node"}'], source)
+    else:
+        flags = (['-bundle', '-undefined', 'dynamic_lookup', '-Wl,-rpath,@loader_path']
+                 if sys.platform == 'darwin' else
+                 ['-shared', '-Wl,--enable-new-dtags,-rpath,$ORIGIN', '-Wl,-z,origin',
+                  '-Wl,-z,nodelete', '-Wl,-z,now'])
+        run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+             '-fPIC', '-pthread', '-DNAPI_VERSION=8', *(f'-I{p}' for p in includes),
+             'binding.cc', f'-L{dist}', *flags, '-luat_ffi', '-o', dist / 'uat.node'], source)
     (dist / "uat.node").chmod(0o755)
 
     shutil.copyfile(HERE / "package.json", package / "package.json")
     shutil.copyfile(HERE / "PACKAGE-README.md", package / "README.md")
-    run(["sha256sum", "--check", "SHA256SUMS"], bundle)
+    for line in (bundle / 'SHA256SUMS').read_text().splitlines():
+        digest, name = line.split('  ', 1)
+        if sha256(bundle / name) != digest:
+            raise SystemExit(f'Notice mismatch: {name}')
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copyfile(bundle / name, package / name)
     shutil.copytree(bundle / "third-party-licenses", package / "THIRD_PARTY_LICENSES")

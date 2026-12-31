@@ -1,17 +1,21 @@
 mod protocol;
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod transport;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod transport;
 
 use protocol::*;
-use std::ffi::{CStr, CString, OsStr, c_char};
-use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt};
+use std::ffi::{CStr, CString, c_char};
+use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use transport::{Child, Socket};
 
 const OK: i32 = 0;
 const INVALID: i32 = 1;
@@ -52,7 +56,7 @@ struct State {
 
 pub struct Turn {
     child: Mutex<Option<Child>>,
-    socket: UnixStream,
+    socket: Socket,
     session_id: CString,
     state: Mutex<State>,
     cancelled: AtomicBool,
@@ -66,8 +70,22 @@ struct Reader<'a> {
 
 impl Read for Reader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.session
-            .transfer(&mut self.deadline, || (&self.session.socket).read(bytes))
+        self.session.socket.read(bytes, || {
+            if self.deadline.is_none() && self.session.cancelled.load(Ordering::Acquire) {
+                self.deadline = Some(Instant::now() + GRACE);
+            }
+            remaining(self.deadline)
+        })
+    }
+}
+
+fn remaining(deadline: Option<Instant>) -> io::Result<Duration> {
+    match deadline {
+        Some(end) => end
+            .checked_duration_since(Instant::now())
+            .map(|left| left.min(TICK))
+            .ok_or(io::ErrorKind::TimedOut.into()),
+        None => Ok(TICK),
     }
 }
 
@@ -91,11 +109,13 @@ fn exited(child: &mut Child, deadline: Instant) -> io::Result<bool> {
 
 impl Turn {
     fn terminate(&self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        #[cfg(unix)]
+        let _ = self.socket.0.shutdown(std::net::Shutdown::Both);
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             if exited(&mut child, Instant::now() + Duration::from_secs(1)).is_err() {
-                // SIGKILL cannot wake uninterruptible kernel I/O. Never block the host on it.
+                // Only Unix needs to reap a child after the host stops waiting.
+                #[cfg(unix)]
                 let _ = std::thread::Builder::new().spawn(move || {
                     let _ = child.wait();
                 });
@@ -104,57 +124,8 @@ impl Turn {
     }
 
     fn start(request: Request) -> io::Result<Self> {
-        static ANCHOR: u8 = 0;
-        let mut info = std::mem::MaybeUninit::uninit();
-        // Resolve our own image, never the host executable, cwd or PATH.
-        let name = unsafe {
-            if libc::dladdr(ptr::addr_of!(ANCHOR).cast(), info.as_mut_ptr()) == 0 {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            let name = info.assume_init().dli_fname;
-            if name.is_null() {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            CStr::from_ptr(name)
-        };
-        let library = Path::new(OsStr::from_bytes(name.to_bytes()));
-        if !library.is_absolute() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let worker = library.canonicalize()?.with_file_name("uat-worker");
-        let (socket, peer) = UnixStream::pair()?;
-        socket.set_read_timeout(Some(TICK))?;
-        socket.set_write_timeout(Some(TICK))?;
-        let mut command = Command::new(worker);
-        command
-            .env_clear()
-            .stdin(OwnedFd::from(peer))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0);
-        for key in ["HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        // Only async-signal-safe operations are allowed between fork and exec.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::syscall(
-                    libc::SYS_close_range,
-                    3u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         let bytes = encode(&request)?;
-        let child = command.spawn()?;
-        drop(command);
+        let (child, socket) = transport::spawn()?;
         let mut turn = Turn {
             child: Mutex::new(Some(child)),
             socket,
@@ -163,17 +134,17 @@ impl Turn {
             cancelled: AtomicBool::new(false),
             answer: OnceLock::new(),
         };
-        let deadline = Some(Instant::now() + GRACE);
+        let deadline = Instant::now() + GRACE;
         let mut input = Reader {
             session: &turn,
-            deadline,
+            deadline: Some(deadline),
         };
         let mut hello = [0; HELLO.len()];
         input.read_exact(&mut hello)?;
         if hello != HELLO {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        turn.send(&bytes, deadline)?;
+        turn.socket.send(bytes, deadline)?;
         let Reply::Ready(id) = decode(input)? else {
             return Err(io::ErrorKind::InvalidData.into());
         };
@@ -182,43 +153,6 @@ impl Turn {
         }
         turn.session_id = CString::new(id)?;
         Ok(turn)
-    }
-
-    fn send(&self, mut bytes: &[u8], mut deadline: Option<Instant>) -> io::Result<()> {
-        while !bytes.is_empty() {
-            let n = self.transfer(&mut deadline, || (&self.socket).write(bytes))?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            bytes = &bytes[n..];
-        }
-        Ok(())
-    }
-
-    fn transfer(
-        &self,
-        deadline: &mut Option<Instant>,
-        mut op: impl FnMut() -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        loop {
-            if deadline.is_none() && self.cancelled.load(Ordering::Acquire) {
-                *deadline = Some(Instant::now() + GRACE);
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                self.terminate();
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            match op() {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) => {}
-                result => return result,
-            }
-        }
     }
 
     fn submit(&self, prompt: String) -> Result<u64, i32> {
@@ -232,7 +166,7 @@ impl Turn {
         let id = state.id.checked_add(1).ok_or(FAILED)?;
         let bytes = encode(&Control::Submit { id, prompt }).map_err(|_| INVALID)?;
         self.cancelled.store(false, Ordering::Release);
-        if self.send(&bytes, Some(Instant::now() + GRACE)).is_err() {
+        if self.socket.send(bytes, Instant::now() + GRACE).is_err() {
             state.broken = true;
             self.terminate();
             return Err(UNKNOWN);
@@ -249,8 +183,8 @@ impl Turn {
         }
         if !self.cancelled.swap(true, Ordering::AcqRel) {
             let bytes = encode(&Control::Cancel(id)).map_err(|_| FAILED)?;
-            if (&self.socket).write_all(&bytes).is_err() {
-                let _ = self.socket.shutdown(std::net::Shutdown::Both);
+            if self.socket.send(bytes, Instant::now() + TICK).is_err() {
+                self.terminate();
             }
         }
         Ok(())
@@ -295,11 +229,9 @@ impl Turn {
         if state.broken {
             return Err(UNKNOWN);
         }
-        self.send(
-            &encode(&Control::Close).map_err(|_| FAILED)?,
-            Some(deadline),
-        )
-        .map_err(|_| UNKNOWN)?;
+        self.socket
+            .send(encode(&Control::Close).map_err(|_| FAILED)?, deadline)
+            .map_err(|_| UNKNOWN)?;
         let outcome = if state.active {
             self.receive(state.id, Some(deadline)).map(|_| ())
         } else {

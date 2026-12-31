@@ -30,7 +30,7 @@ npm run test:fault
 ## Sessions (`openSession`)
 
 ```ts
-import { openSession, SessionOpenError } from '@uat/node';
+import { openSession, SessionOpenError } from 'uat-sdk';
 
 const config = {
   model: process.env.MODEL!,
@@ -142,7 +142,7 @@ Completion records (`Completion`) and their `DeferredSlot` promise slots are all
 
 ### `worker_threads` Workers
 
-Both `openSession` and `startTurn` require the **Node.js main thread**. Importing `@uat/node` inside a `worker_threads` Worker does not load `uat.node` or `libuat_ffi.so`; calling either entry point inside a Worker throws synchronously with an error naming the main thread, creates no storage and makes no provider requests.
+Both `openSession` and `startTurn` require the **Node.js main thread**. Importing `uat-sdk` inside a `worker_threads` Worker does not load `uat.node` or `libuat_ffi.so`; calling either entry point inside a Worker throws synchronously with an error naming the main thread, creates no storage and makes no provider requests.
 
 Why this boundary is kept:
 

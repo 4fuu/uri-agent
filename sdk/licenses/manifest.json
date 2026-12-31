@@ -32,11 +32,65 @@
     },
     "rustc_commit": "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
     "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-    "sdk_uat_ffi_cargo_toml_sha256": "093d6371d3668cabbf0f3c5b18610341de1aa65d7722fe344065636b14b19184",
-    "seeded_lockfile_sha256": "f320b115a51297da92718b4f082c2e6ddd86202368fdcafe600a42490e628c1e",
-    "target": "x86_64-unknown-linux-gnu",
-    "target_candidate_count": 186,
-    "target_candidate_set_sha256": "04d8ace6c1270e3550087e0c102ff3a9160acc7a1d96310f319391b1bf6bc661"
+    "sdk_uat_ffi_cargo_toml_sha256": "fa60bc0085eb17c89d669d2a4b9830a7677d4bc11d030800caf82519784a7af8",
+    "seeded_lockfile_sha256": "da3a7e9cc5aa2a9e55a02863910468d47342fc1991f515473302c26c086ea4e9",
+    "target_candidate_count": 199,
+    "target_candidate_set_sha256": "ab4b4c5cd7e0de1401088d1a0f60a556334a9114bcd646949fce7ee4ec8b1843",
+    "targets": {
+      "aarch64-apple-darwin": {
+        "count": 189,
+        "excluded_from_union": [
+          "core_detect@1.0.0",
+          "multiversion@0.9.0",
+          "openssl-probe@0.2.1",
+          "rustls-native-certs@0.8.4",
+          "winapi@0.3.9",
+          "windows-link@0.2.1",
+          "windows-registry@0.6.1",
+          "windows-result@0.4.1",
+          "windows-strings@0.5.1",
+          "windows-sys@0.61.2"
+        ],
+        "sha256": "20be54c9271bdcf55a9e87af1c4a973080e4df6f8ad6a320ca5a839ea56e5045"
+      },
+      "x86_64-pc-windows-msvc": {
+        "count": 187,
+        "excluded_from_union": [
+          "core-foundation-sys@0.8.7",
+          "core-foundation@0.10.1",
+          "core-foundation@0.9.4",
+          "errno@0.3.14",
+          "iana-time-zone@0.1.65",
+          "openssl-probe@0.2.1",
+          "rustls-native-certs@0.8.4",
+          "security-framework-sys@2.17.0",
+          "security-framework@3.7.0",
+          "signal-hook-registry@1.4.8",
+          "system-configuration-sys@0.6.0",
+          "system-configuration@0.7.0"
+        ],
+        "sha256": "eea5e129043ee9eba313e331987d736b78ff62c766702fba62617ad2a10c178f"
+      },
+      "x86_64-unknown-linux-gnu": {
+        "count": 186,
+        "excluded_from_union": [
+          "core-foundation-sys@0.8.7",
+          "core-foundation@0.10.1",
+          "core-foundation@0.9.4",
+          "security-framework-sys@2.17.0",
+          "security-framework@3.7.0",
+          "system-configuration-sys@0.6.0",
+          "system-configuration@0.7.0",
+          "winapi@0.3.9",
+          "windows-link@0.2.1",
+          "windows-registry@0.6.1",
+          "windows-result@0.4.1",
+          "windows-strings@0.5.1",
+          "windows-sys@0.61.2"
+        ],
+        "sha256": "04d8ace6c1270e3550087e0c102ff3a9160acc7a1d96310f319391b1bf6bc661"
+      }
+    }
   },
   "bundles": {
     "client-only": {
@@ -94,7 +148,7 @@
           "title": "Client system dynamic libraries (not redistributed)"
         }
       ],
-      "purpose": "Attribution review of client libuat_ffi.so alone (5 linked registry crates plus linked sysroot libraries). NOT sufficient for shipping a working SDK package.",
+      "purpose": "Historical Linux client-only linker inspection. This subset cannot cover a distribution package.",
       "warning": "Client .so alone cannot execute turns: src/lib.rs spawns uat-worker beside the resolved .so via dladdr. verify_sdk_licenses.py rejects this bundle when uat-worker or uat.node is present. Use worker-and-client (Python/C) or node-native (Node) for redistributed SDKs."
     },
     "node-native": {
@@ -126,6 +180,9 @@
         "compression-codecs@0.4.43",
         "compression-core@0.4.33",
         "const-oid@0.10.2",
+        "core-foundation-sys@0.8.7",
+        "core-foundation@0.10.1",
+        "core-foundation@0.9.4",
         "core_detect@1.0.0",
         "cpufeatures@0.2.17",
         "cpufeatures@0.3.1",
@@ -232,6 +289,8 @@
         "rustls@0.23.45",
         "schemars@1.2.2",
         "scopeguard@1.2.0",
+        "security-framework-sys@2.17.0",
+        "security-framework@3.7.0",
         "serde@1.0.229",
         "serde_core@1.0.229",
         "serde_json@1.0.151",
@@ -247,6 +306,8 @@
         "stable_deref_trait@1.2.1",
         "subtle@2.6.1",
         "sync_wrapper@1.0.2",
+        "system-configuration-sys@0.6.0",
+        "system-configuration@0.7.0",
         "tar@0.4.46",
         "thiserror@2.0.20",
         "tinystr@0.8.4",
@@ -275,6 +336,12 @@
         "webpki-roots@0.26.11",
         "webpki-roots@1.0.9",
         "weezl@0.1.12",
+        "winapi@0.3.9",
+        "windows-link@0.2.1",
+        "windows-registry@0.6.1",
+        "windows-result@0.4.1",
+        "windows-strings@0.5.1",
+        "windows-sys@0.61.2",
         "writeable@0.6.4",
         "yoke@0.8.3",
         "zerofrom@0.1.8",
@@ -310,6 +377,7 @@
         "doc-verbatim-7abd9b6960dcf7d4",
         "doc-verbatim-a9901f47a089da41",
         "doc-verbatim-e34c58338bd89d43",
+        "doc-verbatim-000cbb5bea6f2182",
         "doc-verbatim-025436edff4cfcdd",
         "doc-verbatim-058f01fe181608d0",
         "doc-verbatim-07919255c7e04793",
@@ -351,6 +419,7 @@
         "doc-verbatim-592dc80f1a865d20",
         "doc-verbatim-5e05b024f653a5ce",
         "doc-verbatim-61d383b05b87d78f",
+        "doc-verbatim-62065228e42caebc",
         "doc-verbatim-6485b8ed310d3f03",
         "doc-verbatim-65fdb6c76cd61612",
         "doc-verbatim-6652c868f35dfe5e",
@@ -376,6 +445,7 @@
         "doc-verbatim-8ce0830173fdac60",
         "doc-verbatim-8dcec5569a9be5b0",
         "doc-verbatim-9117d922e6671255",
+        "doc-verbatim-91e934255ba3b2f2",
         "doc-verbatim-946c9835d8034d24",
         "doc-verbatim-98181e7249d0c017",
         "doc-verbatim-9df9ba60a11af705",
@@ -393,8 +463,10 @@
         "doc-verbatim-b8c6939380a400f5",
         "doc-verbatim-c09aae9d3c77b531",
         "doc-verbatim-c10c1f2733754647",
+        "doc-verbatim-c2cfccb812fe4821",
         "doc-verbatim-c77a4cf9da729987",
         "doc-verbatim-c816a0749cdc6bf0",
+        "doc-verbatim-ce7bc3499fee93d5",
         "doc-verbatim-d2e7ec5355c96eea",
         "doc-verbatim-d30047bca3b51663",
         "doc-verbatim-d5c22aa3118d240e",
@@ -459,12 +531,12 @@
             "doc:aws-je-copyrights",
             "doc:aws-extra-copyrights"
           ],
-          "text": "aws-lc-sys/LICENSE, third_party/fiat/LICENSE, and crate license texts are listed in the crate rows above. Upstream 'NOT compiled into libcrypto/libssl' components (Google Test, Go ssl/test/runner, Wycheproof vectors) are excluded per aws-lc-sys/LICENSE statement. SQLite public domain and libsqlite3-sys MIT wrapper apply to static SQLite inside uat-worker; client libuat_ffi.so has 0 SQLite symbols.",
+          "text": "aws-lc-sys/LICENSE, third_party/fiat/LICENSE, and crate license texts are listed in the crate rows above. Upstream 'NOT compiled into libcrypto/libssl' components (Google Test, Go ssl/test/runner, Wycheproof vectors) are excluded per aws-lc-sys/LICENSE statement. SQLite public domain and libsqlite3-sys MIT wrapper apply to static SQLite inside uat-worker.",
           "title": "Bundled AWS-LC C sublibraries and SQLite amalgamation"
         },
         {
           "documents": [],
-          "text": "libuat_ffi.so DT_NEEDED: libgcc_s.so.1, libc.so.6, ld-linux. uat-worker DT_NEEDED: libgcc_s.so.1, libm.so.6, libc.so.6, ld-linux. These system runtime libraries are supplied by the operating system and are not copied into the SDK packages.",
+          "text": "Linux ships libuat_ffi.so beside uat-worker, macOS ships libuat_ffi.dylib beside uat-worker, and Windows ships uat_ffi.dll beside uat-worker.exe. Each Node addon sits beside its platform pair. System frameworks and dynamically loaded OS runtimes are supplied by the host. Review any additional redistributed libraries separately.",
           "title": "Worker/client system dynamic libraries (not redistributed)"
         },
         {
@@ -476,7 +548,7 @@
           "title": "Node native addon (node-addon-api and N-API headers)"
         }
       ],
-      "purpose": "Full native bundle plus Node native addon third-party material (node-addon-api MIT and N-API scope notes) for packages shipping uat.node + libuat_ffi.so + uat-worker."
+      "purpose": "Native library and private worker for Linux x86_64, macOS arm64 and Windows x86_64 MSVC. Includes uat.node and Node header attributions."
     },
     "worker-and-client": {
       "crates": [
@@ -507,6 +579,9 @@
         "compression-codecs@0.4.43",
         "compression-core@0.4.33",
         "const-oid@0.10.2",
+        "core-foundation-sys@0.8.7",
+        "core-foundation@0.10.1",
+        "core-foundation@0.9.4",
         "core_detect@1.0.0",
         "cpufeatures@0.2.17",
         "cpufeatures@0.3.1",
@@ -613,6 +688,8 @@
         "rustls@0.23.45",
         "schemars@1.2.2",
         "scopeguard@1.2.0",
+        "security-framework-sys@2.17.0",
+        "security-framework@3.7.0",
         "serde@1.0.229",
         "serde_core@1.0.229",
         "serde_json@1.0.151",
@@ -628,6 +705,8 @@
         "stable_deref_trait@1.2.1",
         "subtle@2.6.1",
         "sync_wrapper@1.0.2",
+        "system-configuration-sys@0.6.0",
+        "system-configuration@0.7.0",
         "tar@0.4.46",
         "thiserror@2.0.20",
         "tinystr@0.8.4",
@@ -656,6 +735,12 @@
         "webpki-roots@0.26.11",
         "webpki-roots@1.0.9",
         "weezl@0.1.12",
+        "winapi@0.3.9",
+        "windows-link@0.2.1",
+        "windows-registry@0.6.1",
+        "windows-result@0.4.1",
+        "windows-strings@0.5.1",
+        "windows-sys@0.61.2",
         "writeable@0.6.4",
         "yoke@0.8.3",
         "zerofrom@0.1.8",
@@ -689,6 +774,7 @@
         "doc-verbatim-7abd9b6960dcf7d4",
         "doc-verbatim-a9901f47a089da41",
         "doc-verbatim-e34c58338bd89d43",
+        "doc-verbatim-000cbb5bea6f2182",
         "doc-verbatim-025436edff4cfcdd",
         "doc-verbatim-058f01fe181608d0",
         "doc-verbatim-07919255c7e04793",
@@ -730,6 +816,7 @@
         "doc-verbatim-592dc80f1a865d20",
         "doc-verbatim-5e05b024f653a5ce",
         "doc-verbatim-61d383b05b87d78f",
+        "doc-verbatim-62065228e42caebc",
         "doc-verbatim-6485b8ed310d3f03",
         "doc-verbatim-65fdb6c76cd61612",
         "doc-verbatim-6652c868f35dfe5e",
@@ -755,6 +842,7 @@
         "doc-verbatim-8ce0830173fdac60",
         "doc-verbatim-8dcec5569a9be5b0",
         "doc-verbatim-9117d922e6671255",
+        "doc-verbatim-91e934255ba3b2f2",
         "doc-verbatim-946c9835d8034d24",
         "doc-verbatim-98181e7249d0c017",
         "doc-verbatim-9df9ba60a11af705",
@@ -772,8 +860,10 @@
         "doc-verbatim-b8c6939380a400f5",
         "doc-verbatim-c09aae9d3c77b531",
         "doc-verbatim-c10c1f2733754647",
+        "doc-verbatim-c2cfccb812fe4821",
         "doc-verbatim-c77a4cf9da729987",
         "doc-verbatim-c816a0749cdc6bf0",
+        "doc-verbatim-ce7bc3499fee93d5",
         "doc-verbatim-d2e7ec5355c96eea",
         "doc-verbatim-d30047bca3b51663",
         "doc-verbatim-d5c22aa3118d240e",
@@ -837,16 +927,16 @@
             "doc:aws-je-copyrights",
             "doc:aws-extra-copyrights"
           ],
-          "text": "aws-lc-sys/LICENSE, third_party/fiat/LICENSE, and crate license texts are listed in the crate rows above. Upstream 'NOT compiled into libcrypto/libssl' components (Google Test, Go ssl/test/runner, Wycheproof vectors) are excluded per aws-lc-sys/LICENSE statement. SQLite public domain and libsqlite3-sys MIT wrapper apply to static SQLite inside uat-worker; client libuat_ffi.so has 0 SQLite symbols.",
+          "text": "aws-lc-sys/LICENSE, third_party/fiat/LICENSE, and crate license texts are listed in the crate rows above. Upstream 'NOT compiled into libcrypto/libssl' components (Google Test, Go ssl/test/runner, Wycheproof vectors) are excluded per aws-lc-sys/LICENSE statement. SQLite public domain and libsqlite3-sys MIT wrapper apply to static SQLite inside uat-worker.",
           "title": "Bundled AWS-LC C sublibraries and SQLite amalgamation"
         },
         {
           "documents": [],
-          "text": "libuat_ffi.so DT_NEEDED: libgcc_s.so.1, libc.so.6, ld-linux. uat-worker DT_NEEDED: libgcc_s.so.1, libm.so.6, libc.so.6, ld-linux. These system runtime libraries are supplied by the operating system and are not copied into the SDK packages.",
+          "text": "Linux ships libuat_ffi.so beside uat-worker, macOS ships libuat_ffi.dylib beside uat-worker, and Windows ships uat_ffi.dll beside uat-worker.exe. Each Node addon sits beside its platform pair. System frameworks and dynamically loaded OS runtimes are supplied by the host. Review any additional redistributed libraries separately.",
           "title": "Worker/client system dynamic libraries (not redistributed)"
         }
       ],
-      "purpose": "Full native bundle for SDKs shipping libuat_ffi.so + private uat-worker (recommended for Python wheel and C/C++ archive native payloads)."
+      "purpose": "Native library and private worker for Linux x86_64, macOS arm64 and Windows x86_64 MSVC."
     }
   },
   "crates": {
@@ -1239,6 +1329,48 @@
       "notes": [],
       "selected_expression": "Apache-2.0 OR MIT",
       "version": "0.10.2"
+    },
+    "core-foundation-sys@0.8.7": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-62065228e42caebc"
+      ],
+      "name": "core-foundation-sys",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.8.7"
+    },
+    "core-foundation@0.10.1": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-62065228e42caebc"
+      ],
+      "name": "core-foundation",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.10.1"
+    },
+    "core-foundation@0.9.4": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-62065228e42caebc"
+      ],
+      "name": "core-foundation",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.9.4"
     },
     "core_detect@1.0.0": {
       "chosen_leaves": [
@@ -2751,6 +2883,34 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "1.2.0"
     },
+    "security-framework-sys@2.17.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-91e934255ba3b2f2"
+      ],
+      "name": "security-framework-sys",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "2.17.0"
+    },
+    "security-framework@3.7.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-91e934255ba3b2f2"
+      ],
+      "name": "security-framework",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "3.7.0"
+    },
     "serde@1.0.229": {
       "chosen_leaves": [
         "MIT"
@@ -2962,6 +3122,34 @@
       "notes": [],
       "selected_expression": "Apache-2.0",
       "version": "1.0.2"
+    },
+    "system-configuration-sys@0.6.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-000cbb5bea6f2182"
+      ],
+      "name": "system-configuration-sys",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.6.0"
+    },
+    "system-configuration@0.7.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-000cbb5bea6f2182"
+      ],
+      "name": "system-configuration",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.7.0"
     },
     "tar@0.4.46": {
       "chosen_leaves": [
@@ -3355,6 +3543,92 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "0.1.12"
     },
+    "winapi@0.3.9": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT/Apache-2.0",
+      "documents": [
+        "doc-verbatim-ce7bc3499fee93d5"
+      ],
+      "name": "winapi",
+      "needs_counsel": false,
+      "notes": [
+        "Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention)."
+      ],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.3.9"
+    },
+    "windows-link@0.2.1": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c2cfccb812fe4821"
+      ],
+      "name": "windows-link",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.2.1"
+    },
+    "windows-registry@0.6.1": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c2cfccb812fe4821"
+      ],
+      "name": "windows-registry",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.6.1"
+    },
+    "windows-result@0.4.1": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c2cfccb812fe4821"
+      ],
+      "name": "windows-result",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.4.1"
+    },
+    "windows-strings@0.5.1": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c2cfccb812fe4821"
+      ],
+      "name": "windows-strings",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.5.1"
+    },
+    "windows-sys@0.61.2": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c2cfccb812fe4821"
+      ],
+      "name": "windows-sys",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.61.2"
+    },
     "writeable@0.6.4": {
       "chosen_leaves": [
         "Unicode-3.0"
@@ -3500,6 +3774,29 @@
   },
   "disclaimer": "Technical draft third-party license and attribution materials generated from hash-pinned sources. This is NOT legal advice; items listed under professional judgment require review by qualified counsel before publication.",
   "documents": {
+    "doc-verbatim-000cbb5bea6f2182": {
+      "id": "doc-verbatim-000cbb5bea6f2182",
+      "kind": "verbatim",
+      "label": "system-configuration-sys@0.6.0 license text (LICENSE-MIT)",
+      "member": "system-configuration-sys-0.6.0/LICENSE-MIT",
+      "output_name": "MIT-000cbb5bea6f.txt",
+      "output_sha256": "000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824",
+      "output_size": 1058,
+      "provenance": [
+        {
+          "member": "system-configuration-sys-0.6.0/LICENSE-MIT",
+          "sha256": "000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824",
+          "source": "crate:system-configuration-sys@0.6.0"
+        },
+        {
+          "member": "system-configuration-0.7.0/LICENSE-MIT",
+          "sha256": "000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824",
+          "source": "crate:system-configuration@0.7.0"
+        }
+      ],
+      "sha256": "000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824",
+      "source": "crate:system-configuration-sys@0.6.0"
+    },
     "doc-verbatim-025436edff4cfcdd": {
       "id": "doc-verbatim-025436edff4cfcdd",
       "kind": "verbatim",
@@ -4576,6 +4873,34 @@
       "sha256": "61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf",
       "source": "crate:crc32fast@1.5.2"
     },
+    "doc-verbatim-62065228e42caebc": {
+      "id": "doc-verbatim-62065228e42caebc",
+      "kind": "verbatim",
+      "label": "core-foundation-sys@0.8.7 license text (LICENSE-MIT)",
+      "member": "core-foundation-sys-0.8.7/LICENSE-MIT",
+      "output_name": "MIT-62065228e42c.txt",
+      "output_sha256": "62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3",
+      "output_size": 1067,
+      "provenance": [
+        {
+          "member": "core-foundation-sys-0.8.7/LICENSE-MIT",
+          "sha256": "62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3",
+          "source": "crate:core-foundation-sys@0.8.7"
+        },
+        {
+          "member": "core-foundation-0.10.1/LICENSE-MIT",
+          "sha256": "62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3",
+          "source": "crate:core-foundation@0.10.1"
+        },
+        {
+          "member": "core-foundation-0.9.4/LICENSE-MIT",
+          "sha256": "62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3",
+          "source": "crate:core-foundation@0.9.4"
+        }
+      ],
+      "sha256": "62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3",
+      "source": "crate:core-foundation-sys@0.8.7"
+    },
     "doc-verbatim-6485b8ed310d3f03": {
       "id": "doc-verbatim-6485b8ed310d3f03",
       "kind": "verbatim",
@@ -5239,6 +5564,29 @@
       "sha256": "9117d922e667125508dde62b02c1f57ed22f5ad21eb536aa2e2d99e1c796e639",
       "source": "crate:rustls-pki-types@1.15.1"
     },
+    "doc-verbatim-91e934255ba3b2f2": {
+      "id": "doc-verbatim-91e934255ba3b2f2",
+      "kind": "verbatim",
+      "label": "security-framework-sys@2.17.0 license text (LICENSE-MIT)",
+      "member": "security-framework-sys-2.17.0/LICENSE-MIT",
+      "output_name": "MIT-91e934255ba3.txt",
+      "output_sha256": "91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69",
+      "output_size": 1081,
+      "provenance": [
+        {
+          "member": "security-framework-sys-2.17.0/LICENSE-MIT",
+          "sha256": "91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69",
+          "source": "crate:security-framework-sys@2.17.0"
+        },
+        {
+          "member": "security-framework-3.7.0/LICENSE-MIT",
+          "sha256": "91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69",
+          "source": "crate:security-framework@3.7.0"
+        }
+      ],
+      "sha256": "91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69",
+      "source": "crate:security-framework-sys@2.17.0"
+    },
     "doc-verbatim-946c9835d8034d24": {
       "id": "doc-verbatim-946c9835d8034d24",
       "kind": "verbatim",
@@ -5665,6 +6013,44 @@
       "sha256": "c10c1f27337546471e5f7e4e97fdd398b35b9d4e126115dcd22de8d8e65abf6f",
       "source": "crate:libsqlite3-sys@0.38.2"
     },
+    "doc-verbatim-c2cfccb812fe4821": {
+      "id": "doc-verbatim-c2cfccb812fe4821",
+      "kind": "verbatim",
+      "label": "windows-link@0.2.1 license text (license-mit)",
+      "member": "windows-link-0.2.1/license-mit",
+      "output_name": "MIT-c2cfccb812fe.txt",
+      "output_sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+      "output_size": 1141,
+      "provenance": [
+        {
+          "member": "windows-link-0.2.1/license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "source": "crate:windows-link@0.2.1"
+        },
+        {
+          "member": "windows-registry-0.6.1/license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "source": "crate:windows-registry@0.6.1"
+        },
+        {
+          "member": "windows-result-0.4.1/license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "source": "crate:windows-result@0.4.1"
+        },
+        {
+          "member": "windows-strings-0.5.1/license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "source": "crate:windows-strings@0.5.1"
+        },
+        {
+          "member": "windows-sys-0.61.2/license-mit",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "source": "crate:windows-sys@0.61.2"
+        }
+      ],
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+      "source": "crate:windows-link@0.2.1"
+    },
     "doc-verbatim-c77a4cf9da729987": {
       "id": "doc-verbatim-c77a4cf9da729987",
       "kind": "verbatim",
@@ -5710,6 +6096,24 @@
       ],
       "sha256": "c816a0749cdc6bf062a5111c159723de51b2bfac66a1dac2655abd9e6b1583eb",
       "source": "crate:try-lock@0.2.5"
+    },
+    "doc-verbatim-ce7bc3499fee93d5": {
+      "id": "doc-verbatim-ce7bc3499fee93d5",
+      "kind": "verbatim",
+      "label": "winapi@0.3.9 license text (LICENSE-MIT)",
+      "member": "winapi-0.3.9/LICENSE-MIT",
+      "output_name": "MIT-ce7bc3499fee.txt",
+      "output_sha256": "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b",
+      "output_size": 1073,
+      "provenance": [
+        {
+          "member": "winapi-0.3.9/LICENSE-MIT",
+          "sha256": "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b",
+          "source": "crate:winapi@0.3.9"
+        }
+      ],
+      "sha256": "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b",
+      "source": "crate:winapi@0.3.9"
     },
     "doc-verbatim-d1fc1bc0d155df60": {
       "id": "doc-verbatim-d1fc1bc0d155df60",
@@ -6246,14 +6650,17 @@
     "doc:aws-extra-copyrights": {
       "blocks": [
         {
-          "sha256": "1804033108722d04b337db76412e4d7095d7584e08156ac27f2aa83c3e531294",
-          "text": "Additional non-umbrella copyright lines from x86_64 AWS-LC assembly/crypto source headers in hash-pinned aws-lc-sys crate (mlkem-native exact year line, HRSS authors, Brian Smith, Amazon, OpenSSL source headers) not already reproduced verbatim in top LICENSE blocks. Provenance member paths in aws-lc-sys-0.45.0 crate:\n- aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/bn/montgomery_inv.c\n- aws-lc-sys-0.45.0/aws-lc/crypto/hrss/asm/poly_rq_mul.S\n- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/curve25519/bignum_add_p25519.S\n- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/mlkem/mlkem_basemul_k2.S\n- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/sha3/sha3_keccak_f1600.S\n",
+          "sha256": "f174bfd07fecbec8bd6e294ecfa396239bf1a9bd9b21a6692255ba280fb8c52c",
+          "text": "Additional copyright lines from x86_64 and AArch64 AWS-LC source headers. Representative paths in the hash-pinned crate:\n- aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/bn/montgomery_inv.c\n- aws-lc-sys-0.45.0/aws-lc/crypto/hrss/asm/poly_rq_mul.S\n- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/curve25519/bignum_add_p25519.S\n- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/mlkem/mlkem_basemul_k2.S\n- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/sha3/sha3_keccak_f1600.S\n- aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/ml_dsa/mldsa/native/aarch64/src/mldsa_intt_aarch64_asm.S\n- aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/arm/sha3/sha3_keccak2_f1600.S\n- aws-lc-sys-0.45.0/aws-lc/generated-src/ios-aarch64/crypto/fipsmodule/sha256-armv8.S\n",
           "type": "literal"
         },
         {
           "member_sha256s": {
             "aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/bn/montgomery_inv.c": "d01c2cdd0e721596c7aef20f251815953ca816757712994e3aca0839f242ab18",
+            "aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/ml_dsa/mldsa/native/aarch64/src/mldsa_intt_aarch64_asm.S": "894017eb7e52b41772ac864358377968a2164e03e6115fd1fc341c5479379e07",
             "aws-lc-sys-0.45.0/aws-lc/crypto/hrss/asm/poly_rq_mul.S": "3857ea27abbee94dd561ef10cf672becfccd7db7fb0dffc9d069739b4de5e5ed",
+            "aws-lc-sys-0.45.0/aws-lc/generated-src/ios-aarch64/crypto/fipsmodule/sha256-armv8.S": "3f42e87b9444ef901bea302f6ceb5b8dfb9df42f20bf1e570703dfd18e9fd18f",
+            "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/arm/sha3/sha3_keccak2_f1600.S": "ef5e9cf5c681898b69758531aef32c223c110a048e8bfec291c23eb7f9eb193b",
             "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/curve25519/bignum_add_p25519.S": "ba92cd9d70d1cd2f1c2522eb160a3eced10366665ffe8b57c650b0b4a853eb50",
             "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/mlkem/mlkem_basemul_k2.S": "a259426fa5d9ab306a47b0c37e5c28a0695aac2602b4723d1ffda79af76f3a74",
             "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/sha3/sha3_keccak_f1600.S": "68c5b046b06cfb9c810a366247526ccd40907fddc98a075fce61aacc276501a3"
@@ -6263,19 +6670,22 @@
             "aws-lc-sys-0.45.0/aws-lc/crypto/hrss/asm/poly_rq_mul.S",
             "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/curve25519/bignum_add_p25519.S",
             "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/mlkem/mlkem_basemul_k2.S",
-            "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/sha3/sha3_keccak_f1600.S"
+            "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/x86_att/sha3/sha3_keccak_f1600.S",
+            "aws-lc-sys-0.45.0/aws-lc/crypto/fipsmodule/ml_dsa/mldsa/native/aarch64/src/mldsa_intt_aarch64_asm.S",
+            "aws-lc-sys-0.45.0/aws-lc/third_party/s2n-bignum/s2n-bignum-imported/arm/sha3/sha3_keccak2_f1600.S",
+            "aws-lc-sys-0.45.0/aws-lc/generated-src/ios-aarch64/crypto/fipsmodule/sha256-armv8.S"
           ],
-          "out_sha256": "f0048a586e435555f556d2d6f31acb853055ca78cbc9cb534ae312f101ccc80e",
+          "out_sha256": "48236773aace53215740d8abdedeaee718f3c8d2d2b88c5a9a1090d930b4330f",
           "source": "crate:aws-lc-sys@0.45.0",
           "type": "copyright_lines"
         }
       ],
       "id": "doc:aws-extra-copyrights",
       "kind": "composed",
-      "label": "Additional AWS-LC x86 assembly/crypto source-header copyright lines",
+      "label": "Additional AWS-LC x86_64 and AArch64 assembly/crypto source-header copyright lines",
       "output_name": "ATTRIBUTION-aws-lc-extra-copyrights.txt",
-      "output_sha256": "5a05c12458a90e092251918dacd83e8667d9974fc818ec06efe7c069bc1bf32c",
-      "output_size": 994
+      "output_sha256": "9b15725c3bb046d2109610aef1458bb90db59e10100d26502f43bc3fb17e6fe4",
+      "output_size": 1445
     },
     "doc:aws-je-copyrights": {
       "blocks": [
@@ -6332,8 +6742,8 @@
     "doc:node-napi-scope": {
       "blocks": [
         {
-          "sha256": "9d38be034fae426d47503a4f7995e14487834f8900c5556e6dca86ea8526eb12",
-          "text": "NODE N-API SCOPE NOTE (node-native bundle)\nbinding.cc includes <napi.h> (node-addon-api 8.9.2, MIT, compiled header-only into dist/uat.node). node-addon-api's\nLICENSE.md text is included in this directory. Node C N-API headers (node_api.h, js_native_api.h, node_api_types.h,\njs_native_api_types.h) were checked and contain 0 static inline functions (declarations, types, constants, macros only).\nN-API functions are resolved at load time from the host node executable (no DT_NEEDED on libnode in uat.node), so the\nNode.js runtime itself is not redistributed in this package. Node.js own license blocks are included conservatively\nabove for macro/header attribution. Legal counsel can review whether this conservative inclusion should be simplified.\n",
+          "sha256": "8eed6b7b5d573dd7928dba3cf3c12735948ce04d77d12f3a574c57a92af339af",
+          "text": "NODE N-API SCOPE NOTE (node-native bundle)\nEach uat.node compiles the node-addon-api 8.9.2 C++ headers. Its MIT license is included.\nThe host Node.js runtime supplies N-API functions. The SDK includes Node.js license blocks\nfor header and macro attribution and does not distribute the runtime.\n",
           "type": "literal"
         }
       ],
@@ -6341,8 +6751,8 @@
       "kind": "composed",
       "label": "Node N-API linkage and non-redistribution scope note",
       "output_name": "ATTRIBUTION-node-napi-scope.txt",
-      "output_sha256": "9d38be034fae426d47503a4f7995e14487834f8900c5556e6dca86ea8526eb12",
-      "output_size": 749
+      "output_sha256": "8eed6b7b5d573dd7928dba3cf3c12735948ce04d77d12f3a574c57a92af339af",
+      "output_size": 294
     },
     "doc:nodejs-own-license": {
       "blocks": [
@@ -6564,15 +6974,15 @@
     {
       "detail": [
         "brotli-decompressor declares BSD-3-Clause/MIT (ambiguous OR vs AND): draft selects verbatim crate LICENSE BSD-3-Clause (Dropbox) and flags for counsel; MIT option text is NOT substituted with mismatched copyright.",
-        "fnv (Apache-2.0 / MIT) and 8 crates with MIT/Apache-2.0 are normalized to MIT OR Apache-2.0 (standard Rust legacy dual-license convention); MIT branch selected via accepted priority list with crate LICENSE-MIT verbatim text and copyright lines.",
+        "fnv (Apache-2.0 / MIT) and 9 crates with MIT/Apache-2.0 are normalized to MIT OR Apache-2.0 (standard Rust legacy dual-license convention); MIT branch selected via accepted priority list with crate LICENSE-MIT verbatim text and copyright lines.",
         "Counsel confirm slash normalization and brotli-decompressor branch selection, or ask counsel whether to include an additional MIT block from brotli upstream."
       ],
       "id": "LR-04",
-      "title": "Non-SPDX slash license strings (10 of 186 target candidates)"
+      "title": "Non-SPDX slash license strings (11 of 199 target candidates)"
     },
     {
       "detail": [
-        "5 jitterentropy .o objects are linked in uat-worker. Both aws-lc-sys/LICENSE (stating Amazon elects BSD-3-Clause, NOT GPL2) and upstream jitterentropy LICENSE verbatim text (non-standard clause 1 wording plus GPL2 alternative paragraph) are included.",
+        "Linux linker evidence only. 5 jitterentropy .o objects are linked in uat-worker. Both aws-lc-sys/LICENSE (stating Amazon elects BSD-3-Clause, NOT GPL2) and upstream jitterentropy LICENSE verbatim text (non-standard clause 1 wording plus GPL2 alternative paragraph) are included.",
         "The SDK uses the BSD-style option and preserves its conditions, disclaimer and the Joshua E. Hill source-header copyright from jitterentropy-gcd.c. GPLv2 is an alternative."
       ],
       "id": "LR-05",
@@ -6674,9 +7084,9 @@
   },
   "schema_version": 1,
   "scope_exclusions": [
-    "System dynamic libraries linked but not redistributed: libgcc_s.so.1, libc.so.6, ld-linux-x86-64.so.2 (both ELF files), libm.so.6 (uat-worker), and libstdc++.so.6 / libstdc++ runtime for Node uat.node / C++ consumers (uat.node links libstdc++.so.6, libgcc_s.so.1, libc.so.6, libuat_ffi.so per packaging-thread readelf). No GPL/LGPL runtime library is copied into these bundles.",
-    "Rust standard library unwinding links libgcc_s.so.1 dynamically on this GNU target; libunwind sysroot rlib has one Rust .o member and bundles no LLVM C++ libunwind objects (verified via ar t).",
-    "Build-host only Rust crates are not linked into shipped ELFs and are excluded from target crate notices: 32 proc-macro closure crates (serde_derive, tokio-macros, syn/quote/proc-macro2/unicode-ident host deps, etc.) and 11 pure build-script helper crates (cc, cmake, pkg-config, autocfg, jobserver, shlex, dunce, fs_extra, find-msvc-tools, vcpkg, version_check). cargo tree --edges normal (218 registry) and --edges normal,build (229 registry) include these host crates; our verified target normal non-proc-macro baseline is 186 registry crates.",
+    "Historical Linux build only. System dynamic libraries linked but not redistributed: libgcc_s.so.1, libc.so.6, ld-linux-x86-64.so.2 (both ELF files), libm.so.6 (uat-worker), and libstdc++.so.6 / libstdc++ runtime for Node uat.node / C++ consumers (uat.node links libstdc++.so.6, libgcc_s.so.1, libc.so.6, libuat_ffi.so per packaging-thread readelf). No GPL/LGPL runtime library is copied into these bundles.",
+    "Historical Linux build only. Rust standard library unwinding links libgcc_s.so.1 dynamically on this GNU target; libunwind sysroot rlib has one Rust .o member and bundles no LLVM C++ libunwind objects (verified via ar t).",
+    "Target graphs exclude build-only dependencies, proc macros and their host-only dependencies. Each distribution bundle includes notices for the full union, including crates that apply only to other targets.",
     "ring, zvec/zvec-rust/zvec-rust-sys, clap, boa_engine, rmcp, jsonschema, axum, agent-client-protocol, openssl-sys/OpenSSL system libraries are absent from the Linux target Cargo graph (0 matches verified with cargo tree). No zvec/Jieba/model2vec retrieval assets are linked or shipped in SDKs (retrieval feature off).",
     "crossbeam-channel LICENSE-THIRD-PARTY excluded by default policy (see LR-06): upstream README scopes its CC-BY-3.0 / Go BSD texts to examples/ and tests/ only; crossbeam-channel's own library license (MIT chosen) IS included from its crate files.",
     "minimal-lexical optional Go-derived src/bellerophon.rs ('compact' feature) is NOT enabled (resolved features [std] only); its BSD-3-Clause Go notice is not required for this build. libsqlite3-sys sqlcipher/sqlite3.c and sqlcipher/LICENSE are NOT compiled (sqlcipher feature off; bundled sqlite3/sqlite3.c 3.53.2 public domain is used).",
@@ -6934,6 +7344,33 @@
       "size": 61449,
       "url": "https://static.crates.io/crates/const-oid/0.10.2/download",
       "version": "0.10.2"
+    },
+    "crate:core-foundation-sys@0.8.7": {
+      "api_url": "https://crates.io/api/v1/crates/core-foundation-sys/0.8.7",
+      "kind": "crate",
+      "name": "core-foundation-sys",
+      "sha256": "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b",
+      "size": 37712,
+      "url": "https://static.crates.io/crates/core-foundation-sys/0.8.7/download",
+      "version": "0.8.7"
+    },
+    "crate:core-foundation@0.10.1": {
+      "api_url": "https://crates.io/api/v1/crates/core-foundation/0.10.1",
+      "kind": "crate",
+      "name": "core-foundation",
+      "sha256": "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6",
+      "size": 28886,
+      "url": "https://static.crates.io/crates/core-foundation/0.10.1/download",
+      "version": "0.10.1"
+    },
+    "crate:core-foundation@0.9.4": {
+      "api_url": "https://crates.io/api/v1/crates/core-foundation/0.9.4",
+      "kind": "crate",
+      "name": "core-foundation",
+      "sha256": "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f",
+      "size": 27743,
+      "url": "https://static.crates.io/crates/core-foundation/0.9.4/download",
+      "version": "0.9.4"
     },
     "crate:core_detect@1.0.0": {
       "api_url": "https://crates.io/api/v1/crates/core_detect/1.0.0",
@@ -7925,6 +8362,24 @@
       "url": "https://static.crates.io/crates/scopeguard/1.2.0/download",
       "version": "1.2.0"
     },
+    "crate:security-framework-sys@2.17.0": {
+      "api_url": "https://crates.io/api/v1/crates/security-framework-sys/2.17.0",
+      "kind": "crate",
+      "name": "security-framework-sys",
+      "sha256": "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3",
+      "size": 21078,
+      "url": "https://static.crates.io/crates/security-framework-sys/2.17.0/download",
+      "version": "2.17.0"
+    },
+    "crate:security-framework@3.7.0": {
+      "api_url": "https://crates.io/api/v1/crates/security-framework/3.7.0",
+      "kind": "crate",
+      "name": "security-framework",
+      "sha256": "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d",
+      "size": 89115,
+      "url": "https://static.crates.io/crates/security-framework/3.7.0/download",
+      "version": "3.7.0"
+    },
     "crate:serde@1.0.229": {
       "api_url": "https://crates.io/api/v1/crates/serde/1.0.229",
       "kind": "crate",
@@ -8068,6 +8523,24 @@
       "size": 6958,
       "url": "https://static.crates.io/crates/sync_wrapper/1.0.2/download",
       "version": "1.0.2"
+    },
+    "crate:system-configuration-sys@0.6.0": {
+      "api_url": "https://crates.io/api/v1/crates/system-configuration-sys/0.6.0",
+      "kind": "crate",
+      "name": "system-configuration-sys",
+      "sha256": "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4",
+      "size": 11090,
+      "url": "https://static.crates.io/crates/system-configuration-sys/0.6.0/download",
+      "version": "0.6.0"
+    },
+    "crate:system-configuration@0.7.0": {
+      "api_url": "https://crates.io/api/v1/crates/system-configuration/0.7.0",
+      "kind": "crate",
+      "name": "system-configuration",
+      "sha256": "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b",
+      "size": 18064,
+      "url": "https://static.crates.io/crates/system-configuration/0.7.0/download",
+      "version": "0.7.0"
     },
     "crate:tar@0.4.46": {
       "api_url": "https://crates.io/api/v1/crates/tar/0.4.46",
@@ -8320,6 +8793,60 @@
       "size": 46045,
       "url": "https://static.crates.io/crates/weezl/0.1.12/download",
       "version": "0.1.12"
+    },
+    "crate:winapi@0.3.9": {
+      "api_url": "https://crates.io/api/v1/crates/winapi/0.3.9",
+      "kind": "crate",
+      "name": "winapi",
+      "sha256": "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419",
+      "size": 1200382,
+      "url": "https://static.crates.io/crates/winapi/0.3.9/download",
+      "version": "0.3.9"
+    },
+    "crate:windows-link@0.2.1": {
+      "api_url": "https://crates.io/api/v1/crates/windows-link/0.2.1",
+      "kind": "crate",
+      "name": "windows-link",
+      "sha256": "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5",
+      "size": 6133,
+      "url": "https://static.crates.io/crates/windows-link/0.2.1/download",
+      "version": "0.2.1"
+    },
+    "crate:windows-registry@0.6.1": {
+      "api_url": "https://crates.io/api/v1/crates/windows-registry/0.6.1",
+      "kind": "crate",
+      "name": "windows-registry",
+      "sha256": "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720",
+      "size": 13358,
+      "url": "https://static.crates.io/crates/windows-registry/0.6.1/download",
+      "version": "0.6.1"
+    },
+    "crate:windows-result@0.4.1": {
+      "api_url": "https://crates.io/api/v1/crates/windows-result/0.4.1",
+      "kind": "crate",
+      "name": "windows-result",
+      "sha256": "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5",
+      "size": 13381,
+      "url": "https://static.crates.io/crates/windows-result/0.4.1/download",
+      "version": "0.4.1"
+    },
+    "crate:windows-strings@0.5.1": {
+      "api_url": "https://crates.io/api/v1/crates/windows-strings/0.5.1",
+      "kind": "crate",
+      "name": "windows-strings",
+      "sha256": "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091",
+      "size": 13966,
+      "url": "https://static.crates.io/crates/windows-strings/0.5.1/download",
+      "version": "0.5.1"
+    },
+    "crate:windows-sys@0.61.2": {
+      "api_url": "https://crates.io/api/v1/crates/windows-sys/0.61.2",
+      "kind": "crate",
+      "name": "windows-sys",
+      "sha256": "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc",
+      "size": 2517186,
+      "url": "https://static.crates.io/crates/windows-sys/0.61.2/download",
+      "version": "0.61.2"
     },
     "crate:writeable@0.6.4": {
       "api_url": "https://crates.io/api/v1/crates/writeable/0.6.4",

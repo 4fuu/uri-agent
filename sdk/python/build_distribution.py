@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 
+from hatch_build import target
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -24,7 +26,8 @@ def main() -> None:
     licenses = source.parent / "licenses"
     bundle = licenses / "generated" / "worker-and-client"
     native = args.native_dir.resolve()
-    for name in ("libuat_ffi.so", "uat-worker"):
+    _, library, worker = target()
+    for name in (library, worker):
         if not (native / name).is_file():
             parser.error(f"Missing native input: {native / name}")
     output = args.output.resolve()
@@ -38,7 +41,7 @@ def main() -> None:
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copyfile(bundle / name, stage / name)
     shutil.copytree(bundle / "third-party-licenses", stage / "third-party-licenses")
-    for name in ("libuat_ffi.so", "uat-worker"):
+    for name in (library, worker):
         shutil.copyfile(native / name, stage / "uat" / name)
         (stage / "uat" / name).chmod(0o755)
     # Fixed modes regardless of umask; Hatchling fixes archive timestamps and

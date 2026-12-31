@@ -5,7 +5,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#ifdef __linux__
 #include <pthread.h>
+#endif
 #include <string>
 #include <thread>
 #include <vector>

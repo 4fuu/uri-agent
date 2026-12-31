@@ -305,32 +305,37 @@ def verify_entries(
             errors.append(f"Bare license filename directly inside .dist-info/licenses/: {rel} (only LICENSE-MIT/LICENSE-APACHE allowed)")
 
     # Native co-location and executable checks.
-    all_paths = set(entries.keys())
+    all_paths = entries.keys()
+    # Windows loses Unix execute bits on extraction. Tar headers retain them.
+    windows_npm_tree = os.name == "nt" and kind == "npm-tree" and not is_archive and root_on_disk is not None
+    native_pairs = {
+        "libuat_ffi.so": "uat-worker",
+        "libuat_ffi.dylib": "uat-worker",
+        "uat_ffi.dll": "uat-worker.exe",
+    }
     has_node = False
     has_worker = False
     has_client = False
     for p in sorted(all_paths):
-        bn = posixpath.basename(p)
-        if bn == "libuat_ffi.so":
+        d, bn = posixpath.split(p)
+        if bn in native_pairs:
             has_client = True
-            d = posixpath.dirname(p)
-            wp = posixpath.join(d, "uat-worker") if d else "uat-worker"
+            worker = native_pairs[bn]
+            wp = posixpath.join(d, worker)
             skip_co_loc = allow_client_only_inspection and bundle_arg == "client-only"
             if wp not in entries and not skip_co_loc:
-                errors.append(f"uat-worker missing beside libuat_ffi.so: expected {wp} (worker must sit next to resolved library)")
-        elif bn == "uat-worker":
+                errors.append(f"{worker} missing beside {bn}: expected {wp} (worker must sit next to resolved library)")
+        elif bn in native_pairs.values():
             has_worker = True
+            if not any(posixpath.join(d, lib) in entries for lib, worker in native_pairs.items() if worker == bn):
+                errors.append(f"{p} has no matching client library beside it")
             mode = entries[p][1]
-            if not (mode & 0o111):
+            if bn == "uat-worker" and not windows_npm_tree and not (mode & 0o111):
                 errors.append(f"uat-worker is not executable at {p} (mode {oct(mode)})")
         elif bn == "uat.node":
             has_node = True
-            d = posixpath.dirname(p)
-            sp = posixpath.join(d, "libuat_ffi.so") if d else "libuat_ffi.so"
-            if sp not in entries:
-                errors.append(f"libuat_ffi.so missing beside uat.node: expected {sp}")
-    if has_worker and not has_client:
-        errors.append("uat-worker present in package without libuat_ffi.so")
+            if not any(posixpath.join(d, lib) in entries for lib in native_pairs):
+                errors.append(f"Native library missing beside uat.node at {p}: expected one of {', '.join(native_pairs)}")
 
     # Choose effective bundle profile.
     if bundle_arg == "auto":
@@ -557,13 +562,15 @@ def verify_path(
         if kind == "auto":
             if path.name.endswith(".whl"):
                 kind = "python-wheel"
+            elif path.name.endswith(".zip"):
+                kind = "c-archive"
             elif path.name.endswith(".tgz") or path.name.endswith(".tar.gz"):
                 t_entries = load_tar(path)
                 kind = infer_kind(path, False, t_entries)
                 entries = t_entries
             else:
                 raise VerifyLoadError(f"Cannot infer archive type for {path}; pass --kind")
-        if kind in ("python-wheel",) or (kind == "auto" and path.name.endswith(".whl")):
+        if kind == "python-wheel" or (kind == "c-archive" and path.name.endswith(".zip")):
             entries = load_zip(path)
         elif kind in ("npm-tarball", "python-sdist", "c-archive"):
             entries = load_tar(path)
@@ -590,7 +597,7 @@ def verify_path(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("path", type=Path, help="Staged directory or .whl / .tgz / .tar.gz archive to verify")
+    ap.add_argument("path", type=Path, help="Staged directory or .whl / .tgz / .tar.gz / .zip archive to verify")
     ap.add_argument("--kind", choices=KIND_CHOICES, default="auto")
     ap.add_argument("--bundle", choices=BUNDLE_CHOICES, default="auto")
     ap.add_argument("--manifest", type=Path, default=ROOT / "manifest.json")
