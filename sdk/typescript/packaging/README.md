@@ -51,12 +51,14 @@ The npm/GitHub release artifact is **`uat-sdk-<version>.tgz`**, containing
 - `dist/darwin-arm64/{uat.node,libuat_ffi.dylib,uat-worker}`
 - `dist/win32-x64/{uat.node,uat_ffi.dll,uat-worker.exe}`
 
-The loader selects by `process.platform` and `process.arch`. The current local
-builder produces a **single-host flat `dist/`** package, which the loader also
-accepts for tests; it does not assemble the universal release by itself.
-Universal assembly and validation on all three hosts are separate release
-gates. Publish approved packages to npm and the same `.tgz` to a regular GitHub
-`sdk-v<version>` release, alongside C/C++ archives and Python wheels (no sdist).
+The loader selects by `process.platform` and `process.arch`. `build_package.py`
+produces a **single-host flat `dist/`** package for tests. The Linux release
+runner uses `combine.py` to assemble the three tested host archives, requiring
+identical shared wrapper/metadata/notices, then packs and license-verifies the
+universal tarball. The workflow installs that same combined tarball on all three
+hosts. See [SDK build and publication](../../../.github/workflows/sdk-candidate.md)
+for the `npm-universal` artifact, npm/PyPI publication and regular `sdk-v`
+GitHub releases. Python publishes wheels only, not the local wrapper sdist.
 These local commands never publish.
 
 ## Verify the packed tarball offline

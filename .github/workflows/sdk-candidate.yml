@@ -39,7 +39,7 @@ jobs:
     env:
       SDK_TARGET: ${{ matrix.target }}
       NATIVE_DIR: target/${{ matrix.target }}/release
-      CANDIDATE_DIR: target/packages
+      CANDIDATE_DIR: packages
     timeout-minutes: 60
     steps:
       - if: runner.os == 'Windows'
@@ -69,7 +69,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
           workspaces: sdk/uat-ffi -> ../../target
-          shared-key: sdk-${{ matrix.target }}
+          shared-key: sdk-native-${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Fail closed unless the compiler, sysroot and SDK pins match the audit
         run: |
@@ -240,9 +241,9 @@ jobs:
 
       - name: Install and exercise the candidate wheel without an index or source override
         run: |
-          python -m venv --system-site-packages target/installed
-          py=target/installed/bin/python
-          if [[ $RUNNER_OS == Windows ]]; then py=target/installed/Scripts/python.exe; fi
+          python -m venv --system-site-packages installed
+          py=installed/bin/python
+          if [[ $RUNNER_OS == Windows ]]; then py=installed/Scripts/python.exe; fi
           "$py" -m pip install --no-index --no-deps "$CANDIDATE_DIR"/wheels/*.whl
           "$py" -I sdk/python/check_installed.py
 
@@ -267,7 +268,7 @@ jobs:
             --native-dir "$NATIVE_DIR" --output "$CANDIDATE_DIR/node"
           python sdk/typescript/packaging/verify_install.py \
             --tarball "$CANDIDATE_DIR"/node/artifacts/*.tgz \
-            --build-dir "$CANDIDATE_DIR/node" --output target/sdk-node-installed
+            --build-dir "$CANDIDATE_DIR/node" --output sdk-node-installed
 
       # No publish action, registry credentials, release/tag creation or git writes.
       # Upload only explicit candidate files after ALL checks have succeeded.

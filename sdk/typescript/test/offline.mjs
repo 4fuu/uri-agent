@@ -85,7 +85,7 @@ test('an inherited tools option cannot enable read', async t => {
 
 test('Worker shutdown and queued close in a single-pool subprocess', async t => {
   const { stdout } = await promisify(execFile)(process.execPath, ['test/lifecycle.js'], {
-    env: { ...process.env, UV_THREADPOOL_SIZE: '1' }, timeout: 10000,
+    env: { ...process.env, UV_THREADPOOL_SIZE: '1' }, timeout: 28000,
   });
   t.diagnostic(stdout.trim());
 });

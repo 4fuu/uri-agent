@@ -69,8 +69,8 @@ cl /nologo /std:c11 /I"%UAT_SDK%\include" main.c "%UAT_SDK%\lib\uat_ffi.dll.lib"
 cl /nologo /std:c++17 /EHsc /I"%UAT_SDK%\include" main.cpp "%UAT_SDK%\lib\uat_ffi.dll.lib" /Fe:"%UAT_SDK%\lib\app-cpp.exe"
 ```
 
-Use the [C++ session example](https://github.com/4fuu/uri-agent/blob/sdk-platforms/sdk/cpp/README.md#multi-turn-session)
-or the [C ABI contract](https://github.com/4fuu/uri-agent/blob/sdk-platforms/sdk/uat-ffi/ABI.md)
+Use the [C++ session example](https://github.com/4fuu/uri-agent/blob/main/sdk/cpp/README.md#multi-turn-session)
+or the [C ABI contract](https://github.com/4fuu/uri-agent/blob/main/sdk/uat-ffi/ABI.md)
 to supply explicit model credentials and absolute working/private data paths.
 Successful `wait` returns the model text; always close the handle afterward.
 
@@ -82,8 +82,8 @@ Successful `wait` returns the model text; always close the handle afterward.
   `posix_spawn` with close-on-exec defaults and directory locking, not procfs.
   On Unix do not ignore `SIGCHLD` or reap SDK children in the host.
 - Windows uses local named pipes with non-inheritable endpoints and mutual PID
-  checks; the child receives their name through `UAT_WORKER_PIPE`. There is no Job Object
-  or descendant-process containment guarantee.
+  checks; the child receives their name through `UAT_WORKER_PIPE`. There is no
+  Job Object or descendant-process containment guarantee.
 - Supply an explicit model, trusted OpenAI-compatible endpoint, key, existing
   absolute working directory and dedicated absolute private data directory
   outside it. Unix can chmod it to `0700`; **Windows inherits ACLs and does not
@@ -105,5 +105,5 @@ Successful `wait` returns the model text; always close the handle afterward.
 The UAT library and wrapper use MIT OR Apache-2.0; their texts and dependency
 notices (including MPL source material) are under `licenses/`. This archive
 does not grant a license to the separate UAT CLI. Consult the
-[native platform limits](https://github.com/4fuu/uri-agent/blob/sdk-platforms/sdk/uat-ffi/ABI.md#native-platform-limits)
+[native platform limits](https://github.com/4fuu/uri-agent/blob/main/sdk/uat-ffi/ABI.md#native-platform-limits)
 for the full launch, read protection and storage contract.

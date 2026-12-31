@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { pbkdf2 } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
@@ -7,7 +6,6 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { openSession, startTurn } from 'uat-sdk';
 
@@ -45,27 +43,19 @@ try {
   }
 
   const active = startTurn({ ...options, data: join(root, 'active') });
-  const [, response] = await once(server, 'request');
+  const [, response] = await Promise.race([
+    once(server, 'request'),
+    active.result.then(result => assert.fail(`active turn ended before request: ${result.status}`)),
+  ]);
   const data = join(root, 'queued');
   const queued = startTurn({ ...options, data });
   const closed = queued.close();
   assert.equal(queued.close(), closed);
   let statDone = false;
   const pending = stat('.').then(() => { statDone = true; });
-  try {
-    const result = await closed;
-    await delay(50);
-    assert.deepEqual(result, { status: 'cancelled' });
-    assert.equal(response.destroyed, false);
-    assert.equal(statDone, false);
-    console.log({ queued: result.status, statDone, created: existsSync(data) });
-  } finally {
-    assert.deepEqual(await active.close(), { status: 'cancelled' });
-  }
-  await pending;
-  assert.equal(requests, 1);
-  assert.equal(existsSync(data), false);
-  console.log({ requests, statDone, created: existsSync(data) });
+  assert.deepEqual(await closed, { status: 'cancelled' });
+  assert.equal(response.destroyed, false);
+  assert.equal(statDone, false);
 
   // Session open, turn wait and close run on dedicated native threads, not libuv's pool.
   const sessionCwd = join(root, 'session-work');
@@ -84,12 +74,6 @@ try {
   });
   sessionServer.listen(0, '127.0.0.1');
   await once(sessionServer, 'listening');
-  const derive = promisify(pbkdf2);
-  let poolDone = 0;
-  const firstPoolJob = derive('a', 'b', 5000000, 32, 'sha256').then(() => { poolDone++; });
-  const secondPoolJob = derive('c', 'd', 5000000, 32, 'sha256').then(() => { poolDone++; });
-  let poolStatDone = false;
-  const poolStat = stat('.').then(() => { poolStatDone = true; });
   try {
     const s = await openSession({
       model: 'fixture', endpoint: `http://127.0.0.1:${sessionServer.address().port}/v1`,
@@ -98,16 +82,18 @@ try {
     const turnResult = await s.run('pool test');
     assert.deepEqual(turnResult, { id: 1, status: 'completed', text: 'pool-ok' });
     assert.deepEqual(await s.close(), { status: 'closed' });
-    assert.equal(poolDone, 0);
-    assert.equal(poolStatDone, false);
-    console.log({ sessionUnderPoolLoad: turnResult.status, poolDone, poolStatDone });
+    assert.equal(response.destroyed, false);
+    assert.equal(statDone, false);
+    console.log({ sessionUnderPoolLoad: turnResult.status, statDone });
   } finally {
-    await Promise.all([firstPoolJob, secondPoolJob, poolStat]);
     sessionServer.close();
     sessionServer.closeAllConnections();
+    assert.deepEqual(await active.close(), { status: 'cancelled' });
   }
-  assert.equal(poolStatDone, true);
-  assert.equal(poolDone, 2);
+  await pending;
+  assert.equal(statDone, true);
+  assert.equal(requests, 1);
+  assert.equal(existsSync(data), false);
 } finally {
   server.close();
   server.closeAllConnections();

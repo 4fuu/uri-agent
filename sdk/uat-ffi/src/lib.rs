@@ -134,7 +134,12 @@ impl Turn {
             cancelled: AtomicBool::new(false),
             answer: OnceLock::new(),
         };
-        let deadline = Instant::now() + GRACE;
+        let deadline = Instant::now()
+            + if cfg!(windows) {
+                Duration::from_secs(10)
+            } else {
+                GRACE
+            };
         let mut input = Reader {
             session: &turn,
             deadline: Some(deadline),

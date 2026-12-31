@@ -153,7 +153,7 @@ library and adjacent worker in `lib/` (plus the Windows import library),
 `INSTALL.md`, `licenses/`, and `SHA256SUMS`. Only allowlisted sources are copied; the
 root CLI license, CLI executable, caches and untracked transfer files are not.
 The complete `worker-and-client` notice bundle is flattened into `licenses/`
-as prescribed in [license integration section 5](../licenses/README.md#5-integration-recipes-for-file-owners-not-applied-by-us).
+as prescribed in [license staging section 5](../licenses/README.md#5-linux-staging-examples).
 The existing verifier must pass both prefix and archive before either is
 exposed as final output. It checks required notice contents, worker adjacency,
 executable permission, and forbidden CLI license markers, including binaries.

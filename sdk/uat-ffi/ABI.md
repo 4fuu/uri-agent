@@ -85,7 +85,7 @@ sets the internal `UAT_WORKER_PIPE` value itself.
 Host proxy variables are not forwarded. This isolates SQLite locks; it is
 **not a security sandbox**.
 
-The host allows three seconds after spawn for the hello, request transfer and readiness together. Close has a three-second grace period. If a wait is active, call cancel first, let wait return, then close exclusively. A waiter starts its three-second grace period when it observes cancellation. The host checks deadlines at approximately 100 ms intervals. On timeout it kills the worker and allows one more second for reaping. Uninterruptible kernel I/O can delay exit beyond that point; the host then attempts background reaping. Normal, uncancelled turns have no time limit. If the host disappears, the worker requests cancellation on socket EOF and allows five seconds before forcing exit.
+The host allows ten seconds on Windows and three seconds on Unix after spawn for the hello, request transfer and readiness together. Close has a three-second grace period. If a wait is active, call cancel first, let wait return, then close exclusively. A waiter starts its three-second grace period when it observes cancellation. The host checks deadlines at approximately 100 ms intervals. On timeout it kills the worker and allows one more second for reaping. Uninterruptible kernel I/O can delay exit beyond that point. The Unix host then attempts background reaping. Normal, uncancelled turns have no time limit. If the host disappears, the worker requests cancellation on transport EOF and allows five seconds before forcing exit.
 
 **A forced stop during a turn reports `FAILED` in v1 and `UNKNOWN` in v2.** A request may have reached the provider or committed data. Never infer cancellation from a timeout or automatically retry. Worker death before a response makes wait fail; abnormal exit also makes close fail.
 
@@ -93,7 +93,15 @@ The host allows three seconds after spawn for the hello, request transfer and re
 
 **Use a dedicated private data directory outside the working directory.** Core can create it or change an existing directory's permissions to `0700` on Unix. It creates a private control key (`sessions.key`), SQLite history (`sessions.db`) and temporary SQLite sidecars. Startup rejects symlinks, multiply linked files and nonregular files at those storage paths before opening SQLite. Keep the directory and its ancestors trusted and stable throughout startup and use; the preflight cannot prevent concurrent replacement. Never pass a project, home or shared directory as data storage. Protect the key and history after close.
 
-The host can inspect the live database with its own SQLite on a local filesystem with working POSIX locks. Use one SQLite implementation within the host, the ordinary Unix VFS and short read-only transactions. Never rename or replace live files, bypass SQLite for raw reads, or edit the schema. [Independent copies in one process can drop each other's locks](https://sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application). The worker's `read` tool rejects the private key, database and sidecars by device and inode, including aliases. The coexistence test checks the WAL lock from a third process before and after host and tool reads, then verifies the persisted answer and database integrity.
+The host can inspect the live database with its own single SQLite implementation
+on a local filesystem with working locks and short read-only transactions (the
+ordinary Unix VFS on Unix). Never rename or replace live files, bypass SQLite
+for raw reads, or edit the schema.
+[Independent copies in one process can drop each other's locks](https://sqlite.org/howtocorrupt.html#multiple_copies_of_sqlite_linked_into_the_same_application).
+The worker's `read` tool rejects the private key, database and sidecars,
+including aliases, by Unix device/inode or Windows volume/file ID. The Linux
+coexistence test checks WAL locks from a third process before and after host
+and tool reads, then verifies the persisted answer and database integrity.
 
 Both versions enforce one cooperating worker per data directory for the
 worker lifetime. Unix uses a nonblocking exclusive directory lock (`flock`);

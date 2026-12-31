@@ -99,8 +99,9 @@ text, timeouts or worker death.
 - Linux needs Unix sockets, process spawning/reaping, `/proc/self/fd` for read,
   and `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or equivalent). Containers
   need an init that reaps orphans. macOS uses `posix_spawn` with close-on-exec
-  defaults; Windows uses private non-inheritable pipe endpoints. On Unix do not
-  ignore `SIGCHLD`, reap SDK children or fork and retain live handles. Do not
+  defaults; Windows uses local named pipes with non-inheritable endpoints and
+  mutual PID checks (`UAT_WORKER_PIPE` supplies the name to the child). On Unix
+  do not ignore `SIGCHLD`, reap SDK children or fork and retain live handles. Do not
   call `process.exit()` with active sessions. The hello checks compatibility,
   not authenticity: protect adjacent binaries from modification.
 - Unix workers inherit only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`; Windows
@@ -112,7 +113,7 @@ text, timeouts or worker death.
 
 For macOS descriptor quarantine, Windows local-volume requirements and the
 full lifecycle contract, read the
-[native ABI](https://github.com/4fuu/uri-agent/blob/sdk-platforms/sdk/uat-ffi/ABI.md#native-platform-limits).
+[native ABI](https://github.com/4fuu/uri-agent/blob/main/sdk/uat-ffi/ABI.md#native-platform-limits).
 
 First-party code is MIT OR Apache-2.0. Both license texts and the complete
 `node-native` attribution/source-material bundle are included. This does not
