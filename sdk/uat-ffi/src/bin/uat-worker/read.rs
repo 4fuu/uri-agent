@@ -71,7 +71,7 @@ impl ModelTool for SessionRead {
     }
 }
 
-fn check_private(data: &Path, target: Option<platform::Identity>) -> Result<()> {
+pub(super) fn check_private(data: &Path, target: Option<platform::Identity>) -> Result<()> {
     for name in PRIVATE_FILES {
         let Some((identity, links)) = platform::private_file(&data.join(name))? else {
             continue;

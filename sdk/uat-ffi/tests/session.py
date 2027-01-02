@@ -28,7 +28,17 @@ lib.uat_v2_cancel.argtypes = [ptr, number]
 lib.uat_v2_close.argtypes = [ptr]
 lib.uat_v2_free.argtypes = [ptr, c.c_size_t]
 lib.uat_v2_free.restype = None
+lib.uat_v3_free.argtypes = [ptr, c.c_size_t]
+lib.uat_v3_free.restype = None
 OK, INVALID, FAILED, CANCELLED, BUSY, UNKNOWN = range(6)
+
+
+def archive_and_restore(sid):
+    for op in ('archive', 'restore'):
+        request = dict(cwd=str(cwd), data=str(data), command=dict(op=op, session_id=sid.decode()))
+        buf, size = ptr(), c.c_size_t()
+        assert lib.uat_v3_manage(json.dumps(request).encode(), c.byref(buf), c.byref(size)) == OK
+        lib.uat_v3_free(buf, size)
 
 
 def connect(resume=None, *, model=b'fixture', url=None, project=None, tools=0, fail=False):
@@ -158,6 +168,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     db.execute('UPDATE sessions SET archived=0')
     db.commit()
     db.close()
+    archive_and_restore(name)
     handle, _ = connect(name)
     count, prompt = 7, 'resume'
     assert submit(b'resume') == (OK, 1)
@@ -169,6 +180,8 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     assert wait(2) == (UNKNOWN, None)
     assert submit(b'retry') == (UNKNOWN, 0)
     assert lib.uat_v2_close(handle) == UNKNOWN
+    connect(name, fail=True)
+    archive_and_restore(name)
     connect(name, fail=True)
     db = sqlite3.connect(data / 'sessions.db')
     assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]

@@ -490,7 +490,9 @@ impl ModelToolRegistry {
 }
 
 fn script_only_builtin(name: &str) -> bool {
-    name.starts_with("session_") || name.starts_with("context_") || name == "write_binary"
+    name.starts_with("session_")
+        || name.starts_with("context_")
+        || matches!(name, "write_binary" | "mcp")
 }
 
 fn builtin_catalog_entry(descriptor: ModelToolDescriptor) -> ToolCatalogEntry {
@@ -844,9 +846,9 @@ impl PluginRegistry {
             .collect::<BTreeMap<_, _>>();
         let before = host
             .model_tools
-            .descriptors()
-            .into_iter()
-            .map(|descriptor| descriptor.name)
+            .tools
+            .keys()
+            .cloned()
             .collect::<HashSet<_>>();
         if let Some(name) = expected_tools.keys().find(|name| before.contains(*name)) {
             bail!("plugin model tool name is already registered: {name}");
@@ -856,10 +858,10 @@ impl PluginRegistry {
         }
         let installed = host
             .model_tools
-            .descriptors()
-            .into_iter()
-            .filter(|descriptor| !before.contains(&descriptor.name))
-            .map(|descriptor| (descriptor.name.clone(), descriptor))
+            .tools
+            .iter()
+            .filter(|(name, _)| !before.contains(*name))
+            .map(|(name, tool)| (name.clone(), tool.descriptor()))
             .collect::<BTreeMap<_, _>>();
         if installed != expected_tools {
             bail!("plugin model tool declarations do not match installed model tools");

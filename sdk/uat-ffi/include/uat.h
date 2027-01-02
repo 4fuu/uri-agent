@@ -73,6 +73,8 @@ typedef struct {
 /* UTF-8 JSON inputs are copied. See ABI.md for schemas and trust boundaries.
    session_id is borrowed until close. Use private storage outside the workspace. */
 int32_t uat_v3_open(const char *options_json, uat_v3_session **out, const char **session_id);
+/* Offline session management. Free successful JSON output with uat_v3_free. */
+int32_t uat_v3_manage(const char *request_json, uint8_t **bytes, size_t *len);
 /* The returned ID is local to this handle. Pass it back for host decisions. */
 int32_t uat_v3_submit(const uat_v3_session *session, const char *input_json, uint64_t *op_id);
 /* Default mode only. One blocking reader per session. Free each buffer once. */

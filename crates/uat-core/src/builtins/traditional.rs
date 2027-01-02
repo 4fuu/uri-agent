@@ -478,6 +478,15 @@ impl ModelTool for EditTool {
 struct BashTool {
     cwd: PathBuf,
     sanitize_environment: bool,
+    sdk_executable: Option<PathBuf>,
+}
+
+/// Use the SDK's Unix supervisor or the absolute Windows PowerShell executable.
+pub fn guarded_bash_tool(cwd: &Path, executable: PathBuf) -> impl ModelTool + use<> {
+    BashTool {
+        sdk_executable: Some(executable),
+        ..BashTool::new(cwd, true)
+    }
 }
 
 impl BashTool {
@@ -485,6 +494,7 @@ impl BashTool {
         Self {
             cwd: cwd.to_path_buf(),
             sanitize_environment,
+            sdk_executable: None,
         }
     }
 }
@@ -538,8 +548,7 @@ impl ModelTool for BashTool {
                 .unwrap_or(DEFAULT_BASH_TIMEOUT_MS)
                 .clamp(1, MAX_BASH_TIMEOUT_MS),
         );
-        let (stdout, stderr, status) =
-            run_command(&cwd, &arguments.command, timeout, self.sanitize_environment).await?;
+        let (stdout, stderr, status) = run_command(&cwd, &arguments.command, timeout, self).await?;
         let mut output = format!(
             "exit_code: {}\n",
             status
@@ -2471,11 +2480,46 @@ async fn run_command(
     cwd: &Path,
     script: &str,
     timeout: Duration,
-    sanitize_environment: bool,
+    tool: &BashTool,
 ) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus)> {
-    let mut command = Command::new(shell_executable());
+    #[cfg(unix)]
+    if let Some(worker) = &tool.sdk_executable {
+        use std::os::{fd::OwnedFd, unix::process::ExitStatusExt};
+        let (socket, peer) = std::os::unix::net::UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let mut control = tokio::net::UnixStream::from_std(socket)?;
+        let mut command = Command::new(worker);
+        crate::process::sanitize_command_environment(&mut command);
+        crate::process::configure_command(&mut command, false);
+        command
+            .arg("--guard-bash")
+            .current_dir(cwd)
+            .stdin(OwnedFd::from(peer))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn()?;
+        drop(command);
+        let run = async {
+            control.write_u64(script.len() as u64).await?;
+            control.write_all(script.as_bytes()).await?;
+            let (status, output) = tokio::try_join!(control.read_i32(), child.wait_with_output())?;
+            Ok::<_, anyhow::Error>((
+                output.stdout,
+                output.stderr,
+                std::process::ExitStatus::from_raw(status),
+            ))
+        };
+        return tokio::time::timeout(timeout, run)
+            .await
+            .with_context(|| format!("bash command timed out after {}s", timeout.as_secs_f32()))?;
+    }
+    let mut command = Command::new(
+        tool.sdk_executable
+            .as_deref()
+            .unwrap_or_else(|| Path::new(shell_executable())),
+    );
     shell_arguments(&mut command);
-    if sanitize_environment {
+    if tool.sanitize_environment {
         crate::process::sanitize_command_environment(&mut command);
     }
     command
@@ -2490,6 +2534,18 @@ async fn run_command(
         .take()
         .ok_or_else(|| anyhow::anyhow!("failed to open shell stdin"))?;
     let write = async {
+        #[cfg(windows)]
+        if tool.sdk_executable.is_some() {
+            for name in [
+                "Microsoft.PowerShell.Utility",
+                "Microsoft.PowerShell.Management",
+            ] {
+                let import = format!(
+                    "Import-Module \"$PSHOME\\Modules\\{name}\\{name}.psd1\" -ErrorAction Stop\r\n"
+                );
+                stdin.write_all(import.as_bytes()).await?;
+            }
+        }
         stdin.write_all(script.as_bytes()).await?;
         stdin.shutdown().await
     };
@@ -3191,6 +3247,14 @@ mod tests {
     async fn code_exec_calls_native_mcp_module_functions() {
         let mut registry = ModelToolRegistry::new();
         registry.register(McpStubTool).unwrap();
+        assert!(registry.definitions().is_empty());
+        assert!(registry.select(Some(&["mcp".to_string()])).is_err());
+        assert!(
+            registry
+                .dispatch("mcp", &json!({"op": "list_servers"}))
+                .await
+                .is_err()
+        );
         let catalog = Arc::new(ToolCatalog::new(vec![ToolCatalogEntry {
             name: "docs.search".to_string(),
             description: "Search documentation.".to_string(),

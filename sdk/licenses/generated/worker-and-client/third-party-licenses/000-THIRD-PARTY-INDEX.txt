@@ -2,7 +2,7 @@ THIRD-PARTY LICENSES AND ATTRIBUTION INDEX (DRAFT)
 ========================================================================
 Bundle: worker-and-client
 Purpose: Native library and private worker for Linux x86_64, macOS arm64 and Windows x86_64 MSVC.
-Manifest SHA-256: 1ae1846836c37f2ddaf9e76641d97b3954eb4a020dd62bf915faffb1d49de775
+Manifest SHA-256: 73dedbba843df6991d16ac59565344242fb71ad0c13c2a86938449ee0d6690f2
 Notice: Technical draft third-party license and attribution materials generated from hash-pinned sources. This is NOT legal advice; items listed under professional judgment require review by qualified counsel before publication.
 
 1. PACKAGE LICENSE (UAT FIRST-PARTY)
@@ -19,8 +19,11 @@ Bundle license file sha256 LICENSE-APACHE: cfc7749b96f63bd31c3c42b5c471bf7568140
 Each row lists declared Cargo.toml license, selected branch(es), and the files in
 this directory carrying that component's license/copyright text.
 adler2@2.0.1 | declared=0BSD OR MIT OR Apache-2.0 | selected=0BSD OR MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
+ahash@0.8.12 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-0444c6991eea.txt
+aho-corasick@1.1.5 | declared=Unlicense OR MIT | selected=Unlicense OR MIT | files=MIT-0f96a83840e1.txt
 alloc-no-stdlib@2.0.4 | declared=BSD-3-Clause | selected=BSD-3-Clause | files=BSD-3-Clause-c0c56f26d9c0.txt
 alloc-stdlib@0.2.4 | declared=BSD-3-Clause | selected=BSD-3-Clause | files=BSD-3-Clause-c0c56f26d9c0.txt
+allocator-api2@0.2.21 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-36516aefdc84.txt
 anyhow@1.0.104 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
 as-any@0.3.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-8a9c00a7990a.txt
 async-compression@0.4.48 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-88d1e3160df4.txt
@@ -30,11 +33,15 @@ aws-lc-rs@1.18.1 | declared=ISC AND (Apache-2.0 OR ISC) | selected=ISC AND (Apac
 aws-lc-sys@0.45.0 | declared=ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | selected=ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | files=Apache-20-BSD-3-Clause-ISC-MIT-728536b4160e.txt, Apache-20-BSD-3-Clause-ISC-MIT-43e358d7b6eb.txt | notes: Complex AND expression covering ISC/Apache-2.0/MIT/BSD-3-Clause and AWS-LC C sublibraries; verbatim top LICENSE plus nested fiat LICENSE included; upstream s2n-bignum and jitterentropy LICENSE files added from pinned upstream URLs because absent from crate.; C subcomponent sources linked into uat-worker; top LICENSE and nested third_party/fiat/LICENSE from crate plus pinned upstream s2n-bignum and jitterentropy LICENSE files and source-header copyright lines included in non-crate groups.
 base64@0.22.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-0dd882e53de1.txt
 base64@0.23.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-ab499c75a0f0.txt
+bit-set@0.8.0 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-f51ac2c59a22.txt
+bit-vec@0.8.0 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-f51ac2c59a22.txt
 bitflags@2.13.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
 block-buffer@0.10.4 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-d5c22aa3118d.txt
 block-buffer@0.12.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-98181e7249d0.txt
+borrow-or-share@0.2.4 | declared=MIT-0 | selected=MIT-0 | files=MIT-0-010492e490b9.txt
 brotli-decompressor@5.0.3 | declared=BSD-3-Clause/MIT | selected=BSD-3-Clause | files=BSD-3-Clause-c0c56f26d9c0.txt | notes: Declared non-SPDX 'BSD-3-Clause/MIT'. Selected BSD-3-Clause matching verbatim crate LICENSE (Dropbox text). Upstream '/' OR-vs-AND intent needs counsel confirmation. [NEEDS COUNSEL REVIEW]
 brotli@8.0.4 | declared=BSD-3-Clause AND MIT | selected=BSD-3-Clause AND MIT | files=BSD-3-Clause-c0c56f26d9c0.txt, BSD-3-Clause-MIT-3d180008e369.txt
+bytecount@0.6.9 | declared=Apache-2.0/MIT | selected=Apache-2.0 OR MIT | files=MIT-a5dea80c1f38.txt | notes: Normalized legacy 'Apache-2.0/MIT' to 'Apache-2.0 OR MIT' based on the upstream dual license.
 bytemuck@1.25.2 | declared=Zlib OR Apache-2.0 OR MIT | selected=Zlib OR Apache-2.0 OR MIT | files=MIT-9df9ba60a11a.txt
 byteorder-lite@0.1.0 | declared=Unlicense OR MIT | selected=Unlicense OR MIT | files=MIT-0f96a83840e1.txt
 bytes@1.12.1 | declared=MIT | selected=MIT | files=MIT-45f522cacecb.txt
@@ -62,19 +69,23 @@ digest@0.11.3 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=
 dirs-sys@0.5.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6a2e0ade09a7.txt
 dirs@7.0.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6a2e0ade09a7.txt
 dyn-clone@1.0.20 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
+email_address@0.2.10 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-d7750dc93743.txt
 encoding_rs@0.8.41 | declared=(Apache-2.0 OR MIT) AND BSD-3-Clause | selected=(Apache-2.0 OR MIT) AND BSD-3-Clause | files=BSD-3-Clause-MIT-838118388fe5.txt, BSD-3-Clause-MIT-11789f45bb18.txt, BSD-3-Clause-MIT-3fa4ca83dcc9.txt
 equivalent@1.0.2 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-7365cc8878a1.txt
 errno@0.3.14 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-8764a5976757.txt
 eventsource-stream@0.2.3 | declared=MIT OR Apache-2.0 | selected=Apache-2.0 | files=ATTRIBUTION-eventsource-stream-0.2.3.txt
 fallible-iterator@0.3.0 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-0816e154b159.txt | notes: Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention).
 fallible-streaming-iterator@0.1.9 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-8dcec5569a9b.txt | notes: Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention).
+fancy-regex@0.20.2 | declared=MIT | selected=MIT | files=MIT-3bc70e239e91.txt
 fastrand@2.5.0 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-23f18e03dc49.txt
 fdeflate@0.3.7 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c77a4cf9da72.txt
 filetime@0.2.29 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-378f5840b258.txt | notes: Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention).
 flate2@1.1.10 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-025436edff4c.txt
+fluent-uri@0.4.1 | declared=MIT | selected=MIT | files=MIT-9fa38f610a00.txt
 fnv@1.0.7 | declared=Apache-2.0 / MIT | selected=Apache-2.0 OR MIT | files=MIT-65fdb6c76cd6.txt | notes: Normalized legacy non-SPDX 'Apache-2.0 / MIT' to 'Apache-2.0 OR MIT' (dual MIT OR Apache-2.0 convention).
 foldhash@0.2.0 | declared=Zlib | selected=Zlib | files=Zlib-b1181a40b2a7.txt
 form_urlencoded@1.2.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-20c7855c364d.txt
+fraction@0.17.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
 fs2@0.4.3 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-7b63ecd5f190.txt | notes: Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention).
 futures-channel@0.3.34 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6652c868f35d.txt
 futures-core@0.3.34 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6652c868f35d.txt
@@ -86,6 +97,7 @@ futures-timer@3.0.4 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | fil
 futures-util@0.3.34 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6652c868f35d.txt
 futures@0.3.34 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6652c868f35d.txt
 generic-array@0.14.7 | declared=MIT | selected=MIT | files=MIT-c09aae9d3c77.txt
+getrandom@0.3.4 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-29e9fe5074bd.txt
 getrandom@0.4.3 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-523a42c25d24.txt
 gif@0.14.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-77257f3d2181.txt
 glob@0.3.4 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
@@ -115,11 +127,16 @@ image@0.25.10 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=
 indexmap@2.14.2 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-ecc269ef87fd.txt
 ipnet@2.12.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-47dc9ff29128.txt
 itoa@1.0.18 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
+jsonschema-regex@0.64.0 | declared=MIT | selected=MIT | files=MIT-117829c3ca21.txt | notes: Repository root MIT license at the published crate revision.
+jsonschema-value@0.64.0 | declared=MIT | selected=MIT | files=MIT-117829c3ca21.txt | notes: Repository root MIT license at the published crate revision.
+jsonschema@0.64.0 | declared=MIT | selected=MIT | files=MIT-117829c3ca21.txt
 libc@0.2.189 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-123a331b5dbf.txt
 libsqlite3-sys@0.38.2 | declared=MIT | selected=MIT | files=MIT-c10c1f273375.txt
 litemap@0.8.3 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
+lock_api@0.4.14 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c9a75f18b9ab.txt
 log@0.4.34 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
 memchr@2.8.3 | declared=Unlicense OR MIT | selected=Unlicense OR MIT | files=MIT-0f96a83840e1.txt
+micromap@0.3.0 | declared=MIT | selected=MIT | files=MIT-9387c2d197e2.txt
 mime@0.3.17 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-df9cfd06d8a4.txt
 mime_guess@2.0.5 | declared=MIT | selected=MIT | files=MIT-816000f9c28f.txt
 minimal-lexical@0.2.1 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt | notes: Normalized legacy non-SPDX 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' (dual MIT OR Apache-2.0 convention).
@@ -129,11 +146,21 @@ mio@1.2.3 | declared=MIT | selected=MIT | files=MIT-07919255c7e0.txt
 moxcms@0.8.1 | declared=BSD-3-Clause OR Apache-2.0 | selected=BSD-3-Clause OR Apache-2.0 | files=Apache-20-90bf2d659c43.txt
 multiversion@0.9.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-3c92a19e5417.txt
 nom@7.1.3 | declared=MIT | selected=MIT | files=MIT-4dbda0434445.txt
+num-bigint@0.4.8 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
+num-cmp@0.1.0 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-3bb1e548250b.txt | notes: Normalized legacy 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' based on the upstream dual license.
+num-complex@0.4.6 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
+num-integer@0.1.47 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
+num-iter@0.1.46 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
+num-rational@0.4.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
 num-traits@0.2.19 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
+num@0.4.3 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
 once_cell@1.21.4 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
 openssl-probe@0.2.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-378f5840b258.txt
 option-ext@0.2.0 | declared=MPL-2.0 | selected=MPL-2.0 | files=MPL-20-66a3107d5ad6.txt | notes: MPL-2.0 retained per project decision; LICENSE.txt included verbatim and unmodified source files provided in flat third-party-licenses/ files (see MPL section). [NEEDS COUNSEL REVIEW]
 ordered-float@5.5.0 | declared=MIT | selected=MIT | files=MIT-f7715d38a3fa.txt
+outref@0.5.2 | declared=MIT | selected=MIT | files=MIT-a00511478c83.txt
+parking_lot@0.12.5 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c9a75f18b9ab.txt
+parking_lot_core@0.9.12 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c9a75f18b9ab.txt
 percent-encoding@2.3.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-b38f11f60967.txt
 pin-project-lite@0.2.17 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-23f18e03dc49.txt
 pin-project@1.1.13 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-23f18e03dc49.txt
@@ -144,6 +171,10 @@ quick-error@2.0.1 | declared=MIT/Apache-2.0 | selected=MIT OR Apache-2.0 | files
 rand@0.10.3 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-209fbbe0ad52.txt
 rand_core@0.10.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-8b6e9feec03e.txt
 ref-cast@1.0.27 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
+referencing@0.64.0 | declared=MIT | selected=MIT | files=MIT-117829c3ca21.txt
+regex-automata@0.4.19 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
+regex-syntax@0.8.12 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
+regex@1.13.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-6485b8ed310d.txt
 reqwest@0.13.5 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-dd87e27dfbaa.txt
 rig-core@0.42.0 | declared=MIT | selected=MIT | files=MIT-42cf0f78132f.txt
 rusqlite@0.40.2 | declared=MIT | selected=MIT | files=MIT-c10c1f273375.txt
@@ -169,6 +200,7 @@ slab@0.4.12 | declared=MIT | selected=MIT | files=MIT-8ce0830173fd.txt
 smallvec@1.16.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-0b28172679e0.txt
 socket2@0.6.5 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-378f5840b258.txt
 stable_deref_trait@1.2.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-5e05b024f653.txt
+strum@0.28.0 | declared=MIT | selected=MIT | files=MIT-8bce3b45e49e.txt
 subtle@2.6.1 | declared=BSD-3-Clause | selected=BSD-3-Clause | files=BSD-3-Clause-d1fc1bc0d155.txt
 sync_wrapper@1.0.2 | declared=Apache-2.0 | selected=Apache-2.0 | files=Apache-20-0d542e0c8804.txt
 system-configuration-sys@0.6.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-000cbb5bea6f.txt
@@ -193,10 +225,13 @@ tungstenite@0.30.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | f
 typed-path@0.12.3 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-23f18e03dc49.txt
 typenum@1.20.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-a825bd853ab7.txt
 unicase@2.9.0 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-4f6bd11a0f17.txt
+unicode-general-category@1.1.0 | declared=Apache-2.0 | selected=Apache-2.0 | files=Apache-2.0-b40930bbcf80.txt
 untrusted@0.9.0 | declared=ISC | selected=ISC | files=ISC-7abd9b6960dc.txt
 url@2.5.8 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-b38f11f60967.txt
 utf8_iter@1.0.4 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=BSD-3-Clause-MIT-3fa4ca83dcc9.txt
+uuid-simd@0.8.0 | declared=MIT | selected=MIT | files=MIT-71674605ec4c.txt | notes: Repository root MIT license at the published crate revision.
 uuid@1.26.1 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-436bc5a105d8.txt
+vsimd@0.8.0 | declared=MIT | selected=MIT | files=MIT-71674605ec4c.txt | notes: Repository root MIT license at the published crate revision.
 want@0.3.1 | declared=MIT | selected=MIT | files=MIT-a65f5d0a945d.txt
 webpki-roots@0.26.11 | declared=CDLA-Permissive-2.0 | selected=CDLA-Permissive-2.0 | files=CDLA-Permissive-20-e271993808fe.txt
 webpki-roots@1.0.9 | declared=CDLA-Permissive-2.0 | selected=CDLA-Permissive-2.0 | files=CDLA-Permissive-20-e271993808fe.txt
@@ -209,6 +244,7 @@ windows-strings@0.5.1 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 
 windows-sys@0.61.2 | declared=MIT OR Apache-2.0 | selected=MIT OR Apache-2.0 | files=MIT-c2cfccb812fe.txt
 writeable@0.6.4 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
 yoke@0.8.3 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
+zerocopy@0.8.57 | declared=BSD-2-Clause OR Apache-2.0 OR MIT | selected=BSD-2-Clause OR Apache-2.0 OR MIT | files=MIT-1a2f5c12ddc9.txt
 zerofrom@0.1.8 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
 zeroize@1.9.0 | declared=Apache-2.0 OR MIT | selected=Apache-2.0 OR MIT | files=MIT-8c7516d4b27b.txt
 zerotrie@0.2.5 | declared=Unicode-3.0 | selected=Unicode-3.0 | files=Unicode-30-f367c1b8e1aa.txt
@@ -281,6 +317,22 @@ Linux ships libuat_ffi.so beside uat-worker, macOS ships libuat_ffi.dylib beside
     Both fetched verbatim from pinned aws-lc commit 02561621ffa4cf17c0c4f70bc11a82df36b42ae9
     (sha256 41c6380384... and 088d208b... respectively) and included alongside aws-lc-
     sys/LICENSE and third_party/fiat/LICENSE.
+* jsonschema-regex@0.64.0:
+    The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used
+    for https://raw.githubusercontent.com/Stranger6667/jsonschema/b37f7c0a67ee2730bd2f2888d9
+    0503ffae7fa719/LICENSE.
+* jsonschema-value@0.64.0:
+    The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used
+    for https://raw.githubusercontent.com/Stranger6667/jsonschema/b37f7c0a67ee2730bd2f2888d9
+    0503ffae7fa719/LICENSE.
+* uuid-simd@0.8.0:
+    The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used
+    for https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef0
+    9a/LICENSE.
+* vsimd@0.8.0:
+    The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used
+    for https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef0
+    9a/LICENSE.
 
 5. MPL-2.0 SOURCE MATERIALS (option-ext 0.2.0, RETAINED DEPENDENCY)
 ------------------------------------------------------------------------
@@ -306,18 +358,18 @@ Linux base commit: 2f1d243d8890df279767d73c58135a5b9de203dc
 ELF/map audit capture ID: cap_01a2cb736d72774b9ba7e87f39b90d72
 Graph-reverified capture IDs: cap_01a2cb736d72774b9ba7e87f39b90d72, cap_01a2cb9e4f7072b699b4bf6d3b7380a7
 Distribution bundles cover the union of target normal dependencies excluding proc macros.
-aarch64-apple-darwin: 189 registry crates, set SHA-256: 20be54c9271bdcf55a9e87af1c4a973080e4df6f8ad6a320ca5a839ea56e5045
-x86_64-pc-windows-msvc: 187 registry crates, set SHA-256: eea5e129043ee9eba313e331987d736b78ff62c766702fba62617ad2a10c178f
-x86_64-unknown-linux-gnu: 186 registry crates, set SHA-256: 04d8ace6c1270e3550087e0c102ff3a9160acc7a1d96310f319391b1bf6bc661
+aarch64-apple-darwin: 225 registry crates, set SHA-256: db173b4cd456f71e3d864ec546d71e6d673eca68d28e5dcd06bf8521d6764352
+x86_64-pc-windows-msvc: 223 registry crates, set SHA-256: 9569048555e1b3d70906f7c56ad4da1ffed59426d106a4688fe8342e39f28ba5
+x86_64-unknown-linux-gnu: 222 registry crates, set SHA-256: 1b7925ae199628dd20516842ceb9c19b9809982e4ddaa70f1c93c7eb16fc3a7e
 rustc version: rustc 1.101.0 (4fe83d837 2026-12-22) (commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25, LLVM 23.1.8)
-Union: 199 registry crates, set SHA-256: ab4b4c5cd7e0de1401088d1a0f60a556334a9114bcd646949fce7ee4ec8b1843
-sdk/uat-ffi/Cargo.lock SHA-256: da3a7e9cc5aa2a9e55a02863910468d47342fc1991f515473302c26c086ea4e9
+Union: 235 registry crates, set SHA-256: 2733caefece0e850398fc75e433a261da3319a389a7a57462e4e4f07c22efc3e
+sdk/uat-ffi/Cargo.lock SHA-256: 8e7a0052389b59126e881a2706d703e46ed6da55ca73761a6e1a02fdaf89189d
 Toolchain pins:
   licenses/Unicode-3.0.txt sha256=f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443 (Copyright 1991-2024 Unicode, Inc. version shipped in this rust-std toolchain)
   licenses/LLVM-exception.txt sha256=e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e (LLVM exception text)
   COPYRIGHT-library.html sha256=6ff267b906703be75054cd9148037ad347f3afa78f189108e60bd9933a0e3766 (in-tree attribution parsed from pinned HTML bytes)
 Policy settings:
-  accepted_license_priority = MIT, Apache-2.0, ISC, BSD-3-Clause, Zlib, 0BSD, Unicode-3.0, CDLA-Permissive-2.0, MPL-2.0
+  accepted_license_priority = MIT, Apache-2.0, ISC, BSD-3-Clause, Zlib, 0BSD, Unicode-3.0, CDLA-Permissive-2.0, MPL-2.0, MIT-0
   crossbeam_include_third_party_file = false
   retain_option_ext_mpl = true
 
@@ -334,10 +386,8 @@ Policy settings:
 - Target graphs exclude build-only dependencies, proc macros and their host-only
   dependencies. Each distribution bundle includes notices for the full union, including
   crates that apply only to other targets.
-- ring, zvec/zvec-rust/zvec-rust-sys, clap, boa_engine, rmcp, jsonschema, axum, agent-
-  client-protocol, openssl-sys/OpenSSL system libraries are absent from the Linux target
-  Cargo graph (0 matches verified with cargo tree). No zvec/Jieba/model2vec retrieval assets
-  are linked or shipped in SDKs (retrieval feature off).
+- The SDK disables the retrieval feature and ships no zvec, Jieba or model2vec retrieval
+  assets.
 - crossbeam-channel LICENSE-THIRD-PARTY excluded by default policy (see LR-06): upstream
   README scopes its CC-BY-3.0 / Go BSD texts to examples/ and tests/ only; crossbeam-
   channel's own library license (MIT chosen) IS included from its crate files.
@@ -383,13 +433,13 @@ LR-03: Missing copyright line and port provenance: zmij 1.0.23
     line, and YaoYuan verbatim copyright line with provenance. Counsel to confirm
     attribution wording and whether yy attribution is required for algorithm citation vs
     code derivation.
-LR-04: Non-SPDX slash license strings (11 of 199 target candidates)
+LR-04: Non-SPDX slash license strings (13 of 235 target candidates)
     brotli-decompressor declares BSD-3-Clause/MIT (ambiguous OR vs AND): draft selects
     verbatim crate LICENSE BSD-3-Clause (Dropbox) and flags for counsel; MIT option text is
     NOT substituted with mismatched copyright.
-    fnv (Apache-2.0 / MIT) and 9 crates with MIT/Apache-2.0 are normalized to MIT OR
-    Apache-2.0 (standard Rust legacy dual-license convention); MIT branch selected via
-    accepted priority list with crate LICENSE-MIT verbatim text and copyright lines.
+    fnv, bytecount and 10 crates with MIT/Apache-2.0 use legacy slash syntax. The bundle
+    selects MIT and preserves the upstream notices, including the complete num-cmp dual
+    license.
     Counsel confirm slash normalization and brotli-decompressor branch selection, or ask
     counsel whether to include an additional MIT block from brotli upstream.
 LR-05: Jitter Entropy BSD-style clause 1 wording and GPL2 alternative paragraph
@@ -436,6 +486,7 @@ f91dca40904210f4d1ab8b70b262357828b3b1724a6aa0b575b950b8d0b96a3c  ATTRIBUTION-ev
 d73f5d0bb22ac21cbeed793cb8c742b21f460c7564b3c9cd50f45b6c5864e63e  ATTRIBUTION-jitterentropy-source-copyrights.txt
 a23f3fa00101ff162d8c3b4c9d85256b138f2a74449e8c925685b87bef86d48d  ATTRIBUTION-rust-std-intree.txt
 cc5572077b3f1462e1c5b6b1cb5079184df6f268cfe38706e14dbb9c03c5627c  ATTRIBUTION-zmij-1.0.23.txt
+b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1  Apache-2.0-b40930bbcf80.txt
 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594  Apache-20-0d542e0c8804.txt
 90bf2d659c43045111b65c733ab2a6d4cbcb422a098368c8c58a9ba3db4ed0c5  Apache-20-90bf2d659c43.txt
 43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061  Apache-20-BSD-3-Clause-ISC-MIT-43e358d7b6eb.txt
@@ -452,29 +503,37 @@ e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8  CDLA-Permissiv
 7abd9b6960dcf7d4d0a48606a5b71bfe37d472db68d70637f3a58a56785f1621  ISC-7abd9b6960dc.txt
 a9901f47a089da41e4690682d00ce4cedaa2baf41fedbe79beee366d43ac2461  LLVM-CREDITS-a9901f47a089.txt
 e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e  LLVM-exception-e34c58338bd8.txt
+010492e490b92ec85db01daad2a290ea5959f29314a1c4ff25e7a172e223abf9  MIT-0-010492e490b9.txt
 000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824  MIT-000cbb5bea6f.txt
 025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112  MIT-025436edff4c.txt
+0444c6991eead6822f7b9102e654448d51624431119546492e8b231db42c48bb  MIT-0444c6991eea.txt
 058f01fe181608d027fcde7e528fc03ea3cf90f30903c407644b0a9bbc54f500  MIT-058f01fe1816.txt
 07919255c7e04793d8ea760d6c2ce32d19f9ff02bdbdde3ce90b1e1880929a9b  MIT-07919255c7e0.txt
 0816e154b159ba255c563f7c8c7df5bbb8cc5fc96f5ab8cf9f4743b4f41fe7eb  MIT-0816e154b159.txt
 0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9  MIT-0b28172679e0.txt
 0dd882e53de11566d50f8e8e2d5a651bcf3fabee4987d70f306233cf39094ba7  MIT-0dd882e53de1.txt
 0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f  MIT-0f96a83840e1.txt
+117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038  MIT-117829c3ca21.txt
 123a331b5dbf04c30097fa43b8f858bc85df671fe776de498d01f3d6b7c1f69e  MIT-123a331b5dbf.txt
 157d381f6304eba77459fc10dfb5b1b22fc0d04e384a32865f32d8e67a34c0eb  MIT-157d381f6304.txt
 1847e0e0698142ed4347c1441a9fa81c8fbddd44b1d8bbcd5e3647f991759d7f  MIT-1847e0e06981.txt
 1954992a2b32e8a2af24a4c11b726902e344c1934b947a77f04d404908f8db30  MIT-1954992a2b32.txt
+1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df  MIT-1a2f5c12ddc9.txt
 1c7cf76689c837a68ed8d704994e52a0f2940c087958f860d17f3186afbdcc0c  MIT-1c7cf76689c8.txt
 209fbbe0ad52d9235e37badf9cadfe4dbdc87203179c0899e738b39ade42177b  MIT-209fbbe0ad52.txt
 20c7855c364d57ea4c97889a5e8d98470a9952dade37bd9248b9a54431670e5e  MIT-20c7855c364d.txt
 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3  MIT-23f18e03dc49.txt
 248378d0a3383c173fb925f17141b88e71580b3ba17ddc6ac3d2a344683232ab  MIT-248378d0a338.txt
 253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552  MIT-253cd04c6714.txt
+29e9fe5074bd27e0e5d5d110394fbbcd841baee2651a3c4b4560a632702cede4  MIT-29e9fe5074bd.txt
 2d01890414494742ba4a509fcec8efa40f6d8be22cbd72be7cff08d6fda4ec89  MIT-2d0189041449.txt
 3521672491a3479422d5fe1aca6645dd2984090f85da6e5205abfb18fb7a6897  MIT-3521672491a3.txt
+36516aefdc84c5d5a1e7485425913a22dbda69eb1930c5e84d6ae4972b5194b9  MIT-36516aefdc84.txt
 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397  MIT-378f5840b258.txt
 391a5396cec6230bfabd4ef4eb2350eb895bc5efce377a2218f5702ed020d3e3  MIT-391a5396cec6.txt
 3970ecb00e1ebaa4eeec6819aad0a572a0436b29077e8fade4853143fa776b30  MIT-3970ecb00e1e.txt
+3bb1e548250b3acc43febde65a5cdba9f2e0a3288018aa41f009a3c59ffab51a  MIT-3bb1e548250b.txt
+3bc70e239e91272782006c638fc0452a714d384224f11f0923036b7be07cf9b5  MIT-3bc70e239e91.txt
 3c92a19e541755a97e51b4c963aa4335bbf93b64574dfbc36a5636c2899f3ab9  MIT-3c92a19e5417.txt
 4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b  MIT-4108245a1f2d.txt
 4249c8e6c5ebb85f97c77e6457c6fafc1066406eb8f1ef61e796fbdc5ff18482  MIT-4249c8e6c5eb.txt
@@ -501,6 +560,7 @@ e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e  LLVM-exception
 6a2e0ade09a7d5f816f11566fee2b151b32235a7fad52b41d49cce96f833c1a9  MIT-6a2e0ade09a7.txt
 709e3175b4212f7b13aa93971c9f62ff8c69ec45ad8c6532a7e0c41d7a7d6f8c  MIT-709e3175b421.txt
 70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9  MIT-70c9d40f1f95.txt
+71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d  MIT-71674605ec4c.txt
 7365cc8878a1d7ce155a58c4ca09c3d7a6be413efa5334a80ea842912b669349  MIT-7365cc8878a1.txt
 73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa  MIT-73b9dc2e79c7.txt
 77257f3d2181236b1aee78920238062ae64efe13c5d858b2db126e79c9e1b14f  MIT-77257f3d2181.txt
@@ -515,17 +575,22 @@ e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e  LLVM-exception
 8a9c00a7990a1f3a64003d166882c8d1eb1e3e1775a264d89f2e7285510ba169  MIT-8a9c00a7990a.txt
 8b43ce8accd61e9d370b5ca9e9c4f953279b5c239926c62315b40e24df51b726  MIT-8b43ce8accd6.txt
 8b6e9feec03e7c9a5facb26855cecd31662bf989b636bcfe79521bdf8ac863f0  MIT-8b6e9feec03e.txt
+8bce3b45e49ecd1461f223b46de133d8f62cd39f745cfdaf81bee554b908bd42  MIT-8bce3b45e49e.txt
 8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b  MIT-8c7516d4b27b.txt
 8ca6b96cea9e67c6c5c63f452c31bd396db8bd2406231fdea5d48ef462b48077  MIT-8ca6b96cea9e.txt
 8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18  MIT-8ce0830173fd.txt
 8dcec5569a9be5b0e086c80faed6f1aefa670af0ec29cecc2f714303096887e0  MIT-8dcec5569a9b.txt
 9117d922e667125508dde62b02c1f57ed22f5ad21eb536aa2e2d99e1c796e639  MIT-9117d922e667.txt
 91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69  MIT-91e934255ba3.txt
+9387c2d197e2370a740ca457dae1662c56de56b811ee4862024343961307f9bf  MIT-9387c2d197e2.txt
 946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831  MIT-946c9835d803.txt
 98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01  MIT-98181e7249d0.txt
 9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2  MIT-9df9ba60a11a.txt
 9e0a97848ea543aef745c98e84fde696a9a3e0735538f6daefdd3cb1942effc1  MIT-9e0a97848ea5.txt
 9e0dfd2dd4173a530e238cb6adb37aa78c34c6bc7444e0e10c1ab5d8881f63ba  MIT-9e0dfd2dd417.txt
+9fa38f610a00115dd1f612bdd3559e3b381ea579538b6ff25a5899da250a5fce  MIT-9fa38f610a00.txt
+a00511478c83ebb464ef19d840f061c7444adc4636bb561900e75c5808cfc6cc  MIT-a00511478c83.txt
+a5dea80c1f383cb5f80a6bb0da5e55a2beb9f24adb123ce6300af2cbaaa3bf65  MIT-a5dea80c1f38.txt
 a65f5d0a945d267751344c95665945b90c030ea107faf5c85d518929886187da  MIT-a65f5d0a945d.txt
 a825bd853ab71619a4923d7b4311221427848070ff44d990da39b0b274c1683f  MIT-a825bd853ab7.txt
 ab499c75a0f0da8e0fe83bf9ba3a27e5c39705310f07107c6c66b69958d2401c  MIT-ab499c75a0f0.txt
@@ -541,10 +606,12 @@ c10c1f27337546471e5f7e4e97fdd398b35b9d4e126115dcd22de8d8e65abf6f  MIT-c10c1f2733
 c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383  MIT-c2cfccb812fe.txt
 c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3  MIT-c77a4cf9da72.txt
 c816a0749cdc6bf062a5111c159723de51b2bfac66a1dac2655abd9e6b1583eb  MIT-c816a0749cdc.txt
+c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5  MIT-c9a75f18b9ab.txt
 ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b  MIT-ce7bc3499fee.txt
 d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963  MIT-d2e7ec5355c9.txt
 d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745  MIT-d30047bca3b5.txt
 d5c22aa3118d240e877ad41c5d9fa232f9c77d757d4aac0c2f943afc0a95e0ef  MIT-d5c22aa3118d.txt
+d7750dc93743ed53763ec9be90d033678ff07fb7ddca8486b75d0457ffa9b46c  MIT-d7750dc93743.txt
 da28ccc6b158fc2d8cccc74e99794b1cff1d29bd7bbeb019442fcf0c04c6cad9  MIT-da28ccc6b158.txt
 dc91f8200e4b2a1f9261035d4c18c33c246911a6c0f7b543d75347e61b249cff  MIT-dc91f8200e4b.txt
 dd87e27dfbaa888cb77ea34592648a7743636b8dce07e49543bddda0fcfc73bc  MIT-dd87e27dfbaa.txt
@@ -553,6 +620,7 @@ e20fa2b8e0a2565f24a792b94b4bf4b6c2b9d36f781d8a9516e218a036e6677a  MIT-e20fa2b8e0
 e915669a595b11a200873df8286561881b0e04932f6412a585db6297ba0bc97c  MIT-e915669a595b.txt
 eaf40297c75da471f7cda1f3458e8d91b4b2ec866e609527a13acfa93b638652  MIT-eaf40297c75d.txt
 ecc269ef87fd38a1d98e30bfac9ba964a9dbd9315c3770fed98d4d7cb5882055  MIT-ecc269ef87fd.txt
+f51ac2c59a222f7476ce507ca879960e2b64ea64bb2786eefdbeb7b0b538d1b7  MIT-f51ac2c59a22.txt
 f7715d38a3fa1b4ac97c5729740752505a39cb92ee83ab5b102aeb5eaa7cdea4  MIT-f7715d38a3fa.txt
 fb77f0a9c53e473abe5103c8632ef9f0f2874d4fb3f17cb2d8c661aab9cee9d7  MIT-fb77f0a9c53e.txt
 fdd55e2b2da854b0fbdc1e607df7c2ba1e1ebf91ecb77c515511ebeef972bc8f  MIT-fdd55e2b2da8.txt

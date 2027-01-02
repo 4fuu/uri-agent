@@ -1,3 +1,5 @@
+#[path = "uat-worker/manage.rs"]
+mod manage;
 #[path = "../protocol.rs"]
 mod protocol;
 #[path = "uat-worker/read.rs"]
@@ -141,11 +143,76 @@ fn lock(data: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+async fn guard_bash() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let pid = std::process::id() as libc::pid_t;
+    ensure!(
+        pid > 1 && unsafe { libc::getsid(0) == pid && libc::getpgrp() == pid },
+        "expected isolated command session"
+    );
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    socket.peer_addr()?;
+    socket.set_nonblocking(true)?;
+    let mut control = tokio::net::UnixStream::from_std(socket)?;
+    let size = control.read_u64().await?;
+    ensure!(
+        (1..=MAX_FRAME as u64).contains(&size),
+        "invalid command length"
+    );
+    let mut script = vec![0; size as usize];
+    control.read_exact(&mut script).await?;
+    let mut shell = tokio::process::Command::new("bash")
+        .args(["--noprofile", "--norc"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let run = async {
+        let mut input = shell.stdin.take().unwrap();
+        if let Err(error) = input.write_all(&script).await
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error);
+        }
+        drop(input);
+        shell.wait().await
+    };
+    tokio::select! {
+        biased;
+        _ = control.read_u8() => {}
+        result = run => if let Ok(status) = result {
+            let _ = control.write_i32(status.into_raw()).await;
+        }
+    }
+    // The supervisor is still its own session and process-group leader, even if bash exited.
+    unsafe {
+        libc::kill(0, libc::SIGKILL);
+    }
+    anyhow::bail!("cannot stop command group")
+}
+
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--guard-bash")
+    {
+        return guard_bash().await;
+    }
     let (mut input, mut socket) = transport()?;
     socket.write_all(HELLO)?;
     let open: Open = decode(&mut input)?;
+    let (data, cwd, resume) = match &open {
+        Open::Legacy(req) => (&req.data, &req.cwd, &req.resume),
+        Open::Agent { v3 } => (&v3.data, &v3.cwd, &v3.resume),
+        Open::Manage { manage } => {
+            let reply = manage::run(manage).await;
+            socket.write_all(&encode(&reply).or_else(|_| encode(&Err::<(), _>(FAILED)))?)?;
+            return Ok(());
+        }
+    };
     let (tx, commands) = mpsc::channel(2);
     std::thread::spawn(move || {
         while let Ok(command) = decode(&mut input) {
@@ -157,10 +224,6 @@ async fn main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(5));
         std::process::exit(1);
     });
-    let (data, cwd, resume) = match &open {
-        Open::Legacy(req) => (&req.data, &req.cwd, &req.resume),
-        Open::Agent { v3 } => (&v3.data, &v3.cwd, &v3.resume),
-    };
     let data = Path::new(data);
     if resume.is_some() {
         ensure!(data.join("sessions.db").is_file(), "missing store");
@@ -176,6 +239,7 @@ async fn main() -> Result<()> {
     let req = match open {
         Open::Agent { v3 } => return v3::serve(*v3, read, socket, commands).await,
         Open::Legacy(req) => req,
+        Open::Manage { .. } => unreachable!(),
     };
     let binding =
         serde_json::json!({"endpoint_sha256": Sha256::digest(req.endpoint.as_bytes()).as_slice()});

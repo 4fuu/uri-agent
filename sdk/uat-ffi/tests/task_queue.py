@@ -1,15 +1,17 @@
-"""Linux: cargo build --locked && python3 tests/task_queue.py"""
+"""Run with psutil installed against a built SDK pair."""
 import json
 import os
 import select
-import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+import psutil
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -46,7 +48,8 @@ class Server(HTTPServer):
 def call(line):
     child.stdin.write(line + '\n')
     child.stdin.flush()
-    assert select.select([child.stdout], [], [], 8)[0], line[:3]
+    if os.name != 'nt':
+        assert select.select([child.stdout], [], [], 12)[0], line[:3]
     result = child.stdout.readline()
     assert result, child.poll()
     return result.rstrip('\n')
@@ -57,7 +60,7 @@ def session(close_status='0', **options):
     global child, events, gaps
     events = {}
     gaps = []
-    with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+    with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8') as child:
         try:
             rc, sid = call(json.dumps(dict(opts, **options))).split(' ')
             assert rc == '0' and sid
@@ -133,10 +136,18 @@ def shutdown():
 with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as server:
     server.timeout = 6
     root = Path(tmp)
-    lib = Path(os.getenv('CARGO_TARGET_DIR', 'target')).resolve() / 'debug'
-    exe = root / 'queue'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Iinclude', 'tests/queue.c',
-                    f'-L{lib}', f'-Wl,-rpath,{lib}', '-luat_ffi', '-o', exe], check=True)
+    lib = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(os.getenv('CARGO_TARGET_DIR', 'target')).resolve() / 'debug'
+    sdk = Path(__file__).resolve().parents[1]
+    source = sdk / 'tests/queue.c'
+    if os.name == 'nt':
+        exe = root / 'queue.exe'
+        os.environ['PATH'] = str(lib) + os.pathsep + os.environ['PATH']
+        subprocess.run(['cl', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS', f'/I{sdk / "include"}', source,
+                        lib / 'uat_ffi.dll.lib', f'/Fe:{exe}'], cwd=root, check=True)
+    else:
+        exe = root / 'queue'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', sdk / 'include', source,
+                        f'-L{lib}', f'-Wl,-rpath,{lib}', '-luat_ffi', '-o', exe], check=True)
     cwd = root / 'cwd'
     cwd.mkdir()
     opts = dict(model='fixture', endpoint=f'http://127.0.0.1:{server.server_port}/v1', key='offline',
@@ -300,7 +311,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         question, answer = 'after lag', 'done'
         server.handle_request()
         deadline = time.monotonic() + 5
-        db = sqlite3.connect(f'file:{root}/data/sessions.db?mode=ro', uri=True)
+        db = sqlite3.connect((root / 'data/sessions.db').as_uri() + '?mode=ro', uri=True)
         while db.execute("SELECT count(*) FROM task_records WHERE session_id=? AND state='completed'",
                          (lag_sid,)).fetchone()[0] != 2:
             assert time.monotonic() < deadline
@@ -366,10 +377,9 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         assert frames[dropped][-1]['start_sequence'] is None
         check_range(dropped, cancelled, frames[dropped][-1])
         queued = accepted(submit('queued'))
-        workers = Path(f'/proc/{child.pid}/task/{child.pid}/children').read_text().split()
-        pid, = [int(i) for i in workers if Path(f'/proc/{i}/exe').resolve() == lib / 'uat-worker'
-                and f'Tgid:\t{i}\n' in Path(f'/proc/{i}/status').read_text()]
-        os.kill(pid, signal.SIGKILL)
+        worker, = psutil.Process(child.pid).children()
+        assert Path(worker.exe()).samefile(lib / ('uat-worker.exe' if os.name == 'nt' else 'uat-worker'))
+        worker.kill()
     with session(resume=crash_sid, tools=['write'], reconcile_only=True):
         for task in (running, absorbed, queued):
             assert command('wait', input_id=task)['orphaned']
