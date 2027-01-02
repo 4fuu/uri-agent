@@ -84,6 +84,42 @@ pub struct AgentOptions {
     pub headers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub image_input: bool,
+    #[serde(
+        default,
+        deserialize_with = "Hooks::parse",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hooks: Option<Hooks>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hooks {
+    pub before_input: bool,
+    pub before_model: bool,
+    pub timeout_ms: u64,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            before_input: false,
+            before_model: false,
+            timeout_ms: 30_000,
+        }
+    }
+}
+
+impl Hooks {
+    fn parse<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Self>, D::Error> {
+        use serde::de::Error;
+        let fields = serde_json::Map::deserialize(input)?;
+        let hooks: Self = serde_json::from_value(fields.into()).map_err(D::Error::custom)?;
+        if !(1..=600_000).contains(&hooks.timeout_ms) {
+            return Err(D::Error::custom("invalid hook timeout"));
+        }
+        Ok(Some(hooks))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,6 +149,7 @@ pub enum Answer {
 pub enum RequestKind {
     Approval = 2,
     Callback = 3,
+    Hook = 4,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,6 +220,8 @@ pub const CANCELLED: i32 = 3;
 pub const INVALID_OUTPUT: i32 = 6;
 pub const INVALID_SCHEMA: i32 = 7;
 pub const BUDGET_EXCEEDED: i32 = 8;
+pub const HOOK_DENIED: i32 = 9;
+pub const HOOK_TIMEOUT: i32 = 10;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 pub fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {

@@ -44,6 +44,10 @@ class Provider(BaseHTTPRequestHandler):
         if mode == 'failure':
             self.send_error(400, 'fixture failure')
             return
+        if mode == 'retry-hook':
+            assert mode in str(messages[-1]['content'])
+            self.send_error(503, 'temporary failure')
+            return
         if mode.startswith('ordinary'):
             assert mode in str(messages[-1]['content'])
             delta, reason = {'content': mode}, 'stop'
@@ -257,3 +261,72 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         assert [r['failed'] for r in results] == [True, True]
         assert not any(k == 'budget' for k, _ in rows)
         print('blocked tools:', [r['output'] for r in results])
+
+    for invalid in ([True, True], dict(timeout_ms=None), dict(timeout_ms=0), dict(timeout_ms=600001),
+                    dict(before_model='yes'), dict(unknown=True)):
+        check('invalid', dict(opts, hooks=invalid))
+    gated = dict(opts, hooks=dict(before_input=True, before_model=True, timeout_ms=350),
+                 headers={'X-Client': 'fixture-client'}, system_prompt={'mode': 'replace', 'content': 'fixture-system'})
+    cases = [('bad-preflight', '', 7), ('input-denied', 'd', 9), ('ordinary-after-deny', 'aa', 0),
+             ('input-cancel', 'c', 3), ('input-timeout', 't', 10), ('input-late', 'l', 10),
+             ('ordinary-after-timeout', 'aa', 0), ('zero-limit', 'a', 8), ('model-cancel', 'ac', 3),
+             ('model-denied', 'ad', 9), ('model-timeout', 'at', 10), ('model-late', 'al', 10),
+             ('retry-hook', 'aad', 9), ('ordinary-last', 'aa', 0)]
+    with tempfile.TemporaryFile(mode='w+') as log, subprocess.Popen(
+            [exe, 'hooks'], stdin=subprocess.PIPE, stdout=log, text=True) as child:
+        try:
+            child.stdin.write(json.dumps(gated) + '\n')
+            for mode, actions, status in cases:
+                limit = 0 if mode == 'zero-limit' else 3 if mode == 'retry-hook' else 2
+                value = dict(content=[dict(type='text', text=mode)], budget=dict(max_model_calls=limit))
+                if mode.startswith('input-'):
+                    value['output_schema'] = output_schema
+                    value['content'].append(dict(type='image', mimeType='image/png', data='iVBORw0KGgo='))
+                if status == 7:
+                    value['output_schema'] = {'type': 'unknown'}
+                child.stdin.write(f'{actions} {json.dumps(value)}\n')
+                child.stdin.flush()
+                if status == 0 or mode == 'retry-hook':
+                    server.handle_request()
+            child.stdin.close()
+            assert child.wait(timeout=6) == 0 and not select.select([server], [], [], 0)[0]
+        finally:
+            if child.poll() is None:
+                child.kill()
+        log.seek(0)
+        sid = log.readline().split()[1]
+        for mode, actions, status in cases:
+            hooks, updates = [], []
+            for line in log:
+                kind, raw = line.split(' ', 1)
+                if kind == 'final':
+                    break
+                (hooks if kind == '4' else updates).append(json.loads(raw))
+            assert kind == 'final' and int(raw) == status, (mode, raw, updates[-1:])
+            assert len(hooks) == len(actions)
+            if hooks:
+                assert hooks[0] == dict(hook='before_input', text_blocks=1, image_blocks=int(mode.startswith('input-')))
+            for attempt, hook in enumerate(hooks[1:], 1):
+                assert hook.pop('estimated_context') > 0 and hook == dict(hook='before_model', attempt=attempt)
+            if not actions.startswith('a'):
+                assert not updates
+            else:
+                report = updates[-1]
+                assert report['update'] == 'budget' and report['exceeded'] == ('model_calls' if status == 8 else None)
+                assert report['usage']['model_calls'] == report['usage']['unreported_calls'] == len(actions) - 1
+                assert report['usage']['total_tokens'] == report['usage']['cost_usd'] == 0
+            print(mode, 'hooks', len(hooks), 'FINAL', status)
+    with sqlite3.connect(f"file:{opts['data']}/sessions.db?mode=ro", uri=True) as db:
+        rows = db.execute('SELECT kind, payload_json FROM events WHERE session_id=? ORDER BY sequence', (sid,)).fetchall()
+        assert [json.loads(p)['text'] for k, p in rows if k == 'user'] == [n for n, a, _ in cases if a.startswith('a')]
+        assert not any(k == 'hook' for k, _ in rows) and 'TicketOutcome42' not in str(rows)
+    for actions in ('x', 'ax'):
+        value = dict(content=[dict(type='text', text='close-hook')])
+        subprocess.run([exe, 'hooks'], input=json.dumps(gated) + '\n' + actions + ' ' + json.dumps(value) + '\n',
+                       text=True, stdout=subprocess.PIPE, timeout=5, check=True)
+    reopened = dict(gated, resume=sid)
+    del reopened['hooks']
+    value = dict(content=[dict(type='text', text='resume-no-hooks')], budget=dict(max_model_calls=0))
+    result = subprocess.check_output([exe, 'hooks'], input=json.dumps(reopened) + '\n ' + json.dumps(value) + '\n',
+                                     text=True, timeout=5)
+    assert result.endswith('final 8\n') and not select.select([server], [], [], 0)[0]
