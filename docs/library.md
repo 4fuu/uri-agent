@@ -432,7 +432,7 @@ Key builder and handle contracts:
 
 ### Explicit MCP servers with `AgentHostBuilder::explicit_mcp`
 
-With features `["agent", "code-exec", "mcp"]`, `.mcp(false).explicit_mcp(servers)`
+With features `["agent", "code-exec", "mcp"]`, `.mcp(true).explicit_mcp(servers)`
 configures MCP for sessions from only the `BTreeMap<String, serde_json::Value>` you
 pass, without reading global `<config>/mcp.json` or project `<cwd>/.agents/mcp.json`:
 
@@ -462,7 +462,7 @@ async fn build_host(
         .working_directory(project_dir)
         .data_directory(data_dir)
         .model_backend(backend, limits)
-        .mcp(false)
+        .mcp(true)
         .explicit_mcp(servers)
         .tool_authorizer(|call| async move {
             match call.name.as_str() {
@@ -481,9 +481,11 @@ async fn build_host(
   or corrupt ones) nor `extra_mcp` (builder or `AgentOpenOptions`) is merged or
   spawned, and `mcp.list_servers` and call-time resolution never re-read files.
   Explicit stores also reject config-file management calls and file OAuth paths.
-  This applies whether `mcp` is toggled on or off (`.mcp(false)` alone without
-  `explicit_mcp` still disables MCP). Stdio `cwd` defaults to the host working
-  directory and relative `cwd` resolves against it.
+  MCP must be enabled with `.mcp(true)` for `explicit_mcp` to apply: `mcp(false)` is
+  the master switch and disables all MCP, including an `explicit_mcp` map. The
+  `explicit_mcp` builder method exists only with the `mcp` cargo feature. Stdio
+  `cwd` defaults to the host working directory and relative `cwd` resolves
+  against it.
 - **Literal values, no user auth inheritance**: `environment` and `headers`
   strings are literal (no `${NAME}` lookup in `AgentEnvironment` or
   `environment.json`). Stdio children get only non-secret OS defaults (`PATH`,

@@ -978,16 +978,15 @@ impl AgentHost {
             return PluginRegistry::new();
         }
         #[cfg(feature = "mcp")]
-        if let Some(explicit) = &self.inner.explicit_mcp {
-            let mut plugins = crate::builtins::plugins_without_mcp(&self.inner.cwd);
-            plugins.add(crate::builtins::mcp::explicit_mcp_plugin(
-                &self.inner.cwd,
-                explicit,
-            ));
-            return plugins;
-        }
-        #[cfg(feature = "mcp")]
         if self.inner.mcp_enabled {
+            if let Some(explicit) = &self.inner.explicit_mcp {
+                let mut plugins = crate::builtins::plugins_without_mcp(&self.inner.cwd);
+                plugins.add(crate::builtins::mcp::explicit_mcp_plugin(
+                    &self.inner.cwd,
+                    explicit,
+                ));
+                return plugins;
+            }
             let mut servers = self.inner.extra_mcp.clone();
             servers.extend(options.extra_mcp.clone());
             return crate::builtins::plugins_with_mcp(
