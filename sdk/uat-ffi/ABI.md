@@ -56,8 +56,10 @@ Optional fields:
 | `headers` | Object of string names to string values, e.g. `{"X-Client":"example"}`. Default `{}`. |
 | `image_input` | Boolean, default false. Enable only for a model that accepts images. |
 | `hooks` | Optional lifecycle gates, disabled by default. Configure again on resume. |
+| `queue` | Boolean, default false. Set true for the [task queue](#task-queue) and `uat_v3_next_ex`. |
+| `reconcile_only` | Boolean, default false. Requires `queue:true` and an exact `resume` ID. Open for inspection and explicit reconciliation only. |
 
-`uat_v3_submit` takes a JSON object such as `{"content":[{"type":"text","text":"Inspect this"},{"type":"image","mimeType":"image/png","data":"..."}]}`. Supply ordered text and/or inline base64 image blocks. It returns a nonzero handle-local input ID on send, not proof of persistence. This implementation admits one input at a time and returns `BUSY` for competing submissions. Read the session stream with `uat_v3_next`; idle or concurrent reads return `INVALID` immediately. A successful read returns one frame tagged with its input ID:
+`uat_v3_submit` takes a JSON object such as `{"content":[{"type":"text","text":"Inspect this"},{"type":"image","mimeType":"image/png","data":"..."}]}`. Supply ordered text and/or inline base64 image blocks. It returns a nonzero handle-local operation ID on send, not proof of persistence. Default mode admits one input at a time and returns `BUSY` for competing submissions. Read the default stream with `uat_v3_next`; idle or concurrent reads return `INVALID` immediately. The following table describes default mode, where `frame.input_id` equals the operation ID.
 
 | Kind | Payload |
 | --- | --- |
@@ -74,6 +76,43 @@ The call status is separate from the frame status. Free each non-null buffer exa
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 
 Answer or cancel before blocking again on the same thread. `uat_v3_cancel`, `uat_v3_decide` and `uat_v3_respond` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and callbacks and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v3_close`, which cancels and drains unread frames within its own deadline and consumes the handle even on failure.
+
+### Task queue
+
+Set `queue:true` at open. Use one reader calling `uat_v3_next_ex(session, &frame, &op_id)` even while idle. A second reader, `next` or `cancel` on a queue handle, or `next_ex`, `command` or `shutdown` on a default handle returns `INVALID`. Submit and send commands from other threads while reading. Keep draining the stream while waiting for a particular result. A host decision for another operation may be needed first.
+
+`submit` accepts the usual input plus `mode` (`"prompt"` by default or `"steer"`). Both `submit` and `command` return a unique nonzero **operation ID** scoped to this handle. Only `ACCEPTED` confirms durable admission and supplies the **input ID** in `frame.input_id`. Both are `uint64_t` in C. In task and command JSON, encode IDs and pagination cursors as unsigned decimal strings without leading zeros. Never round them through a JavaScript Number. Preserve existing session event JSON unchanged.
+
+| Frame | Queue behavior |
+| --- | --- |
+| `HOOK`, `APPROVAL`, `CALLBACK` | Pass the **operation ID** and exact token to `decide` or `respond`. `before_input` has `input_id=0` and may overlap a different task's pending decision. Keep tokens separate. |
+| `ACCEPTED` (5) | Once per admitted submission, before its task events and host requests. JSON `{"input_id":"42","kind":"prompt"}` or kind `"steer"`. |
+| `UPDATE` | Session events belong to the executing task. Replay uses durable sequence ranges and never reissues host requests. Session-wide updates use zero IDs. Queue budget reports live in task records. |
+| `FINAL` | Once per submission on a healthy stream. Before admission, `input_id=0` with no bytes and an error status. After admission, the payload is the JSON task record even on failure. Use `text` only on success. |
+| `RESULT` (6) | Once per command, tagged with the command operation ID. `input_id=0`. `status=OK` carries the JSON below. Command errors carry a nonzero status and no bytes. |
+| `CLOSED` (7) | End of stream after shutdown. Both IDs are zero and there are no bytes. Join the reader and call `close` to release the handle. |
+
+Tasks execute serially. A steer absorbed at a model boundary uses its main task's budget and schema. `absorbed` is intermediate. Its final record retains `absorbed_by` and shares the main task's outcome, answer and budget. Count usage only once per `absorbed_by` or, when null, `input_id`. A late steer starts a separate turn with its own budget and schema. A failed turn leaves skipped work `unexecuted`. The task ledger determines completion even if session events arrive late.
+
+Send these UTF-8 JSON objects to `uat_v3_command`. Waits never consume a task result.
+
+| Command | Successful RESULT |
+| --- | --- |
+| `{"op":"get","input_id":"42"}` | Current task record, or `null` for a missing ID. |
+| `{"op":"wait","input_id":"42"}` | Terminal task record, `null` for a missing ID, or an immediate pending record with `orphaned:true` if no worker owns the task. |
+| `{"op":"list","after_input_id":"41","limit":50}` | `{"tasks":[...],"next_after":"42","has_more":true}` in increasing input ID order. Cursor is exclusive. Omit it for the first page. Limit defaults to 50, range 1 through 100. Follow `next_after` while `has_more` is true. |
+| `{"op":"cancel","op_id":"3"}` or `{"op":"cancel","input_id":"42"}` | `{"input_id":"42","absorbed_by":null}`. Before admission the input ID is null. An absorbed steer reports its main ID without cancelling it. Observe `FINAL` or query the ledger for the actual outcome. |
+| `{"op":"reconcile"}` | `{"reconciled":true}` on a reconciliation handle. Inspect the ledger again to see the affected tasks. |
+
+Cancel by submission operation ID even if `ACCEPTED` is still unread. The worker resolves the operation to the admitted task if persistence won the race. Cancellation never spills into the next task. Use the persistent input ID after consuming `FINAL` or reopening. A call returning `OK` confirms transmission only.
+
+Example task record (nullable fields use JSON null). `status` follows the v3 terminal codes and is null until terminal. `unexecuted` and `interrupted` use `FAILED`. `budget` is null or an object with `usage` and `exceeded` as in [task budgets](#task-budgets). Sequence bounds are inclusive.
+
+```json
+{"input_id":"42","kind":"prompt","state":"completed","status":0,"absorbed_by":null,"text":"Done","reason":null,"budget":null,"output_schema":null,"start_sequence":8,"end_sequence":12,"orphaned":false}
+```
+
+`uat_v3_shutdown` stops admission, cancels outstanding work and wakes an idle reader. Drain through `CLOSED` before exclusive `close`, or close exclusively to discard unread frames. A transport failure leaves outcomes uncertain. **Never resubmit automatically.** Reopening does not run pending tasks. For an unclean session open with `queue:true`, `reconcile_only:true` and `resume`, inspect `get`, `wait` or `list`, and explicitly `reconcile` to mark orphaned work `interrupted`. Close and reopen normally before submitting again.
 
 ### Lifecycle hooks
 
