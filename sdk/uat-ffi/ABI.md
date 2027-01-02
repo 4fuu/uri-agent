@@ -43,7 +43,9 @@ Run `cargo build --locked --offline --features agent-sample` and `python3 tests/
 
 `uat_v3_open` requires a fresh session and no v2 tools. Submit one turn with `uat_v2_submit`. Call `uat_v3_next` until a final answer or terminal status. It returns live session updates and separate approval requests; only an approval frame can be answered with `uat_v3_decide`. The token identifies one request in one turn on this handle. A successful decision sends permission, not confirmation of execution. Free every successful frame's bytes exactly once with `uat_v2_free`, even if the session has closed. `uat_v2_wait` rejects sample handles.
 
-While awaiting approval, decide or cancel before blocking again on the same thread. `uat_v2_cancel` may overlap a reader. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v2_close`, which cancels and drains unread frames within its own deadline. Lost updates, oversized frames and uncertain termination fail the transport with `UNKNOWN`; do not retry automatically. This fixture does not support resume, steer or queued turns.
+If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
+
+While awaiting approval, decide or cancel before blocking again on the same thread. `uat_v2_cancel` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v2_close`, which cancels and drains unread frames within its own deadline. Oversized frames and uncertain termination fail the transport with `UNKNOWN`; do not retry automatically. This fixture does not support resume, steer or queued turns.
 
 ## Native platform limits
 

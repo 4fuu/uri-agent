@@ -12,7 +12,8 @@ typedef struct {
 } sample_frame;
 
 /* One reader. On OK, free each buffer once with uat_v2_free, even after close.
-   UPDATE is SessionUpdate JSON, APPROVAL is request JSON, FINAL is plain text.
+   UPDATE is SessionUpdate JSON or a gap marker before durable replay.
+   APPROVAL is request JSON, FINAL is plain text. Cancel suppresses queued approvals.
    CANCELLED/FAILED end a turn; UNKNOWN poisons the handle. */
 int32_t uat_v3_next(const uat_v2_session *session, uint64_t id, sample_frame *out);
 /* May overlap next. Approval tokens are single-use. 0 denies, 1 allows. */

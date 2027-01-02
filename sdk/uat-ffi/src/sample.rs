@@ -53,11 +53,20 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, id: u64, out: *mut Fr
             }
             state.waiting = true;
         }
-        let reply = decode(Reader {
+        let mut reader = Reader {
             session,
             deadline: None,
-        });
-        let mut state = session.state.lock().map_err(|_| FAILED)?;
+        };
+        let (reply, mut state) = loop {
+            let reply = decode(&mut reader);
+            let state = session.state.lock().map_err(|_| FAILED)?;
+            if session.cancelled.load(Ordering::Acquire)
+                && matches!(reply, Ok(Reply::Approval { id: target, .. }) if target == id)
+            {
+                continue;
+            }
+            break (reply, state);
+        };
         state.waiting = false;
         let value = match reply {
             Ok(Reply::Update { id: target, json }) if target == id => {

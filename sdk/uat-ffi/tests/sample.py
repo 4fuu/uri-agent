@@ -31,7 +31,7 @@ class Provider(BaseHTTPRequestHandler):
                 delta['content'] = 'word ' * 60000
         else:
             assert last['role'] == 'tool' and last['tool_call_id'] == mode
-            expected = {'deny': 'denied by host', 'allow': 'marker created',
+            expected = {'deny': 'denied by host', 'lag': 'denied by host', 'allow': 'marker created',
                         'unknown': 'unknown model tool: write', 'invalid': 'no arguments allowed'}
             assert expected[mode] in str(last['content']), last
             assert marker.exists() == (mode == 'allow')
@@ -39,7 +39,10 @@ class Provider(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        for part, finish in [({'role': 'assistant', **delta}, None), ({}, reason)]:
+        parts = [({'role': 'assistant', **delta}, None), ({}, reason)]
+        if mode.startswith('lag') and last['role'] == 'user':
+            parts = [({'content': 'word '}, None)] * 3072 + parts
+        for part, finish in parts:
             choice = {'index': 0, 'delta': part, 'finish_reason': finish}
             event = {'id': 'test', 'model': 'fixture', 'choices': [choice]}
             self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
@@ -62,37 +65,49 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread', '-Iinclude',
                     'tests/sample.c', f'-L{lib}', f'-Wl,-rpath,{lib}', '-luat_ffi', '-o', exe], check=True)
     endpoint = f'http://127.0.0.1:{server.server_port}/v1'
-    for case in ('sequence', 'unknown', 'invalid', 'close', 'unread'):
+    for case in ('queued', 'lag-cancel', 'lag', 'lag-close', 'sequence', 'unknown', 'invalid', 'close', 'unread'):
         cwd, data = root / case, root / (case + '-data')
         cwd.mkdir()
         marker = cwd / 'uat-approved.txt'
         modes = ['cancel', 'deny', 'allow'] if case == 'sequence' else [case]
-        with subprocess.Popen([exe, endpoint, cwd, data, case], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, text=True) as child:
+        with tempfile.TemporaryFile(mode='w+') as log, subprocess.Popen(
+                [exe, endpoint, cwd, data, case], stdin=subprocess.PIPE, stdout=log, text=True) as child:
             try:
                 for mode in modes:
                     server.handle_request()
-                    if mode not in ('close', 'cancel', 'unread'):
+                    if mode not in ('close', 'cancel', 'unread', 'queued') and not mode.startswith('lag'):
                         server.handle_request()
-                if case == 'unread':
+                if case == 'unread' or case.startswith('lag'):
                     db = sqlite3.connect(f'file:{data}/sessions.db?mode=ro', uri=True)
                     end = time.monotonic() + 5
                     while not db.execute("SELECT 1 FROM events WHERE kind='tool_call'").fetchone():
                         assert time.monotonic() < end
                         time.sleep(0.01)
                     db.close()
-                output, _ = child.communicate('g' if case == 'unread' else None, timeout=6)
+                    child.stdin.write('g')
+                    child.stdin.flush()
+                    if case == 'lag':
+                        server.handle_request()
+                child.wait(timeout=6)
                 assert child.returncode == 0, child.returncode
+                log.seek(0)
+                output = log.read()
             finally:
                 if child.poll() is None:
                     child.kill()
         assert sorted(cwd.iterdir()) == ([marker] if case == 'sequence' else [])
         events = []
+        sequences = []
+        gaps = 0
         for line in output.splitlines():
             if line.startswith('1 '):
                 update = json.loads(line[2:])
                 if update['update'] == 'persisted':
                     events.append(update['event']['kind'])
+                    sequences.append(update['event']['sequence'])
+                elif update['update'] == 'gap':
+                    assert update['after'] == sequences[-1]
+                    gaps += 1
             elif line.startswith('2 '):
                 assert json.loads(line[2:]) == {'tool': 'create_marker', 'arguments': {}, 'path': marker.name}
                 events.append('approval')
@@ -102,17 +117,26 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         significant = [e for e in events if e in ('tool_call', 'approval', 'tool_result', 'turn_finished', 'cancelled') or e.startswith('0 ')]
         expected = []
         for mode in modes:
-            if mode == 'unread':
+            if mode in ('unread', 'lag-close'):
                 continue
             expected.append('tool_call')
-            if mode not in ('unknown', 'invalid'):
+            if mode not in ('unknown', 'invalid', 'queued', 'lag-cancel'):
                 expected.append('approval')
             if mode != 'close':
-                expected.extend(['tool_result', 'turn_finished', 'cancelled' if mode == 'cancel' else '0 ' + mode])
+                cancelled = mode in ('cancel', 'queued', 'lag-cancel')
+                expected.extend(['tool_result', 'turn_finished', 'cancelled' if cancelled else '0 ' + mode])
         assert significant == expected, significant
-        print(case, significant, 'marker:', marker.exists())
+        if case.startswith('lag'):
+            db = sqlite3.connect(f'file:{data}/sessions.db?mode=ro', uri=True)
+            rows = db.execute('SELECT sequence,kind FROM events ORDER BY sequence').fetchall()
+            db.close()
+            assert rows[-1][1] == 'turn_finished' and sum(k == 'turn_finished' for _, k in rows) == 1
+            if case != 'lag-close':
+                assert gaps and sequences == [n for n, k in rows if k not in ('session_created', 'session_context')], (gaps, sequences, rows)
+        print(case, significant, 'marker:', marker.exists(), 'gaps:', gaps)
 
     for paused in (False, True):
+        mode = 'unread'
         data = root / f'pressure-{paused}'
         host, peer = socket.socketpair()
         peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)

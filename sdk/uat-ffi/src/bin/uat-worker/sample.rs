@@ -1,8 +1,10 @@
 use super::*;
+use anyhow::Context;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::sync::{broadcast, oneshot};
 use uat_core::prelude::{ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost};
+use uat_core::session::SessionUpdate;
 
 const FILE: &str = "uat-approved.txt";
 
@@ -47,8 +49,8 @@ impl ModelTool for Marker {
 pub async fn serve(
     agent: AgentHandle,
     mut socket: impl Write + Send + 'static,
-    mut commands: mpsc::Receiver<Control>,
-    mut approvals: mpsc::Receiver<oneshot::Sender<bool>>,
+    commands: mpsc::Receiver<Control>,
+    approvals: mpsc::Receiver<oneshot::Sender<bool>>,
 ) -> Result<()> {
     let (output, mut frames) = mpsc::channel::<Vec<u8>>(8);
     let writer = std::thread::spawn(move || -> io::Result<()> {
@@ -60,8 +62,32 @@ pub async fn serve(
     output
         .send(encode(&Reply::ReadyV3(agent.session_id().into()))?)
         .await?;
+    let result = run(&agent, &output, commands, approvals).await;
+    agent.close().await;
+    result?;
+    output.send(encode(&Reply::Closed)?).await?;
+    drop(output);
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("writer panicked"))??;
+    Ok(())
+}
+
+async fn run(
+    agent: &AgentHandle,
+    output: &mpsc::Sender<Vec<u8>>,
+    mut commands: mpsc::Receiver<Control>,
+    mut approvals: mpsc::Receiver<oneshot::Sender<bool>>,
+) -> Result<()> {
     let mut last = 0;
     let mut request = 0_u64;
+    let session = agent.services().runtime.session();
+    let mut sequence = session
+        .tail_events(1)
+        .await?
+        .last()
+        .context("missing initial event")?
+        .sequence;
     while let Some(command) = commands.recv().await {
         let (id, prompt) = match command {
             Control::Close => break,
@@ -70,7 +96,8 @@ pub async fn serve(
             _ => anyhow::bail!("unexpected command"),
         };
         last = id;
-        let mut updates = agent.services().runtime.session().subscribe();
+        let mut updates = session.subscribe();
+        let mut replay = false;
         let update = |event| {
             encode(&Reply::Update {
                 id,
@@ -83,7 +110,8 @@ pub async fn serve(
         let mut pending: Option<oneshot::Sender<bool>> = None;
         let mut outgoing = None;
         let mut closing = false;
-        let settled = loop {
+        let mut settled = None;
+        while settled.is_none() || outgoing.is_some() || replay || !updates.is_empty() {
             tokio::select! {
                 biased;
                 control = commands.recv(), if !closing => match control {
@@ -101,9 +129,35 @@ pub async fn serve(
                     _ => anyhow::bail!("unexpected command during submission"),
                 },
                 slot = output.reserve(), if outgoing.is_some() => slot?.send(outgoing.take().unwrap()),
-                event = updates.recv(), if outgoing.is_none() => outgoing = Some(update(event?)?),
-                result = &mut turn => break result?,
-                Some(reply) = approvals.recv(), if outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() => {
+                result = &mut turn, if settled.is_none() => settled = Some(result?),
+                page = session.events_after(sequence, 1), if replay && outgoing.is_none() => {
+                    if let Some(event) = page?.pop() {
+                        sequence = event.sequence;
+                        outgoing = Some(update(SessionUpdate::Persisted(event))?);
+                    } else {
+                        replay = false;
+                    }
+                }
+                event = updates.recv(), if !replay && outgoing.is_none() => match event {
+                    Ok(event) => {
+                        if let SessionUpdate::Persisted(record) = &event {
+                            if record.sequence <= sequence {
+                                continue;
+                            }
+                            sequence = record.sequence;
+                        }
+                        outgoing = Some(update(event)?);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        updates = session.subscribe();
+                        replay = true;
+                        outgoing = Some(encode(&Reply::Update { id,
+                            json: json!({"update":"gap", "after":sequence}).to_string()
+                        })?);
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+                Some(reply) = approvals.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
                     if reply.is_closed() {
                         continue;
                     }
@@ -114,17 +168,8 @@ pub async fn serve(
                     })?);
                 }
             }
-        };
-        if let Some(frame) = outgoing {
-            output.send(frame).await?;
         }
-        loop {
-            match updates.try_recv() {
-                Ok(event) => output.send(update(event)?).await?,
-                Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let settled = settled.unwrap();
         let result = match settled.outcome {
             TurnOutcome::Completed => settled.text.ok_or(FAILED),
             TurnOutcome::Cancelled => Err(CANCELLED),
@@ -135,11 +180,5 @@ pub async fn serve(
             break;
         }
     }
-    agent.close().await;
-    output.send(encode(&Reply::Closed)?).await?;
-    drop(output);
-    writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("writer panicked"))??;
     Ok(())
 }
