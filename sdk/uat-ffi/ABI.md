@@ -223,6 +223,16 @@ reap SDK children, and must not fork and retain copies of live handle sockets.
 Linux containers need an init that reaps orphans. On every platform the host
 must preserve SDK ownership of the child and transport handles.
 
+When v3 enables `bash` on Unix, a separate supervisor starts the shell in
+the supervisor's own session and process group. It kills that group when
+the shell exits or the worker closes its control socket, including on
+timeout, cancellation and worker death. Background jobs in that group
+cannot be used as persistent services. Cleanup is asynchronous. A terminal
+frame does not certify that every child has been reaped. An init that does
+not reap orphans can accumulate zombies. Processes that leave the group
+escape this cleanup, and a command can interfere with its supervisor.
+This is not a sandbox.
+
 The ABI waits for a matching protocol hello before sending request bytes
 (including credentials) over private IPC (Unix worker fd 0; Windows named pipes).
 The hello checks compatibility, not authenticity: anyone able to replace the

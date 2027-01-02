@@ -148,7 +148,7 @@ impl Drop for ProcessTree {
 }
 
 #[cfg(unix)]
-fn configure_command(command: &mut Command, interruptible: bool) {
+pub(crate) fn configure_command(command: &mut Command, interruptible: bool) {
     use std::os::unix::process::CommandExt;
 
     // setsid() creates the process group (pgid == pid) and drops the

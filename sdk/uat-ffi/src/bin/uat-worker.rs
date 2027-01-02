@@ -141,8 +141,64 @@ fn lock(data: &Path) -> Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+async fn guard_bash() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let pid = std::process::id() as libc::pid_t;
+    ensure!(
+        pid > 1 && unsafe { libc::getsid(0) == pid && libc::getpgrp() == pid },
+        "expected isolated command session"
+    );
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    socket.peer_addr()?;
+    socket.set_nonblocking(true)?;
+    let mut control = tokio::net::UnixStream::from_std(socket)?;
+    let size = control.read_u64().await?;
+    ensure!(
+        (1..=MAX_FRAME as u64).contains(&size),
+        "invalid command length"
+    );
+    let mut script = vec![0; size as usize];
+    control.read_exact(&mut script).await?;
+    let mut shell = tokio::process::Command::new("bash")
+        .args(["--noprofile", "--norc"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let run = async {
+        let mut input = shell.stdin.take().unwrap();
+        if let Err(error) = input.write_all(&script).await
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error);
+        }
+        drop(input);
+        shell.wait().await
+    };
+    tokio::select! {
+        biased;
+        _ = control.read_u8() => {}
+        result = run => if let Ok(status) = result {
+            let _ = control.write_i32(status.into_raw()).await;
+        }
+    }
+    // The supervisor is still its own session and process-group leader, even if bash exited.
+    unsafe {
+        libc::kill(0, libc::SIGKILL);
+    }
+    anyhow::bail!("cannot stop command group")
+}
+
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--guard-bash")
+    {
+        return guard_bash().await;
+    }
     let (mut input, mut socket) = transport()?;
     socket.write_all(HELLO)?;
     let open: Open = decode(&mut input)?;
