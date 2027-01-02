@@ -4,7 +4,14 @@ pub use budget::{
     ModelPricing, TaskBudget, TaskBudgetReport, is_budget_exceeded_message,
 };
 
+pub mod tasks;
+pub use tasks::{
+    MAX_TASK_PAGE_SIZE, TaskExecutionContext, TaskFailure, TaskFailureKind, TaskOptions,
+    TaskOutputValidator, TaskPage, TaskRecord, TaskState, current_task_context,
+};
+
 use self::budget::{BudgetRuntimeState, TaskBudgetTracker};
+use self::tasks::task_record_from_raw;
 use crate::agent::{AgentPrompt, PromptContent, SubmitKind};
 use crate::builtins::context::ContextState;
 use crate::catalog::{ModelCost, ModelLimits};
@@ -324,6 +331,11 @@ pub struct AgentRuntime {
     mutation_lock: OnceLock<Arc<Mutex<()>>>,
     task_budget: SyncRwLock<TaskBudget>,
     budget_state: std::sync::Mutex<BudgetRuntimeState>,
+    task_session: AtomicBool,
+    task_reconcile_required: AtomicBool,
+    task_live_ids: std::sync::Mutex<HashSet<u64>>,
+    task_notify: tokio::sync::Notify,
+    task_validator: std::sync::Mutex<Option<Arc<dyn TaskOutputValidator>>>,
 }
 
 #[async_trait]
@@ -377,6 +389,11 @@ impl AgentRuntime {
             mutation_lock: OnceLock::new(),
             task_budget: SyncRwLock::new(TaskBudget::default()),
             budget_state: std::sync::Mutex::new(BudgetRuntimeState::default()),
+            task_session: AtomicBool::new(false),
+            task_reconcile_required: AtomicBool::new(false),
+            task_live_ids: std::sync::Mutex::new(HashSet::new()),
+            task_notify: tokio::sync::Notify::new(),
+            task_validator: std::sync::Mutex::new(None),
         }
     }
 
@@ -634,6 +651,143 @@ impl AgentRuntime {
         }
     }
 
+    pub fn task_session(&self) -> bool {
+        self.task_session.load(Ordering::Acquire)
+    }
+
+    pub fn task_reconcile_required(&self) -> bool {
+        self.task_reconcile_required.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_task_session(&self, value: bool) {
+        self.task_session.store(value, Ordering::Release);
+    }
+
+    pub(crate) fn set_task_reconcile_required(&self, value: bool) {
+        self.task_reconcile_required.store(value, Ordering::Release);
+    }
+
+    /// Install the synchronous task output validator once before any tasks are active.
+    /// Once configured it cannot be replaced or cleared while the runtime lives.
+    pub async fn set_task_output_validator(
+        &self,
+        validator: Option<Arc<dyn TaskOutputValidator>>,
+    ) -> Result<()> {
+        if self.turn_running().await || !self.pending.lock().await.messages.is_empty() {
+            bail!("cannot set task output validator while tasks are active");
+        }
+        let mut slot = self
+            .task_validator
+            .lock()
+            .expect("task validator lock poisoned");
+        if let Some(existing) = slot.as_ref() {
+            if let Some(next) = validator.as_ref()
+                && Arc::ptr_eq(existing, next)
+            {
+                return Ok(());
+            }
+            bail!("task output validator cannot be changed after it is set");
+        }
+        *slot = validator;
+        Ok(())
+    }
+
+    pub async fn task_result(&self, input_id: u64) -> Result<Option<TaskRecord>> {
+        let id = i64::try_from(input_id).map_err(|_| anyhow!("invalid task input_id"))?;
+        let Some(raw) = self.session.load_task_record(id).await? else {
+            return Ok(None);
+        };
+        let record = task_record_from_raw(raw, false)?;
+        Ok(Some(self.decorate_task_record(record).await))
+    }
+
+    pub async fn task_results(
+        &self,
+        after_input_id: Option<u64>,
+        limit: usize,
+    ) -> Result<TaskPage> {
+        if limit == 0 || limit > MAX_TASK_PAGE_SIZE {
+            bail!("task page limit must be between 1 and {MAX_TASK_PAGE_SIZE}");
+        }
+        let after = match after_input_id {
+            Some(value) => i64::try_from(value).map_err(|_| anyhow!("invalid after_input_id"))?,
+            None => 0,
+        };
+        let mut raws = self
+            .session
+            .load_task_records_page(after, limit.saturating_add(1))
+            .await?;
+        let has_more = raws.len() > limit;
+        if has_more {
+            raws.truncate(limit);
+        }
+        let mut tasks = Vec::with_capacity(raws.len());
+        for raw in raws {
+            let record = task_record_from_raw(raw, false)?;
+            tasks.push(self.decorate_task_record(record).await);
+        }
+        let next_after = if has_more {
+            tasks.last().map(|task| task.input_id)
+        } else {
+            None
+        };
+        Ok(TaskPage {
+            tasks,
+            next_after,
+            has_more,
+        })
+    }
+
+    pub async fn wait_for_task(&self, input_id: u64) -> Result<Option<TaskRecord>> {
+        loop {
+            // Register wakeup interest before reading SQLite so commits between the
+            // read and await cannot be missed. Notifications carry no payload.
+            let notified = self.task_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let Some(record) = self.task_result(input_id).await? else {
+                return Ok(None);
+            };
+            if record.state.is_terminal() || record.orphaned {
+                return Ok(Some(record));
+            }
+            notified.await;
+        }
+    }
+
+    async fn decorate_task_record(&self, mut record: TaskRecord) -> TaskRecord {
+        if record.state.is_terminal() {
+            record.orphaned = false;
+            return record;
+        }
+        let live = self
+            .task_live_ids
+            .lock()
+            .expect("task live ids lock poisoned");
+        let is_live = live.contains(&record.input_id)
+            || record.absorbed_by.is_some_and(|main| live.contains(&main));
+        record.orphaned = !is_live;
+        record
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_task_live(&self, input_id: u64, live: bool) {
+        let mut set = self
+            .task_live_ids
+            .lock()
+            .expect("task live ids lock poisoned");
+        if live {
+            set.insert(input_id);
+        } else {
+            set.remove(&input_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_task_change(&self) {
+        self.task_notify.notify_waiters();
+    }
+
     pub async fn set_backend(
         &self,
         backend: Option<Arc<dyn ModelBackend>>,
@@ -815,6 +969,9 @@ impl AgentRuntime {
         kind: SubmitKind,
         budget: Option<TaskBudget>,
     ) -> Result<PendingMessage> {
+        if self.task_session.load(Ordering::Acquire) {
+            bail!("task-mode session does not accept non-task submissions");
+        }
         let (prompt, content) = self.prepared_submission(prompt).await?;
         let (message, kind) = {
             let mut pending = self.pending.lock().await;
@@ -893,6 +1050,9 @@ impl AgentRuntime {
         observer: Option<(TurnReply, &mut broadcast::Receiver<SessionUpdate>)>,
         budget: Option<TaskBudget>,
     ) -> Result<PendingMessage> {
+        if self.task_session.load(Ordering::Acquire) {
+            bail!("task-mode session does not accept non-task submissions");
+        }
         let (prompt, content) = self.prepared_submission(prompt).await?;
 
         let mut active = self.active_turn.lock().await;
@@ -935,6 +1095,9 @@ impl AgentRuntime {
     /// Continue durable input after reopening an Agent. A lone Steer is
     /// promoted to Prompt because there is no active model boundary to steer.
     pub async fn resume_pending(self: &Arc<Self>) -> Result<bool> {
+        if self.task_session.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         self.prepare_context().await?;
         {
             let mut pending = self.pending.lock().await;
