@@ -275,6 +275,12 @@ pub async fn serve(
         binding["custom_tools_sha256"] =
             json!(Sha256::digest(serde_json::to_vec(&declarations)?).as_slice());
     }
+    if let Some(explicit) = &opts.explicit_mcp {
+        let mut value = serde_json::to_value(explicit)?;
+        value.sort_all_objects();
+        binding["explicit_mcp_sha256"] =
+            json!(Sha256::digest(serde_json::to_vec(&value)?).as_slice());
+    }
     let mut model = DirectModelBuilder::new(&opts.model, opts.endpoint, opts.key)
         .api(api)
         .provider(provider)
@@ -293,11 +299,16 @@ pub async fn serve(
     let (requests, incoming) = mpsc::channel(1);
     let hooks = opts.hooks.unwrap_or_default();
     let before_input = hooks.before_input.then(|| requests.clone());
-    let host = AgentHost::builder()
+    let explicit_mcp = opts.explicit_mcp.clone();
+    let allowed_tools: std::collections::HashSet<String> = opts.tools.iter().cloned().collect();
+    let explicit_servers: Option<std::collections::BTreeSet<String>> = explicit_mcp
+        .as_ref()
+        .map(|map| map.keys().cloned().collect());
+    let mut host_builder = AgentHost::builder()
         .working_directory(&opts.cwd)
         .data_directory(opts.data)
         .builtin_plugins(true)
-        .mcp(false)
+        .mcp(explicit_mcp.is_some())
         .local_tools_only(true)
         .plugin(SessionTools {
             read,
@@ -316,10 +327,30 @@ pub async fn serve(
                 before_model: hooks.before_model.then(|| requests.clone()),
             }),
             limits,
-        )
+        );
+    if let Some(explicit) = &explicit_mcp {
+        host_builder = host_builder.explicit_mcp(explicit.clone());
+    }
+    let host = host_builder
         .tool_authorizer(move |call| {
             let requests = requests.clone();
+            let allowed_tools = allowed_tools.clone();
+            let explicit_servers = explicit_servers.clone();
             async move {
+                let whitelisted = if call.name == "mcp" {
+                    match &explicit_servers {
+                        Some(servers) => match call.arguments["server"].as_str() {
+                            Some(server) => servers.contains(server),
+                            None => call.arguments["op"].as_str() == Some("list_servers"),
+                        },
+                        None => false,
+                    }
+                } else {
+                    allowed_tools.contains(&call.name)
+                };
+                if !whitelisted {
+                    return Ok(false);
+                }
                 Ok(matches!(
                     ask(
                         &requests,

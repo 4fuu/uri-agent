@@ -414,6 +414,23 @@ impl McpRuntime {
         if explicit_only {
             crate::process::sanitize_command_environment(&mut command);
         }
+        #[cfg(target_os = "linux")]
+        if explicit_only {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            // SAFETY: prctl and getppid are async-signal-safe syscalls.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
         command
             .args(args)
             .current_dir(cwd.map_or_else(
