@@ -231,7 +231,7 @@ impl Turn {
         match reply {
             Ok(Reply::Settled {
                 id: actual,
-                result: Err(INVALID_OUTPUT | INVALID_SCHEMA),
+                result: Err(INVALID_OUTPUT | INVALID_SCHEMA | BUDGET_EXCEEDED),
             }) if self.v3 && actual == id => Err(FAILED),
             Ok(Reply::Settled { id: actual, result })
                 if actual == id && matches!(result, Ok(_) | Err(FAILED | CANCELLED)) =>
