@@ -76,7 +76,7 @@ Optional fields:
 | `image_input` | Boolean, default false. Enable only for a model that accepts images. |
 | `hooks` | Optional lifecycle gates, disabled by default. Configure again on resume. |
 | `queue` | Boolean, default false. Set true for the [task queue](#task-queue) and `uat_v3_next_ex`. |
-| `reconcile_only` | Boolean, default false. Requires `queue:true` and an exact `resume` ID. Open for inspection and explicit reconciliation only. |
+| `reconcile_only` | Boolean, default false. Requires `queue:true` and an exact `resume` ID. Open for inspection and explicit reconciliation only. Supply the original MCP configuration for identity checks. The worker does not start or contact these servers during reconciliation. |
 
 `uat_v3_submit` takes a JSON object such as `{"content":[{"type":"text","text":"Inspect this"},{"type":"image","mimeType":"image/png","data":"..."}]}`. Supply ordered text and/or inline base64 image blocks. It returns a nonzero handle-local operation ID on send, not proof of persistence. Default mode admits one input at a time and returns `BUSY` for competing submissions. Read the default stream with `uat_v3_next`; idle or concurrent reads return `INVALID` immediately. The following table describes default mode, where `frame.input_id` equals the operation ID.
 

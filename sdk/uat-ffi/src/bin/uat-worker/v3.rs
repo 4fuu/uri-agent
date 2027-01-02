@@ -299,7 +299,7 @@ pub async fn serve(
     let (requests, incoming) = mpsc::channel(1);
     let hooks = opts.hooks.unwrap_or_default();
     let before_input = hooks.before_input.then(|| requests.clone());
-    let explicit_mcp = opts.explicit_mcp.clone();
+    let explicit_mcp = opts.explicit_mcp.filter(|_| !opts.reconcile_only);
     let allowed_tools: std::collections::HashSet<String> = opts.tools.iter().cloned().collect();
     let explicit_servers: Option<std::collections::BTreeSet<String>> = explicit_mcp
         .as_ref()
@@ -328,8 +328,8 @@ pub async fn serve(
             }),
             limits,
         );
-    if let Some(explicit) = &explicit_mcp {
-        host_builder = host_builder.explicit_mcp(explicit.clone());
+    if let Some(explicit) = explicit_mcp {
+        host_builder = host_builder.explicit_mcp(explicit);
     }
     let host = host_builder
         .tool_authorizer(move |call| {

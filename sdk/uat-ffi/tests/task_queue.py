@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import psutil
+from mcp import FIXTURE
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -359,7 +360,13 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
             shutdown()
     print('targeted cancellation continued the queue, rejection stopped it')
 
-    with session(tools=['write'], close_status='5') as crash_sid:
+    fixture = root / 'server.py'
+    fixture.write_text(FIXTURE)
+    starts = root / 'starts.log'
+    explicit = {'shared': dict(description='Recovery probe', transport='stdio', command=sys.executable,
+                               args=[str(fixture), str(starts), 'normal'])}
+    with session(tools=['write'], explicit_mcp=explicit, close_status='5') as crash_sid:
+        assert starts.read_text().startswith('START ')
         question, answer, structured = 'running', None, False
         active = submit(question)
         running = accepted(active)
@@ -382,7 +389,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         worker, = psutil.Process(child.pid).children()
         assert Path(worker.exe()).samefile(lib / ('uat-worker.exe' if os.name == 'nt' else 'uat-worker'))
         worker.kill()
-    with session(resume=crash_sid, tools=['write'], reconcile_only=True):
+    with session(resume=crash_sid, tools=['write'], explicit_mcp=explicit, reconcile_only=True):
         for task in (running, absorbed, queued):
             assert command('wait', input_id=task)['orphaned']
             assert call('c ' + json.dumps(dict(op='cancel', input_id=task))) == '1 0'
@@ -391,7 +398,9 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
                             (queued, 'unexecuted'), (cancelled, 'cancelled')]:
             assert command('get', input_id=task)['state'] == state
         shutdown()
-    with session(resume=crash_sid, tools=['write']):
+    assert starts.read_text().count('START ') == 1, 'reconciliation must not start MCP servers'
+    with session(resume=crash_sid, tools=['write'], explicit_mcp=explicit):
+        assert starts.read_text().count('START ') == 2
         assert command('wait', input_id=running)['state'] == 'interrupted'
         shutdown()
     assert not select.select([server], [], [], 0)[0]
