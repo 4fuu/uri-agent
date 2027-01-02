@@ -693,12 +693,17 @@ impl AgentHost {
             .set_task_authorized(!matches!(task_policy, TaskOpenPolicy::None));
         if session_is_task {
             services.runtime.set_task_session(true);
+            let stored_pending = session.pending_inputs().await?;
             let reconcile_required = matches!(task_policy, TaskOpenPolicy::Reconcile)
-                || !session.pending_inputs().await?.is_empty()
+                || !stored_pending.is_empty()
                 || session.has_unfinished_task_records().await?;
             services
                 .runtime
                 .set_task_reconcile_required(reconcile_required);
+            services
+                .runtime
+                .restore_passive_task_inputs(stored_pending)
+                .await;
         }
         if let Err(error) = services.runtime.prepare_context().await {
             services.runtime.shutdown().await;
