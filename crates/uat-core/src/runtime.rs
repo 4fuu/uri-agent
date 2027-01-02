@@ -1,6 +1,13 @@
+pub mod budget;
+pub use budget::{
+    BUDGET_EXCEEDED_MESSAGE_PREFIX, BudgetConsumption, BudgetExceeded, BudgetLimitKind,
+    ModelPricing, TaskBudget, TaskBudgetReport, is_budget_exceeded_message,
+};
+
+use self::budget::{BudgetRuntimeState, TaskBudgetTracker};
 use crate::agent::{AgentPrompt, PromptContent, SubmitKind};
 use crate::builtins::context::ContextState;
-use crate::catalog::ModelLimits;
+use crate::catalog::{ModelCost, ModelLimits};
 use crate::context_block::escape_text;
 use crate::context_meter;
 use crate::model::{
@@ -254,6 +261,9 @@ pub struct TurnResult {
     pub session_id: String,
     pub outcome: TurnOutcome,
     pub text: Option<String>,
+    /// Limits and reported consumption for a budgeted turn. `None` when the
+    /// turn ran without a budget (the default).
+    pub budget: Option<TaskBudgetReport>,
 }
 
 type TurnReply = oneshot::Sender<(TurnResult, Option<u64>)>;
@@ -264,6 +274,7 @@ struct PendingMessageEntry {
     message: PendingMessage,
     content: Vec<UserContent>,
     visible: bool,
+    budget: Option<TaskBudget>,
 }
 
 struct InputDelivery {
@@ -288,6 +299,7 @@ fn pending_entry(input: PendingInput) -> PendingMessageEntry {
         },
         content: input.content,
         visible: input.visible,
+        budget: None,
     }
 }
 
@@ -310,6 +322,8 @@ pub struct AgentRuntime {
     turn_completions: broadcast::Sender<TurnCompletion>,
     pending_restored: OnceCell<()>,
     mutation_lock: OnceLock<Arc<Mutex<()>>>,
+    task_budget: SyncRwLock<TaskBudget>,
+    budget_state: std::sync::Mutex<BudgetRuntimeState>,
 }
 
 #[async_trait]
@@ -361,6 +375,8 @@ impl AgentRuntime {
             turn_completions,
             pending_restored: OnceCell::new(),
             mutation_lock: OnceLock::new(),
+            task_budget: SyncRwLock::new(TaskBudget::default()),
+            budget_state: std::sync::Mutex::new(BudgetRuntimeState::default()),
         }
     }
 
@@ -556,6 +572,68 @@ impl AgentRuntime {
         *self.max_output_tokens.write().await = max_output_tokens;
     }
 
+    /// Set the default budget for future turns on this runtime. Each newly
+    /// started turn receives its own allowance and consumption counters; a
+    /// turn already in progress keeps the budget it started with. Passing
+    /// `TaskBudget::default()` restores the unlimited default.
+    pub fn set_task_budget(&self, budget: TaskBudget) -> Result<()> {
+        budget.validate()?;
+        *self.task_budget.write().expect("task budget lock poisoned") = budget;
+        Ok(())
+    }
+
+    /// The current default budget applied to new turns without their own budget.
+    pub fn task_budget(&self) -> TaskBudget {
+        self.task_budget
+            .read()
+            .expect("task budget lock poisoned")
+            .clone()
+    }
+
+    /// Live reported consumption for the active budgeted turn, if any.
+    pub fn active_task_budget_usage(&self) -> Option<BudgetConsumption> {
+        self.budget_state
+            .lock()
+            .expect("budget state lock poisoned")
+            .active
+            .clone()
+    }
+
+    /// Completed budget report for a recent turn by submission ID. The most
+    /// recent 64 budgeted turns are retained; `TurnResult.budget` and session
+    /// events remain the authoritative per-submission records.
+    pub fn turn_budget_report(&self, submission_id: u64) -> Option<TaskBudgetReport> {
+        self.budget_state
+            .lock()
+            .expect("budget state lock poisoned")
+            .recent
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == submission_id)
+            .map(|(_, report)| report.clone())
+    }
+
+    fn update_active_budget(&self, budget: &TaskBudgetTracker) {
+        if !budget.enabled() {
+            return;
+        }
+        self.budget_state
+            .lock()
+            .expect("budget state lock poisoned")
+            .active = Some(budget.usage().clone());
+    }
+
+    fn record_completed_budget(&self, submission_id: u64, report: &TaskBudgetReport) {
+        let mut state = self
+            .budget_state
+            .lock()
+            .expect("budget state lock poisoned");
+        state.recent.push_back((submission_id, report.clone()));
+        while state.recent.len() > budget::MAX_BUDGET_REPORTS {
+            state.recent.pop_front();
+        }
+    }
+
     pub async fn set_backend(
         &self,
         backend: Option<Arc<dyn ModelBackend>>,
@@ -636,6 +714,7 @@ impl AgentRuntime {
         prompt: &str,
         content: Vec<UserContent>,
         visible: bool,
+        budget: Option<TaskBudget>,
     ) -> Result<PendingMessageEntry> {
         let persistent_id = self
             .session
@@ -650,6 +729,7 @@ impl AgentRuntime {
             },
             content,
             visible,
+            budget,
         })
     }
 
@@ -701,6 +781,40 @@ impl AgentRuntime {
         prompt: AgentPrompt,
         kind: SubmitKind,
     ) -> Result<PendingMessage> {
+        self.submit_prompt_inner(prompt, kind, None).await
+    }
+
+    /// Submit input with its own budget. If absorbed into an active turn as a
+    /// steer, the active turn's budget continues unchanged. If it starts a new
+    /// turn (immediately or later from the queue), that turn uses `budget`
+    /// instead of the runtime default.
+    pub async fn submit_prompt_with_budget(
+        self: &Arc<Self>,
+        prompt: AgentPrompt,
+        kind: SubmitKind,
+        budget: TaskBudget,
+    ) -> Result<PendingMessage> {
+        budget.validate()?;
+        self.submit_prompt_inner(prompt, kind, Some(budget)).await
+    }
+
+    /// Text convenience wrapper for [`Self::submit_prompt_with_budget`].
+    pub async fn submit_with_budget(
+        self: &Arc<Self>,
+        prompt: String,
+        kind: SubmitKind,
+        budget: TaskBudget,
+    ) -> Result<PendingMessage> {
+        self.submit_prompt_with_budget(AgentPrompt::text(prompt), kind, budget)
+            .await
+    }
+
+    async fn submit_prompt_inner(
+        self: &Arc<Self>,
+        prompt: AgentPrompt,
+        kind: SubmitKind,
+        budget: Option<TaskBudget>,
+    ) -> Result<PendingMessage> {
         let (prompt, content) = self.prepared_submission(prompt).await?;
         let (message, kind) = {
             let mut pending = self.pending.lock().await;
@@ -712,7 +826,7 @@ impl AgentRuntime {
                 kind => kind,
             };
             let entry = self
-                .persist_pending_entry(kind, &prompt, content, true)
+                .persist_pending_entry(kind, &prompt, content, true, budget)
                 .await?;
             let message = entry.message.clone();
             pending.messages.push_back(entry);
@@ -741,10 +855,43 @@ impl AgentRuntime {
         self.start_exclusive(prompt, None).await
     }
 
+    /// Start one exclusive turn carrying its own budget without changing the
+    /// runtime default. Pair with `subscribe_turn_completions` and
+    /// `turn_budget_report` (or session events) to observe its terminal state.
+    pub async fn submit_exclusive_with_budget(
+        self: &Arc<Self>,
+        prompt: String,
+        budget: TaskBudget,
+    ) -> Result<PendingMessage> {
+        self.submit_prompt_exclusive_with_budget(AgentPrompt::text(prompt), budget)
+            .await
+    }
+
+    /// Image-capable counterpart of [`Self::submit_exclusive_with_budget`].
+    pub async fn submit_prompt_exclusive_with_budget(
+        self: &Arc<Self>,
+        prompt: AgentPrompt,
+        budget: TaskBudget,
+    ) -> Result<PendingMessage> {
+        budget.validate()?;
+        self.start_exclusive_with_budget(prompt, None, Some(budget))
+            .await
+    }
+
     pub(crate) async fn start_exclusive(
         self: &Arc<Self>,
         prompt: AgentPrompt,
         observer: Option<(TurnReply, &mut broadcast::Receiver<SessionUpdate>)>,
+    ) -> Result<PendingMessage> {
+        self.start_exclusive_with_budget(prompt, observer, None)
+            .await
+    }
+
+    async fn start_exclusive_with_budget(
+        self: &Arc<Self>,
+        prompt: AgentPrompt,
+        observer: Option<(TurnReply, &mut broadcast::Receiver<SessionUpdate>)>,
+        budget: Option<TaskBudget>,
     ) -> Result<PendingMessage> {
         let (prompt, content) = self.prepared_submission(prompt).await?;
 
@@ -761,7 +908,7 @@ impl AgentRuntime {
                 bail!("the session has pending native input")
             }
             let input = self
-                .persist_pending_entry(SubmitKind::Prompt, &prompt, content, true)
+                .persist_pending_entry(SubmitKind::Prompt, &prompt, content, true, budget)
                 .await?;
             pending.accepting = true;
             self.publish_pending(&pending);
@@ -908,6 +1055,14 @@ impl AgentRuntime {
         let mut take_initial_steer = true;
         loop {
             let mut input_delivered = false;
+            let turn_budget = input.budget.clone().unwrap_or_else(|| self.task_budget());
+            let mut budget_tracker = TaskBudgetTracker::new(turn_budget);
+            if budget_tracker.enabled() {
+                self.budget_state
+                    .lock()
+                    .expect("budget state lock poisoned")
+                    .active = Some(budget_tracker.usage().clone());
+            }
             let result = AssertUnwindSafe(self.run_turn_with_cancel(
                 input.message.text.clone(),
                 input.content.clone(),
@@ -918,9 +1073,14 @@ impl AgentRuntime {
                 },
                 &mut input_delivered,
                 &mut cancel,
+                &mut budget_tracker,
             ))
             .catch_unwind()
             .await;
+            self.budget_state
+                .lock()
+                .expect("budget state lock poisoned")
+                .active = None;
             let result = match result {
                 Ok(result) => result,
                 Err(_) => {
@@ -934,7 +1094,16 @@ impl AgentRuntime {
                     self.session.append_batch(events).await.and(Err(error))
                 }
             };
+            let budget_exceeded = result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<BudgetExceeded>())
+                .cloned();
+            let budget_report = budget_tracker.report(budget_exceeded);
             let submission_id = input.message.id;
+            if let Some(report) = &budget_report {
+                self.record_completed_budget(submission_id, report);
+            }
             let (outcome, text) = match result {
                 Ok(ToolLoopOutcome::Completed(text)) => (TurnOutcome::Completed, text),
                 Ok(ToolLoopOutcome::Archived) => (TurnOutcome::Archived, None),
@@ -980,6 +1149,7 @@ impl AgentRuntime {
                     session_id: self.session.id().to_owned(),
                     outcome,
                     text,
+                    budget: budget_report,
                 };
                 let _ = reply.send((result, self.session.head_sequence().await));
             }
@@ -1053,6 +1223,7 @@ impl AgentRuntime {
         delivery: InputDelivery,
         input_delivered: &mut bool,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
+        budget: &mut TaskBudgetTracker,
     ) -> Result<ToolLoopOutcome> {
         let _turn = self.turn.lock().await;
         let prompt = prompt.trim();
@@ -1110,7 +1281,7 @@ impl AgentRuntime {
         *input_delivered = true;
 
         let result = self
-            .run_tool_loop(backend, delivery.take_initial_steer, cancel)
+            .run_tool_loop(backend, delivery.take_initial_steer, cancel, budget)
             .await;
         match result {
             Ok(outcome) => {
@@ -1250,6 +1421,7 @@ impl AgentRuntime {
         backend: Arc<dyn ModelBackend>,
         take_initial_steer: bool,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
+        budget: &mut TaskBudgetTracker,
     ) -> Result<ToolLoopOutcome> {
         let mut overflow_retried = false;
         let mut has_model_response = false;
@@ -1270,7 +1442,7 @@ impl AgentRuntime {
                     .await?;
             }
             let (response, force_post_rollover) = self
-                .complete_with_recovery(&backend, &provider, &mut overflow_retried, cancel)
+                .complete_with_recovery(&backend, &provider, &mut overflow_retried, cancel, budget)
                 .await?;
             steer_ready = false;
             let assistant_message = Message::Assistant {
@@ -1278,10 +1450,16 @@ impl AgentRuntime {
                 content: response.content.clone(),
             };
             let mut events = self.assistant_events(&response.content);
-            if let Some(usage) = self
-                .usage_event(response.usage, response.context_tokens, true)
-                .await
-            {
+            let usage = self
+                .usage_event(
+                    response.usage,
+                    response.context_tokens,
+                    true,
+                    budget.cost_rates_override(),
+                )
+                .await;
+            self.account_budget_usage(usage.as_ref(), budget).await;
+            if let Some(usage) = usage {
                 events.insert(0, usage);
             }
             events.push(EventKind::ModelMessage {
@@ -1301,6 +1479,21 @@ impl AgentRuntime {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
+            if budget.enabled() {
+                let limits_cost = self.limits.read().await.cost.clone();
+                if let Some(exceeded) = budget.check_after_response(&limits_cost) {
+                    for call in &tool_calls {
+                        self.persist_tool_result(
+                            call.clone(),
+                            format!("Error: {exceeded}; tool call was not executed"),
+                            Vec::new(),
+                            true,
+                        )
+                        .await?;
+                    }
+                    return Err(anyhow::Error::new(exceeded));
+                }
+            }
             let mut tool_results = Vec::with_capacity(tool_calls.len());
             let mut cancellation = None;
             self.refresh_tool_boundary(&tool_calls).await?;
@@ -1380,10 +1573,11 @@ impl AgentRuntime {
         provider: &str,
         overflow_retried: &mut bool,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
+        budget: &mut TaskBudgetTracker,
     ) -> Result<(ModelResponse, bool)> {
         let mut model_retries = HashMap::new();
         loop {
-            match self.complete_once(backend.as_ref(), cancel).await {
+            match self.complete_once(backend.as_ref(), cancel, budget).await {
                 Ok(response) => {
                     let settings = *self.rollover_settings.read().await;
                     let context_window = self.limits.read().await.context_window.max(1);
@@ -1397,8 +1591,14 @@ impl AgentRuntime {
                         && self.rollover_with(true, false, cancel).await?
                     {
                         *overflow_retried = true;
-                        self.record_usage(response.usage, response.context_tokens, false)
+                        self.record_usage(response.usage, response.context_tokens, false, budget)
                             .await?;
+                        if budget.enabled() {
+                            let limits_cost = self.limits.read().await.cost.clone();
+                            if let Some(exceeded) = budget.check_after_response(&limits_cost) {
+                                return Err(anyhow::Error::new(exceeded));
+                            }
+                        }
                         continue;
                     }
                     let force_post_rollover = settings.enabled
@@ -1415,6 +1615,12 @@ impl AgentRuntime {
                     }
                 }
                 Err(error) => {
+                    if budget.enabled() {
+                        let limits_cost = self.limits.read().await.cost.clone();
+                        if let Some(exceeded) = budget.check_before_request(&limits_cost) {
+                            return Err(anyhow::Error::new(exceeded));
+                        }
+                    }
                     if self
                         .retry_model_failure(&error, &mut model_retries, cancel)
                         .await?
@@ -1516,19 +1722,40 @@ impl AgentRuntime {
     }
 
     /// Persist one response's token usage, priced with the active model's
-    /// catalog rates. A zero-valued report is the sentinel for missing
-    /// metrics and carries no information worth an event.
+    /// catalog rates (or explicit turn `ModelPricing::Known` rates). A
+    /// zero-valued report is the sentinel for missing metrics and carries no
+    /// information worth an event.
     async fn record_usage(
         &self,
         usage: Option<Usage>,
         context_tokens: Option<usize>,
         context: bool,
+        budget: &mut TaskBudgetTracker,
     ) -> Result<()> {
-        let Some(event) = self.usage_event(usage, context_tokens, context).await else {
-            return Ok(());
-        };
-        self.session.append(event).await?;
+        let event = self
+            .usage_event(usage, context_tokens, context, budget.cost_rates_override())
+            .await;
+        self.account_budget_usage(event.as_ref(), budget).await;
+        if let Some(event) = event {
+            self.session.append(event).await?;
+        }
         Ok(())
+    }
+
+    async fn account_budget_usage(
+        &self,
+        event: Option<&EventKind>,
+        budget: &mut TaskBudgetTracker,
+    ) {
+        if !budget.enabled() {
+            return;
+        }
+        let Some(event) = event else {
+            return;
+        };
+        let limits_cost = self.limits.read().await.cost.clone();
+        budget.record_usage_event(event, &limits_cost);
+        self.update_active_budget(budget);
     }
 
     async fn usage_event(
@@ -1536,12 +1763,14 @@ impl AgentRuntime {
         usage: Option<Usage>,
         context_tokens: Option<usize>,
         context: bool,
+        cost_rates: Option<&ModelCost>,
     ) -> Option<EventKind> {
         let usage = usage?;
         if usage.input_tokens == 0 && usage.output_tokens == 0 {
             return None;
         }
-        let cost = self.limits.read().await.cost.total(
+        let limits_cost = self.limits.read().await.cost.clone();
+        let cost = cost_rates.unwrap_or(&limits_cost).total(
             usage.input_tokens,
             usage.output_tokens,
             usage.cached_input_tokens,
@@ -1568,12 +1797,21 @@ impl AgentRuntime {
         &self,
         backend: &dyn ModelBackend,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
+        budget: &mut TaskBudgetTracker,
     ) -> Result<ModelResponse> {
+        if budget.enabled() {
+            let limits_cost = self.limits.read().await.cost.clone();
+            if let Some(exceeded) = budget.check_before_request(&limits_cost) {
+                return Err(anyhow::Error::new(exceeded));
+            }
+        }
         let mut request = self.build_model_request().await?;
         if !backend.accepts_image_input() {
             strip_tool_result_images(&mut request.history);
         }
         let (deltas, mut receiver) = mpsc::unbounded_channel();
+        budget.note_call_dispatched();
+        self.update_active_budget(budget);
         let completion = backend.complete(request, deltas);
         tokio::pin!(completion);
         loop {
