@@ -60,10 +60,10 @@ Optional fields:
 
 | Kind | Payload |
 | --- | --- |
-| `UPDATE` (1) | JSON `{"update":"persisted","event":{"sequence":N,"at":"...","kind":"...",...}}`, `{"update":"transient","event":{"kind":"...",...}}` or a gap marker. Persisted text replaces provisional deltas. |
+| `UPDATE` (1) | JSON `{"update":"persisted","event":{"sequence":N,"at":"...","kind":"...",...}}`, `{"update":"transient","event":{"kind":"...",...}}`, a gap marker or a budget report. Persisted text replaces provisional deltas. |
 | `APPROVAL` (2) | JSON `{"name":"write","arguments":{"path":"example.txt","content":"..."}}`. Answer with `uat_v3_decide`, the input ID, the exact 32-byte token and 0 (deny) or 1 (permit). Tokens are single-use and expire across cancellation, completion and reopen. |
 | `CALLBACK` (3) | JSON `{"name":"lookup_ticket","arguments":{"id":42}}`. Execute the host tool only on this frame. Answer with `uat_v3_respond`, the input ID, this frame's 32-byte token and the JSON result below. |
-| `FINAL` (0) | Exactly one terminal frame on a healthy transport. `status` is `OK` (0) with UTF-8 answer bytes, or `FAILED` (2), `CANCELLED` (3), `INVALID_OUTPUT` (6) or `INVALID_SCHEMA` (7) without bytes. The next submission may proceed. |
+| `FINAL` (0) | Exactly one terminal frame on a healthy transport. `status` is `OK` (0) with UTF-8 answer bytes, or `FAILED` (2), `CANCELLED` (3), `INVALID_OUTPUT` (6), `INVALID_SCHEMA` (7) or `BUDGET_EXCEEDED` (8) without bytes. The next submission may proceed. |
 
 The call status is separate from the frame status. Free each non-null buffer exactly once with `uat_v3_free(bytes,len)` even after close. Buffers are length-delimited, may contain NUL and have no trailing terminator. Output slots must be writable, disjoint and may be uninitialized. Inputs and encoded IPC payloads are limited to 4 MiB including JSON overhead. Invalid or oversized inputs return `INVALID` (1) before sending. Startup failure returns `FAILED`. Transport loss, oversized replies or uncertain completion return `UNKNOWN` (5); close the poisoned handle and reconcile history rather than retrying automatically.
 
@@ -72,6 +72,26 @@ The call status is separate from the frame status. Free each non-null buffer exa
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 
 Answer or cancel before blocking again on the same thread. `uat_v3_cancel`, `uat_v3_decide` and `uat_v3_respond` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and callbacks and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v3_close`, which cancels and drains unread frames within its own deadline and consumes the handle even on failure.
+
+### Task budgets
+
+Set `budget` on one submission. Each turn starts with fresh counters and its own limits and rates. Omitting `budget` or sending `null` restores unlimited use with automatic pricing.
+
+```json
+{"content":[{"type":"text","text":"Check ticket 42"}],"budget":{"max_model_calls":3,"max_tokens":10000,"max_cost_usd":0.25,"pricing":{"input":2,"output":8,"cache_read":0.5,"cache_write":3}}}
+```
+
+Each limit is optional. Use unsigned 64-bit integers for calls and tokens. Dollar amounts and rates must be finite and nonnegative. Invalid budgets return `INVALID` at submission. `pricing` defaults to `"auto"` (model rates, with absent or all-zero untiered rates treated as unknown). Use `"unknown"` to force unknown pricing or supply all four USD rates per million tokens. Four explicit zeros declare free use. Explicit rates also price persisted `usage` events even without limits. With no limits the worker emits no budget report.
+
+Zero in any limit blocks the first request. The call limit includes retries. A dollar limit blocks requests with unknown pricing. A single response can exceed a token or dollar limit before usage arrives. The worker counts the full response and stops before running its tools. Reaching a limit exactly permits a final answer but blocks another request.
+
+For each turn with a limit, the worker sends one nonpersistent `UPDATE` after session events and immediately before `FINAL`. A schema rejected before the turn starts produces no report.
+
+```json
+{"update":"budget","usage":{"model_calls":1,"input_tokens":10,"output_tokens":5,"reasoning_tokens":2,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":15,"cost_usd":0.00006,"usage_reports":1,"unpriced_reports":0,"unreported_calls":0},"exceeded":null}
+```
+
+`total_tokens` includes both cache counts and counts reasoning once inside output. Treat `cost_usd` as partial when `unreported_calls` or `unpriced_reports` is nonzero. `exceeded` is `null` unless a limit stopped the turn. In that case it names `model_calls`, `tokens`, `cost` or `unknown_price`, and `FINAL.status` is `UAT_V3_BUDGET_EXCEEDED` even when the input requested structured output.
 
 ### Structured results
 
