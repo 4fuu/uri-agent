@@ -478,15 +478,13 @@ impl ModelTool for EditTool {
 struct BashTool {
     cwd: PathBuf,
     sanitize_environment: bool,
-    #[cfg(unix)]
-    guard: Option<PathBuf>,
+    sdk_executable: Option<PathBuf>,
 }
 
-/// Use the native SDK worker's private shell supervisor for this tool instance.
-#[cfg(unix)]
-pub fn guarded_bash_tool(cwd: &Path, worker: PathBuf) -> impl ModelTool + use<> {
+/// Use the SDK's Unix supervisor or the absolute Windows PowerShell executable.
+pub fn guarded_bash_tool(cwd: &Path, executable: PathBuf) -> impl ModelTool + use<> {
     BashTool {
-        guard: Some(worker),
+        sdk_executable: Some(executable),
         ..BashTool::new(cwd, true)
     }
 }
@@ -496,8 +494,7 @@ impl BashTool {
         Self {
             cwd: cwd.to_path_buf(),
             sanitize_environment,
-            #[cfg(unix)]
-            guard: None,
+            sdk_executable: None,
         }
     }
 }
@@ -2486,7 +2483,7 @@ async fn run_command(
     tool: &BashTool,
 ) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus)> {
     #[cfg(unix)]
-    if let Some(worker) = &tool.guard {
+    if let Some(worker) = &tool.sdk_executable {
         use std::os::{fd::OwnedFd, unix::process::ExitStatusExt};
         let (socket, peer) = std::os::unix::net::UnixStream::pair()?;
         socket.set_nonblocking(true)?;
@@ -2516,7 +2513,11 @@ async fn run_command(
             .await
             .with_context(|| format!("bash command timed out after {}s", timeout.as_secs_f32()))?;
     }
-    let mut command = Command::new(shell_executable());
+    let mut command = Command::new(
+        tool.sdk_executable
+            .as_deref()
+            .unwrap_or_else(|| Path::new(shell_executable())),
+    );
     shell_arguments(&mut command);
     if tool.sanitize_environment {
         crate::process::sanitize_command_environment(&mut command);

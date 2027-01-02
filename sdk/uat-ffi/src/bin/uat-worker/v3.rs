@@ -149,7 +149,6 @@ impl ModelTool for HostTool {
 
 struct SessionTools {
     read: read::SessionRead,
-    #[cfg(unix)]
     bash_cwd: Option<std::path::PathBuf>,
     custom: Vec<CustomTool>,
     requests: mpsc::Sender<HostRequest>,
@@ -213,13 +212,28 @@ impl Plugin for SessionTools {
 
     fn register(&self, host: &mut PluginHost<'_>) -> Result<()> {
         host.model_tools.replace(self.read.clone())?;
-        #[cfg(unix)]
         if let Some(cwd) = &self.bash_cwd {
+            #[cfg(unix)]
+            let executable = std::env::current_exe()?;
+            #[cfg(windows)]
+            let executable = {
+                use std::ffi::OsString;
+                use std::os::windows::ffi::OsStringExt;
+                use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+                let mut buffer = vec![0u16; 32768];
+                let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
+                    as usize;
+                ensure!(
+                    len > 0 && len < buffer.len(),
+                    "cannot resolve Windows system directory"
+                );
+                let system = std::path::PathBuf::from(OsString::from_wide(&buffer[..len]));
+                ensure!(system.is_absolute(), "invalid Windows system directory");
+                system.join(r"WindowsPowerShell\v1.0\powershell.exe")
+            };
             host.model_tools
-                .replace(uat_core::builtins::guarded_bash_tool(
-                    cwd,
-                    std::env::current_exe()?,
-                ))?;
+                .replace(uat_core::builtins::guarded_bash_tool(cwd, executable))?;
         }
         for descriptor in self.model_tool_descriptors() {
             host.model_tools.register(HostTool {
@@ -275,7 +289,6 @@ pub async fn serve(
         .local_tools_only(true)
         .plugin(SessionTools {
             read,
-            #[cfg(unix)]
             bash_cwd: opts
                 .tools
                 .iter()
