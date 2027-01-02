@@ -22,6 +22,7 @@ os.environ.setdefault(
 )
 
 import uat  # noqa: E402
+from uat import _ffi as uat_ffi  # noqa: E402
 
 
 def tool(name: str, description: str, properties: dict, required: list) -> dict:
@@ -650,6 +651,140 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
             result = await asyncio.wait_for(holder["submission"].wait(), 15)
             self.assertEqual(result.status, "cancelled")
             self.assertEqual(approver_calls, [])
+
+    async def test_cross_session_cancel_is_rejected_without_touching_turns(self) -> None:
+        provider = self.make_provider({})
+        for creation in ("submit", "stream"):
+            release = asyncio.Event()
+            both_started = asyncio.Event()
+            started = []
+
+            async def before_input(event, context):
+                started.append(event.input_id)
+                if len(started) == 2:
+                    both_started.set()
+                await release.wait()
+                return False
+
+            first_session = await self.open_session(
+                provider,
+                data=self.data_dir(f"cross-{creation}-a"),
+                hooks={"before_input": before_input, "timeout_ms": 3000},
+            )
+            second_session = await self.open_session(
+                provider,
+                data=self.data_dir(f"cross-{creation}-b"),
+                hooks={"before_input": before_input, "timeout_ms": 3000},
+            )
+            try:
+                first = getattr(first_session, creation)("A")
+                second = getattr(second_session, creation)("B")
+                self.assertEqual(first.id, 1)
+                self.assertEqual(second.id, 1)
+                await asyncio.wait_for(both_started.wait(), 10)
+                with self.assertRaises(uat.UatInvalidError) as caught:
+                    second_session.cancel(first)
+                self.assertIs(caught.exception.status, uat.Status.INVALID)
+                self.assertEqual(caught.exception.operation, "uat_v3_cancel")
+                release.set()
+                first_result, second_result = await asyncio.wait_for(
+                    asyncio.gather(first.wait(), second.wait()), 15
+                )
+                self.assertEqual(first_result.status, "hook_denied")
+                self.assertEqual(second_result.status, "hook_denied")
+            finally:
+                release.set()
+                await self.abandon(first_session)
+                await self.abandon(second_session)
+
+    async def test_cancelled_open_reclaims_handle_and_owner(self) -> None:
+        provider = self.make_provider({})
+        data = self.data_dir("cancelled-open")
+        options = {
+            "model": "fixture",
+            "endpoint": provider.endpoint,
+            "key": "offline-fixture",
+            "cwd": self.cwd,
+            "data": data,
+        }
+        before = {t for t in threading.enumerate() if t.name == "uat-ffi-agent-owner"}
+        task = asyncio.create_task(uat.open_agent_session(**options))
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        for _ in range(50):
+            leaked = [
+                t
+                for t in threading.enumerate()
+                if t.name == "uat-ffi-agent-owner"
+                and t.is_alive()
+                and t not in before
+            ]
+            if not leaked:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(leaked, [])
+        async with await self.open_session(provider, data=data) as reopened:
+            self.assertTrue(reopened.session_id)
+
+    async def test_abnormal_exit_blocks_native_calls_during_close(self) -> None:
+        provider = self.make_provider({"prompt": [{"text": "done"}]})
+        session = await self.open_session(provider, data=self.data_dir("abnormal-exit"))
+        close_started = threading.Event()
+        release_close = threading.Event()
+        calls = []
+        original_close = uat_ffi.agent_close
+        original_cancel = uat_ffi.agent_cancel
+        original_decide = uat_ffi.agent_decide
+        original_respond = uat_ffi.agent_respond
+
+        def failing_next(handle):
+            return int(uat.Status.FAILED), None
+
+        def blocking_close(handle):
+            close_started.set()
+            if not release_close.wait(5):
+                raise AssertionError("close was not released")
+            return original_close(handle)
+
+        def recording_cancel(handle, input_id):
+            calls.append(("cancel", input_id))
+            return original_cancel(handle, input_id)
+
+        def recording_decide(handle, input_id, token, allow):
+            calls.append(("decide", input_id))
+            return original_decide(handle, input_id, token, allow)
+
+        def recording_respond(handle, input_id, token, response):
+            calls.append(("respond", input_id))
+            return original_respond(handle, input_id, token, response)
+
+        with mock.patch.object(uat_ffi, "agent_next", side_effect=failing_next), mock.patch.object(
+            uat_ffi, "agent_close", side_effect=blocking_close
+        ), mock.patch.object(
+            uat_ffi, "agent_cancel", side_effect=recording_cancel
+        ), mock.patch.object(
+            uat_ffi, "agent_decide", side_effect=recording_decide
+        ), mock.patch.object(
+            uat_ffi, "agent_respond", side_effect=recording_respond
+        ):
+            submission = session.submit("prompt")
+            try:
+                self.assertTrue(close_started.wait(5))
+                with self.assertRaises(uat.UatInvalidError):
+                    session.cancel(submission)
+                session._send_decision(1, b"\0" * 32, True)
+                session._send_response(1, b"\0" * 32, b'{"ok":true,"content":"x"}')
+                self.assertEqual(calls, [])
+            finally:
+                release_close.set()
+            result = await asyncio.wait_for(submission.wait(), 10)
+            self.assertEqual(result.status, "unknown")
+        try:
+            await session.close()
+        except uat.UatError:
+            pass
 
     async def test_busy_and_close_lifecycle(self) -> None:
         provider = self.make_provider({"slow": [{"text": "slow done"}]})

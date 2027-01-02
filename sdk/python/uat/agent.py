@@ -946,6 +946,7 @@ class AgentSession:
         self._cond = threading.Condition(self._lock)
         self._closed = False
         self._closing = False
+        self._owner_stopping = False
         self._owner_exited = False
         self._poisoned = False
         self._exit_status = int(Status.OK)
@@ -1091,8 +1092,10 @@ class AgentSession:
             if next_status != Status.OK or frame is None:
                 with self._lock:
                     self._poisoned = True
+                    self._owner_stopping = True
                     if self._active_turn is turn:
                         self._active_turn = None
+                    self._cond.notify_all()
                 self._schedule(loop, self._settle_unknown, turn)
                 break
             if frame.kind == FrameKind.FINAL:
@@ -1104,7 +1107,8 @@ class AgentSession:
         # Wait for any in-flight host decision/cancel call (they hold the lock)
         # and block new ones before the exclusive native close runs.
         with self._lock:
-            pass
+            self._owner_stopping = True
+            self._cond.notify_all()
         close_status = int(Status.FAILED)
         close_error = None
         try:
@@ -1179,6 +1183,8 @@ class AgentSession:
                 raise UatInvalidError("uat_v3_submit")
             if self._poisoned:
                 raise UatUnknownError("uat_v3_submit")
+            if self._owner_stopping:
+                raise UatInvalidError("uat_v3_submit")
             if self._active_turn is not None or self._turns:
                 raise UatBusyError("uat_v3_submit")
             handle = self._handle
@@ -1248,6 +1254,8 @@ class AgentSession:
 
     def cancel(self, turn: Union[AgentSubmission, AgentStream, int]) -> None:
         if isinstance(turn, (AgentSubmission, AgentStream)):
+            if turn._session is not self:
+                raise UatInvalidError("uat_v3_cancel")
             state = turn._turn
         elif isinstance(turn, int) and not isinstance(turn, bool):
             state = self._turns.get(turn)
@@ -1259,9 +1267,18 @@ class AgentSession:
 
     def _cancel_turn(self, turn: _TurnState, *, raise_errors: bool = False) -> None:
         with self._lock:
-            if self._closing or self._closed or self._handle is None:
+            if (
+                self._closing
+                or self._closed
+                or self._owner_stopping
+                or self._handle is None
+            ):
                 if raise_errors:
                     raise UatInvalidError("uat_v3_cancel", turn.input_id)
+                return
+            if self._poisoned:
+                if raise_errors:
+                    raise UatUnknownError("uat_v3_cancel", turn.input_id)
                 return
             if turn.settled or turn.cancelled:
                 return
@@ -1296,7 +1313,11 @@ class AgentSession:
                 if active is not None:
                     active.cancelled = True
                 handle = self._handle
-                if handle is not None and active is not None:
+                if (
+                    handle is not None
+                    and active is not None
+                    and not self._owner_stopping
+                ):
                     try:
                         _ffi.agent_cancel(handle, active.input_id)
                     except BaseException:
@@ -1403,7 +1424,12 @@ class AgentSession:
     def _send_decision(self, input_id: int, token: bytes, allow: bool) -> None:
         with self._lock:
             handle = self._handle
-            if handle is None or self._closing or self._closed:
+            if (
+                handle is None
+                or self._closing
+                or self._closed
+                or self._owner_stopping
+            ):
                 return
             try:
                 status = _ffi.agent_decide(handle, input_id, token, allow)
@@ -1415,7 +1441,12 @@ class AgentSession:
     def _send_response(self, input_id: int, token: bytes, response: bytes) -> None:
         with self._lock:
             handle = self._handle
-            if handle is None or self._closing or self._closed:
+            if (
+                handle is None
+                or self._closing
+                or self._closed
+                or self._owner_stopping
+            ):
                 return
             try:
                 status = _ffi.agent_respond(handle, input_id, token, response)
@@ -1558,14 +1589,19 @@ class AgentSession:
         self._settle_turn(turn, AgentTurnResult(turn.input_id, "unknown"))
 
     def _poison_turn(self, turn: _TurnState) -> None:
-        self._poisoned = True
         with self._lock:
+            self._poisoned = True
             handle = self._handle
-        if handle is not None and not self._closing and not self._closed:
-            try:
-                _ffi.agent_cancel(handle, turn.input_id)
-            except BaseException:
-                pass
+            if (
+                handle is not None
+                and not self._closing
+                and not self._closed
+                and not self._owner_stopping
+            ):
+                try:
+                    _ffi.agent_cancel(handle, turn.input_id)
+                except BaseException:
+                    pass
         self._settle_unknown(turn)
 
     def _handle_update(self, frame: AgentFrame, turn: _TurnState) -> None:
@@ -1882,7 +1918,14 @@ async def open_agent_session(
         timeout_ms=timeout_ms,
         image_input=image_input,
     )
-    outcome = await future
+    try:
+        outcome = await future
+    except asyncio.CancelledError:
+        try:
+            await session.close()
+        except BaseException:
+            pass
+        raise
     if outcome.error is not None:
         raise outcome.error
     _raise_status("uat_v3_open", outcome.status)
