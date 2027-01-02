@@ -99,6 +99,143 @@ cancellation record. Only a typed cancellation that added exactly one error
 and left no pending input writes that record. It never drains pending work.
 Binding data is stored as JSON, so keep secrets out of it.
 
+## Task budgets
+
+Hosts embedding the Rust library can limit model requests, reported token
+usage, and reported cost per task with `TaskBudget` in `uat_core::runtime`
+(also under `uat_core::runtime::budget`). Budgets are optional and unlimited by
+default (`TaskBudget::default()` has every limit `None`). They are configured
+in memory on `AgentRuntime` and do not change the CLI, HTTP/ABI surfaces, session
+database schema, or `Usage` event format.
+
+```rust
+use uat_core::runtime::TaskBudget;
+use tokio_util::sync::CancellationToken;
+
+let runtime = &handle.services().runtime;
+runtime.set_task_budget(TaskBudget {
+    max_model_calls: Some(12),
+    max_tokens: Some(200_000),
+    max_cost_usd: Some(1.50),
+    ..TaskBudget::default()
+})?;
+
+let result = handle.settle_turn("fix the failing test", CancellationToken::new()).await?;
+if let Some(exceeded) = result.budget.as_ref().and_then(|report| report.exceeded.as_ref()) {
+    eprintln!("stopped by {:?}: used {:?}, caps {:?}", exceeded.kind, exceeded.usage, exceeded.budget);
+}
+```
+
+Set a budget in one of two ways:
+
+- `runtime.set_task_budget(budget)?` sets the default for turns started after
+  the call on that runtime, including `AgentHandle::settle_turn`, `run_turn`,
+  `run_turn_with_options`, `submit`/`submit_prompt`, and `resume_pending`. An
+  already-running turn keeps the limits it started with. Pass
+  `TaskBudget::default()` to return to unlimited.
+- `runtime.submit_prompt_with_budget(prompt, kind, budget)` (or `submit_with_budget`
+  for text) attaches a budget to one input. Exclusive variants
+  `submit_prompt_exclusive_with_budget` and `submit_exclusive_with_budget`
+  start one exclusive turn with that budget without changing the default.
+  `max_cost_usd` and any `ModelPricing::Known` rates must be finite and
+  non-negative; `set_task_budget` and the `submit_*_with_budget` methods reject
+  invalid values before persisting input.
+
+`max_model_calls` caps dispatched model requests (`backend.complete` calls,
+including transient-failure retries and recovery retries). It is a strict
+hard cap: `model_calls` never exceeds `max_model_calls`. `Some(0)` permits no
+model request. A turn that produces its final assistant answer without needing
+another request within the limit finishes `Completed`; a turn that needs
+another model call after reaching the limit stops before dispatching that call.
+A budget-blocked retry stops immediately without sleeping or emitting a
+`ModelRetry` event for the blocked attempt.
+
+`max_tokens` and `max_cost_usd` bound reported consumption from model usage
+reports, using the same accounting as `Usage` session events:
+
+- Reported tokens are `input_tokens + cache_read_tokens + cache_write_tokens + output_tokens`
+  (`reasoning_tokens` is already part of `output_tokens` and is not added twice).
+  `cost_usd` sums the `cost` field of the `Usage` events emitted for the turn
+  (`ModelCost::total` rates). When `ModelPricing::Known(rates)` is set, those
+  rates also price that turn's `Usage` cost events; `Auto` and `Unknown` use the
+  active `ModelLimits.cost` rates for `Usage` events, as turns without a budget do.
+- Usage is reported after a model response finishes, so one response can push
+  reported consumption over a token or cost cap. Reported consumption is never
+  clamped to the cap. If `total_tokens > max_tokens` or `cost_usd > max_cost_usd`
+  after a response's usage is recorded, the turn stops immediately: tools from
+  that response are not executed.
+- Reaching a token or cost cap exactly (`total_tokens == max_tokens` or
+  `cost_usd == max_cost_usd`) is within budget for a turn that finishes without
+  another model call. Because remaining budget is then zero, no further model
+  request is dispatched for that turn (`total_tokens >= max_tokens` or
+  `cost_usd >= max_cost_usd` before the next request). Pre-request checks report
+  the first reached limit in the order `ModelCalls`, `Tokens`, `UnknownPrice`,
+  `Cost`; post-response overrun checks report `Tokens` before `Cost`.
+
+Unknown model prices are never treated as free when `max_cost_usd` is set.
+`ModelPricing` controls price resolution:
+
+- `ModelPricing::Auto` (default) uses `ModelLimits.cost` as known pricing only
+  when it has a non-zero rate or a tier. All-zero `ModelLimits.cost` is ambiguous
+  (missing catalog `cost` metadata also yields zero rates), so `Auto` treats it
+  as unknown.
+- `ModelPricing::Known(rates)` uses explicit per-million-token `ModelCost` rates.
+  Use `ModelPricing::Known(ModelCost::default())` to declare a model known-free.
+- `ModelPricing::Unknown` forces unknown price even when limits carry rates.
+
+When `max_cost_usd` is `Some` and the resolved price is unknown (including a
+mid-task model switch to an unpriced model), UAT refuses the next model request
+with `BudgetLimitKind::UnknownPrice` before any call is sent. Without
+`max_cost_usd`, unknown price does not block requests, and `Usage.cost` keeps
+its existing value; `BudgetConsumption.unpriced_reports` then counts usage
+reports whose price was unknown (`price_known()` is `false`). Requests that fail,
+are cancelled mid-flight, or return no non-zero usage report increment
+`model_calls` without incrementing `usage_reports`, which is exposed as
+`unreported_calls()`; they add nothing to reported token or cost totals.
+
+Budget accounting is scoped to each actual newly started turn (one model-loop
+turn with its own `submission_id`, equal to that input's `PendingMessage.id`):
+
+- A steer absorbed into the active turn continues that turn's budget and never
+  resets its consumption.
+- A queued prompt (or an unabsorbed steer promoted to a queued task) that starts
+  a new turn gets fresh consumption counters and its own attached budget, or
+  the runtime default from `set_task_budget` if none was attached.
+- Existing queue behavior is unchanged: after a turn ends with an outcome other
+  than `Completed` (including budget exceeded), `AgentRuntime` stops draining
+  and leaves remaining queued inputs durable and pending rather than running
+  them against an exhausted turn.
+- Budget configuration is not persisted in the session database. Reopening a
+  session starts with unlimited budget until the host calls `set_task_budget`.
+
+When a budget limit stops a turn:
+
+- `TurnOutcome` keeps its existing variants; the outcome is
+  `TurnOutcome::Failed(message)` (never `Completed` or `Cancelled`), and
+  `AgentHandle::run_turn` / `run_turn_with_options` return `Err` with that message.
+  The message starts with `task budget exceeded` (`BUDGET_EXCEEDED_MESSAGE_PREFIX`;
+  `is_budget_exceeded_message` checks it). `BudgetExceeded` implements
+  `std::error::Error` and `Display`, and its `Display` string is that message.
+  Structured details come from `result.budget.exceeded` (`settle_turn`) or
+  `turn_budget_report`, not from downcasting `run_turn`'s formatted error.
+- `TurnResult.budget` is `Some(TaskBudgetReport { budget, usage, exceeded })`
+  for budgeted turns (`None` for unlimited turns). `AgentHandle::settle_turn`
+  returns `Ok(TurnResult)` with `exceeded: Some(BudgetExceeded { kind, budget, usage })`
+  where `kind` is `ModelCalls`, `Tokens`, `Cost`, or `UnknownPrice`.
+- `runtime.active_task_budget_usage()` exposes live reported consumption of the
+  active budgeted turn. After completion, `runtime.turn_budget_report(submission_id)`
+  returns the report for the most recent 64 budgeted turns, so subscribers to
+  `subscribe_turn_completions()` can correlate it with `TurnCompletion.submission_id`.
+- Session events record the full terminal boundary in the existing format: one
+  `Usage` event for every non-zero usage report received, a paired failed
+  `ToolResult` (`failed: true`) for every tool call left unexecuted by the stop
+  so assistant tool calls stay paired in model history, then `Error` (`text`
+  starting with `task budget exceeded`) and `TurnFinished` appended in the same
+  durable batch. `TurnFinished` is the last event and the submission's pending
+  input is consumed, so `wait_until_idle`, `settle_turn` (including bound roots),
+  event pagination/SSE consumers, and reopening or `open_bound_root` see a
+  settled turn with no unfinished boundary.
+
 ## Context
 
 The startup context is frozen in the session's `session_context` event before
