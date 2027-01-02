@@ -20,6 +20,8 @@ class Provider(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert [tool['function']['name'] for tool in body.get('tools', [])] == opts.get('tools', [])
         last = body['messages'][-1]
+        first = last['role'] == 'user'
+        replay = mode == 'lag-live' and last.get('tool_call_id') == 'barrier'
         if mode == 'failure':
             self.send_error(400, 'request cancelled by provider')
             return
@@ -27,15 +29,26 @@ class Provider(BaseHTTPRequestHandler):
             assert self.headers['X-Client'] == 'fixture-client'
             assert 'fixture-system' in str(body['messages'][0]['content'])
             assert body.get('max_tokens', body.get('max_completion_tokens')) == 347
-            first, image, after = last['content']
-            assert first['text'] == 'image' and after['text'] == 'after'
+            before, image, after = last['content']
+            assert before['text'] == 'image' and after['text'] == 'after'
             assert image['image_url']['url'] == 'data:image/png;base64,iVBORw0KGgo='
             delta, reason = {'content': mode}, 'stop'
-        elif last['role'] == 'user':
-            assert mode in str(last['content']) and not marker.exists()
-            name = 'edit' if mode == 'unknown' else 'write'
+        elif first or replay:
+            assert not marker.exists()
+            if replay:
+                assert 'unknown model tool: edit' in str(last['content'])
+                child.stdin.write('g')
+                child.stdin.flush()
+                end = time.monotonic() + 5
+                while b'"gap"' not in os.pread(log.fileno(), 1000000, 0):
+                    assert time.monotonic() < end
+                    time.sleep(0.01)
+            else:
+                assert mode in str(last['content'])
+            barrier = first and mode == 'lag-live'
+            name = 'edit' if mode == 'unknown' or barrier else 'write'
             args = {'path': marker.name, 'content': 'approved'}
-            call = {'index': 0, 'id': mode, 'type': 'function', 'function': {
+            call = {'index': 0, 'id': 'barrier' if barrier else mode, 'type': 'function', 'function': {
                 'name': name, 'arguments': json.dumps(args)}}
             delta, reason = {'tool_calls': [call]}, 'tool_calls'
             if mode == 'unread':
@@ -52,18 +65,11 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
         parts = [({'role': 'assistant', **delta}, None), ({}, reason)]
-        if mode.startswith('lag') and last['role'] == 'user':
-            parts = [({'content': 'word '}, None)] * 3072 + parts
-        for index, (part, finish) in enumerate(parts):
-            if mode == 'lag-live' and index == 2048:
-                # Flush the first burst through the loopback receive buffer before resuming the reader.
-                self.wfile.write((b':' + b' ' * 4096 + b'\n\n') * 2048)
-                child.stdin.write('g')
-                child.stdin.flush()
-                end = time.monotonic() + 5
-                while b'"gap"' not in os.pread(log.fileno(), 1000000, 0):
-                    assert time.monotonic() < end
-                    time.sleep(0.01)
+        if mode.startswith('lag') and first:
+            parts = [({'content': 'word '}, None)] * (2048 if mode == 'lag-live' else 3072) + parts
+        if replay:
+            parts = [({'content': 'new '}, None)] * 1024 + parts
+        for part, finish in parts:
             choice = {'index': 0, 'delta': part, 'finish_reason': finish}
             event = {'id': 'test', 'model': 'fixture', 'choices': [choice]}
             self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
@@ -86,6 +92,16 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread', '-Iinclude',
                     'tests/v3.c', f'-L{lib}', f'-Wl,-rpath,{lib}', '-luat_ffi', '-o', exe], check=True)
     endpoint = f'http://127.0.0.1:{server.server_port}/v1'
+    shutil.copy(lib / 'libuat_ffi.so', root)
+    worker = root / 'uat-worker'
+    worker.write_text(f'''#!/usr/bin/python3
+import os, socket
+peer = socket.socket(fileno=0)
+peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+assert peer.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) <= 16384
+os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
+''')
+    worker.chmod(0o700)
     for case in ('image', 'queued', 'lag-live', 'lag-cancel', 'lag', 'lag-close', 'sequence', 'unknown', 'close', 'unread'):
         cwd, data = root / case, root / (case + '-data')
         cwd.mkdir()
@@ -101,10 +117,13 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
             opts.update(image_input=True, max_output_tokens=347, context_window=24000,
                         headers={'X-Client': 'fixture-client'}, system_prompt={'mode': 'replace', 'content': 'fixture-system'})
         with tempfile.TemporaryFile(mode='w+') as log, subprocess.Popen(
-                [exe, json.dumps(opts), case], stdin=subprocess.PIPE, stdout=log, text=True) as child:
+                [exe, json.dumps(opts), case], stdin=subprocess.PIPE, stdout=log, text=True,
+                env={'LD_LIBRARY_PATH': tmp} if case.startswith('lag') else None) as child:
             try:
                 for mode in modes:
                     server.handle_request()
+                    if mode == 'lag-live':
+                        server.handle_request()
                     if mode in ('deny', 'allow', 'unknown', 'lag-live'):
                         server.handle_request()
                 if case in ('unread', 'lag', 'lag-close', 'lag-cancel'):
@@ -144,7 +163,8 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
                     assert update['after'] == sequences[-1]
                     gaps += 1
                 elif case.startswith('lag') and update['event']['kind'] == 'assistant_text' and durable_text:
-                    assert len(durable_text) == 1 and update['event']['text'] == case, update
+                    remaining = ['new ', case] if case == 'lag-live' else [case]
+                    assert update['event']['text'] in remaining[len(durable_text) - 1:], update
             elif line.startswith('2 '):
                 assert json.loads(line[2:]) == {'name': 'write', 'arguments': {'path': marker.name, 'content': 'approved'}}
                 events.append('approval')
@@ -162,6 +182,8 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
             if mode == 'failure':
                 expected.extend(['turn_finished', 'failed'])
                 continue
+            if mode == 'lag-live':
+                expected.extend(['tool_call', 'tool_result'])
             expected.append('tool_call')
             if mode not in ('unknown', 'queued', 'lag-cancel'):
                 expected.append('approval')
@@ -169,7 +191,9 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
                 cancelled = mode in ('cancel', 'queued', 'lag-cancel')
                 expected.extend(['tool_result', 'turn_finished', 'cancelled' if cancelled else '0 ' + mode])
         assert significant == expected, significant
-        if case in ('lag', 'lag-live'):
+        if case == 'lag-live':
+            assert [text.strip() for text in durable_text] == [('word ' * 2048).strip(), ('new ' * 1024).strip(), case]
+        if case == 'lag':
             assert [text.strip() for text in durable_text] == [('word ' * 3072).strip(), case]
         if case.startswith('lag'):
             db = sqlite3.connect(f'file:{data}/sessions.db?mode=ro', uri=True)
@@ -235,8 +259,6 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
                 if proc.poll() is None:
                     proc.kill()
 
-    shutil.copy(lib / 'libuat_ffi.so', root)
-    worker = root / 'uat-worker'
     worker.write_text('''#!/usr/bin/python3
 import json, os, time
 stream = os.fdopen(0, 'rb')
