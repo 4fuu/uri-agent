@@ -1,15 +1,121 @@
 use super::*;
 use anyhow::Context;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
-use uat_core::prelude::{AgentPrompt, Plugin, PluginHost, ToolAuthorization};
+use uat_core::prelude::{
+    AgentPrompt, ModelTool, ModelToolDescriptor, ModelToolImage, ModelToolOutput, Plugin,
+    PluginHost,
+};
 use uat_core::session::SessionUpdate;
 
-struct ProtectStorage(read::SessionRead);
+struct HostRequest {
+    kind: RequestKind,
+    json: String,
+    reply: oneshot::Sender<Answer>,
+}
 
-impl Plugin for ProtectStorage {
+async fn ask(
+    requests: &mpsc::Sender<HostRequest>,
+    kind: RequestKind,
+    name: &str,
+    arguments: &Value,
+) -> Result<Answer> {
+    let (reply, response) = oneshot::channel();
+    let json = json!({"name":name, "arguments":arguments}).to_string();
+    requests
+        .send(HostRequest { kind, json, reply })
+        .await
+        .map_err(|_| anyhow::anyhow!("session closed"))?;
+    Ok(response.await?)
+}
+
+struct HostTool {
+    descriptor: ModelToolDescriptor,
+    validator: jsonschema::Validator,
+    requests: mpsc::Sender<HostRequest>,
+}
+
+#[async_trait::async_trait]
+impl ModelTool for HostTool {
+    fn descriptor(&self) -> ModelToolDescriptor {
+        self.descriptor.clone()
+    }
+
+    async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
+        ensure!(
+            self.validator.is_valid(arguments),
+            "invalid arguments for {}",
+            self.descriptor.name
+        );
+        match ask(
+            &self.requests,
+            RequestKind::Callback,
+            &self.descriptor.name,
+            arguments,
+        )
+        .await?
+        {
+            Answer::Decision(_) => anyhow::bail!("unexpected decision"),
+            Answer::Error(message) => anyhow::bail!(message),
+            Answer::Success { content, images } => Ok(ModelToolOutput::with_images(
+                content,
+                images
+                    .into_iter()
+                    .map(|image| ModelToolImage {
+                        data: image.data,
+                        mime_type: image.mime_type,
+                    })
+                    .collect(),
+            )),
+        }
+    }
+}
+
+struct SessionTools {
+    read: read::SessionRead,
+    custom: Vec<CustomTool>,
+    requests: mpsc::Sender<HostRequest>,
+}
+
+fn local_refs(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().all(|(key, child)| match key.as_str() {
+            "$ref" | "$recursiveRef" | "$dynamicRef" if child.is_string() => {
+                child.as_str().is_some_and(|s| s.starts_with('#'))
+            }
+            _ => local_refs(child),
+        }),
+        Value::Array(items) => items.iter().all(local_refs),
+        _ => true,
+    }
+}
+
+impl Plugin for SessionTools {
+    fn model_tool_descriptors(&self) -> Vec<ModelToolDescriptor> {
+        self.custom
+            .iter()
+            .map(|tool| ModelToolDescriptor {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+            })
+            .collect()
+    }
+
     fn register(&self, host: &mut PluginHost<'_>) -> Result<()> {
-        host.model_tools.replace(self.0.clone())
+        host.model_tools.replace(self.read.clone())?;
+        for descriptor in self.model_tool_descriptors() {
+            ensure!(
+                local_refs(&descriptor.parameters),
+                "external schema reference"
+            );
+            host.model_tools.register(HostTool {
+                validator: jsonschema::validator_for(&descriptor.parameters)?,
+                descriptor,
+                requests: self.requests.clone(),
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -21,8 +127,14 @@ pub async fn serve(
 ) -> Result<()> {
     let provider = opts.provider.as_deref().unwrap_or("custom");
     let api = opts.api.as_deref().unwrap_or("openai-completions");
-    let binding = json!({"endpoint_sha256":Sha256::digest(opts.endpoint.as_bytes()).as_slice(),
+    let mut binding = json!({"endpoint_sha256":Sha256::digest(opts.endpoint.as_bytes()).as_slice(),
         "api":api, "context_window":opts.context_window, "image_input":opts.image_input});
+    if !opts.custom_tools.is_empty() {
+        let mut declarations = serde_json::to_value(&opts.custom_tools)?;
+        declarations.sort_all_objects();
+        binding["custom_tools_sha256"] =
+            json!(Sha256::digest(serde_json::to_vec(&declarations)?).as_slice());
+    }
     let mut model = DirectModelBuilder::new(&opts.model, opts.endpoint, opts.key)
         .api(api)
         .provider(provider)
@@ -37,24 +149,32 @@ pub async fn serve(
     }
     let backend = model.build().await?;
     let limits = backend.limits().clone();
-    let (requests, approvals) = mpsc::channel(1);
+    let (requests, incoming) = mpsc::channel(1);
     let host = AgentHost::builder()
         .working_directory(&opts.cwd)
         .data_directory(opts.data)
         .builtin_plugins(true)
         .mcp(false)
         .local_tools_only(true)
-        .plugin(ProtectStorage(read))
+        .plugin(SessionTools {
+            read,
+            custom: opts.custom_tools,
+            requests: requests.clone(),
+        })
         .model_backend(Arc::new(backend), limits)
         .tool_authorizer(move |call| {
             let requests = requests.clone();
             async move {
-                let (decision, response) = oneshot::channel();
-                requests
-                    .send((call, decision))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("session closed"))?;
-                Ok(response.await?)
+                Ok(matches!(
+                    ask(
+                        &requests,
+                        RequestKind::Approval,
+                        &call.name,
+                        &call.arguments
+                    )
+                    .await?,
+                    Answer::Decision(true)
+                ))
             }
         })
         .build()
@@ -76,7 +196,7 @@ pub async fn serve(
     output
         .send(encode(&Reply::ReadyV3(agent.session_id().into()))?)
         .await?;
-    let result = run(&agent, &output, commands, approvals).await;
+    let result = run(&agent, &output, commands, incoming).await;
     agent.close().await;
     result?;
     output.send(encode(&Reply::Closed)?).await?;
@@ -91,7 +211,7 @@ async fn run(
     agent: &AgentHandle,
     output: &mpsc::Sender<Vec<u8>>,
     mut commands: mpsc::Receiver<Control>,
-    mut approvals: mpsc::Receiver<(ToolAuthorization, oneshot::Sender<bool>)>,
+    mut incoming: mpsc::Receiver<HostRequest>,
 ) -> Result<()> {
     let mut last = 0;
     let mut request = 0_u64;
@@ -105,7 +225,7 @@ async fn run(
     while let Some(command) = commands.recv().await {
         let (id, prompt) = match command {
             Control::Close => break,
-            Control::Cancel(id) | Control::Decide { id, .. } if id <= last => continue,
+            Control::Cancel(id) | Control::Answer { id, .. } if id <= last => continue,
             Control::Input { id, content } if id > last => (id, AgentPrompt::from_content(content)),
             _ => anyhow::bail!("unexpected command"),
         };
@@ -121,7 +241,7 @@ async fn run(
         let cancel = CancellationToken::new();
         let turn = agent.settle_turn(prompt, cancel.clone());
         tokio::pin!(turn);
-        let mut pending: Option<oneshot::Sender<bool>> = None;
+        let mut pending: Option<oneshot::Sender<Answer>> = None;
         let mut outgoing = None;
         let mut closing = false;
         let mut settled = None;
@@ -134,10 +254,10 @@ async fn run(
                         closing = true;
                         cancel.cancel();
                     }
-                    Some(Control::Decide { id: target, request: key, allow }) => {
+                    Some(Control::Answer { id: target, request: key, answer }) => {
                         if target == id && key == request && !cancel.is_cancelled()
                             && let Some(reply) = pending.take() {
-                            let _ = reply.send(allow);
+                            let _ = reply.send(answer);
                         }
                     }
                     _ => anyhow::bail!("unexpected command during submission"),
@@ -175,15 +295,13 @@ async fn run(
                     }
                     Err(error) => return Err(error.into()),
                 },
-                Some((call, reply)) = approvals.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
+                Some(HostRequest {kind, json, reply}) = incoming.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
                     if reply.is_closed() {
                         continue;
                     }
                     request = request.checked_add(1).ok_or_else(|| anyhow::anyhow!("request overflow"))?;
                     pending = Some(reply);
-                    outgoing = Some(encode(&Reply::Approval { id, request,
-                        json: json!({"name":call.name, "arguments":call.arguments}).to_string()
-                    })?);
+                    outgoing = Some(encode(&Reply::Request { id, request, kind, json })?);
                 }
             }
         }

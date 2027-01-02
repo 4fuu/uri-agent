@@ -46,7 +46,7 @@ class Provider(BaseHTTPRequestHandler):
             else:
                 assert mode in str(last['content'])
             barrier = first and mode == 'lag-live'
-            name = 'edit' if mode == 'unknown' or barrier else 'write'
+            name = 'edit' if mode == 'unknown' or barrier else opts['tools'][0]
             args = {'path': marker.name, 'content': 'approved'}
             call = {'index': 0, 'id': 'barrier' if barrier else mode, 'type': 'function', 'function': {
                 'name': name, 'arguments': json.dumps(args)}}
@@ -56,7 +56,7 @@ class Provider(BaseHTTPRequestHandler):
         else:
             assert last['role'] == 'tool' and last['tool_call_id'] == mode
             expected = {'deny': 'tool authorization denied: write', 'lag': 'tool authorization denied: write',
-                        'lag-live': 'tool authorization denied: write',
+                        'lag-live': 'tool authorization denied: write', 'lag-host': 'recorded',
                         'allow': 'Wrote', 'unknown': 'unknown model tool: edit'}
             assert expected[mode] in str(last['content']), last
             assert marker.exists() == (mode == 'allow')
@@ -102,12 +102,16 @@ assert peer.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) <= 16384
 os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
 ''')
     worker.chmod(0o700)
-    for case in ('image', 'queued', 'lag-live', 'lag-cancel', 'lag', 'lag-close', 'sequence', 'unknown', 'close', 'unread'):
+    for case in ('image', 'queued', 'lag-live', 'lag-cancel', 'lag', 'lag-host', 'lag-close', 'sequence', 'unknown', 'close', 'unread'):
         cwd, data = root / case, root / (case + '-data')
         cwd.mkdir()
         marker = cwd / 'uat-approved.txt'
         modes = ['cancel', 'failure', 'deny', 'allow'] if case == 'sequence' else [case]
         opts = dict(model='fixture', endpoint=endpoint, key='offline', cwd=str(cwd), data=str(data), tools=['write'])
+        if case == 'lag-host':
+            opts.update(tools=['record'], custom_tools=[dict(name='record', description='Record a note', parameters={
+                'type': 'object', 'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}},
+                'required': ['path', 'content'], 'additionalProperties': False})])
         if case == 'sequence':
             for tools in (['code_exec'], ['mcp'], ['read', 'read']):
                 subprocess.run([exe, json.dumps(dict(opts, tools=tools)), 'invalid'], check=True, timeout=5)
@@ -126,7 +130,7 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
                         server.handle_request()
                     if mode in ('deny', 'allow', 'unknown', 'lag-live'):
                         server.handle_request()
-                if case in ('unread', 'lag', 'lag-close', 'lag-cancel'):
+                if case in ('unread', 'lag', 'lag-host', 'lag-close', 'lag-cancel'):
                     db = sqlite3.connect(f'file:{data}/sessions.db?mode=ro', uri=True)
                     end = time.monotonic() + 5
                     while not db.execute("SELECT 1 FROM events WHERE kind='tool_call'").fetchone():
@@ -135,7 +139,7 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
                     db.close()
                     child.stdin.write('g')
                     child.stdin.flush()
-                    if case == 'lag':
+                    if case in ('lag', 'lag-host'):
                         server.handle_request()
                 child.wait(timeout=6)
                 assert child.returncode == 0, child.returncode
@@ -165,13 +169,13 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
                 elif case.startswith('lag') and update['event']['kind'] == 'assistant_text' and durable_text:
                     remaining = ['new ', case] if case == 'lag-live' else [case]
                     assert update['event']['text'] in remaining[len(durable_text) - 1:], update
-            elif line.startswith('2 '):
-                assert json.loads(line[2:]) == {'name': 'write', 'arguments': {'path': marker.name, 'content': 'approved'}}
-                events.append('approval')
+            elif line.startswith(('2 ', '3 ')):
+                assert json.loads(line[2:]) == {'name': opts['tools'][0], 'arguments': {'path': marker.name, 'content': 'approved'}}
+                events.append('approval' if line[0] == '2' else 'callback')
             else:
                 assert events[-1] == 'turn_finished', events
                 events.append(line)
-        significant = [e for e in events if e in ('tool_call', 'approval', 'tool_result', 'turn_finished', 'cancelled', 'failed') or e.startswith('0 ')]
+        significant = [e for e in events if e in ('tool_call', 'approval', 'callback', 'tool_result', 'turn_finished', 'cancelled', 'failed') or e.startswith('0 ')]
         expected = []
         for mode in modes:
             if mode in ('unread', 'lag-close'):
@@ -187,13 +191,15 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
             expected.append('tool_call')
             if mode not in ('unknown', 'queued', 'lag-cancel'):
                 expected.append('approval')
+            if mode == 'lag-host':
+                expected.append('callback')
             if mode != 'close':
                 cancelled = mode in ('cancel', 'queued', 'lag-cancel')
                 expected.extend(['tool_result', 'turn_finished', 'cancelled' if cancelled else '0 ' + mode])
         assert significant == expected, significant
         if case == 'lag-live':
             assert [text.strip() for text in durable_text] == [('word ' * 2048).strip(), ('new ' * 1024).strip(), case]
-        if case == 'lag':
+        if case in ('lag', 'lag-host'):
             assert [text.strip() for text in durable_text] == [('word ' * 3072).strip(), case]
         if case.startswith('lag'):
             db = sqlite3.connect(f'file:{data}/sessions.db?mode=ro', uri=True)
@@ -228,8 +234,9 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
                 send({'Input': {'id': 1, 'content': [{'type': 'text', 'text': 'unread'}]}})
                 server.handle_request()
                 if not paused:
-                    while 'Approval' not in receive():
+                    while 'Request' not in (frame := receive()):
                         pass
+                    assert frame['Request']['kind'] == 'Approval'
                 else:
                     db = sqlite3.connect(f'file:{data}/sessions.db?mode=ro', uri=True)
                     end = time.monotonic() + 5

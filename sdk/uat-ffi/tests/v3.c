@@ -68,7 +68,7 @@ static void run(const char *mode) {
             char prefix[15];
             assert(poll(&transport, 1, 5000) == 1);
             assert(recv(transport.fd, prefix, sizeof prefix, MSG_PEEK | MSG_WAITALL) == sizeof prefix);
-            if (!memcmp(prefix + 4, "{\"Approval\"", 11)) {
+            if (!memcmp(prefix + 4, "{\"Request\"", 10)) {
                 assert(uat_v3_cancel(session, id) == UAT_V3_OK);
                 cancelled = 1;
             }
@@ -112,6 +112,11 @@ static void run(const char *mode) {
             assert(uat_v3_next(session, &f) == UAT_V3_INVALID);
             return;
         }
+        if (f.kind == UAT_V3_CALLBACK) {
+            assert(!strcmp(mode, "lag-host") && requested == 1);
+            assert(uat_v3_respond(session, id, f.token, "{\"ok\":true,\"content\":\"recorded\"}") == UAT_V3_OK);
+            continue;
+        }
         if (f.kind != UAT_V3_APPROVAL) continue;
         assert(!cancelled && !queued);
         assert(!requested++);
@@ -123,7 +128,8 @@ static void run(const char *mode) {
             memcpy(stale, f.token, sizeof stale);
             assert(pthread_create(&thread, NULL, cancel, stale) == 0);
         } else {
-            assert(uat_v3_decide(session, id, f.token, !strcmp(mode, "allow")) == UAT_V3_OK);
+            int allow = !strcmp(mode, "allow") || !strcmp(mode, "lag-host");
+            assert(uat_v3_decide(session, id, f.token, allow) == UAT_V3_OK);
             assert(uat_v3_decide(session, id, f.token, 1) == UAT_V3_INVALID);
         }
     }

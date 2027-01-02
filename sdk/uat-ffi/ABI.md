@@ -34,6 +34,7 @@ python3 tests/coexist.py
 python3 tests/worker.py
 python3 tests/session.py
 python3 tests/v3.py
+python3 tests/callback.py
 ```
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
@@ -46,7 +47,8 @@ Optional fields:
 
 | Field | JSON value |
 | --- | --- |
-| `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch`. No MCP or script execution. |
+| `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch` and tools declared in `custom_tools`. No MCP or script execution. |
+| `custom_tools` | Array of host tool declarations, default `[]`. Declaration alone never enables a tool. |
 | `system_prompt` | `{"mode":"inherit"}` (default), `{"mode":"append","content":"..."}` or `{"mode":"replace","content":"..."}`. The session freezes the prompt. |
 | `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai` |
 | `provider`, `thinking` | Provider string (default `custom`); `off` (default), `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
@@ -60,15 +62,36 @@ Optional fields:
 | --- | --- |
 | `UPDATE` (1) | JSON `{"update":"persisted","event":{"sequence":N,"at":"...","kind":"...",...}}`, `{"update":"transient","event":{"kind":"...",...}}` or a gap marker. Persisted text replaces provisional deltas. |
 | `APPROVAL` (2) | JSON `{"name":"write","arguments":{"path":"example.txt","content":"..."}}`. Answer with `uat_v3_decide`, the input ID, the exact 32-byte token and 0 (deny) or 1 (permit). Tokens are single-use and expire across cancellation, completion and reopen. |
+| `CALLBACK` (3) | JSON `{"name":"lookup_ticket","arguments":{"id":42}}`. Execute the host tool only on this frame. Answer with `uat_v3_respond`, the input ID, this frame's 32-byte token and the JSON result below. |
 | `FINAL` (0) | Exactly one terminal frame on a healthy transport. `status` is `OK` (0) with UTF-8 answer bytes, `FAILED` (2) or `CANCELLED` (3) without bytes. The next submission may proceed. |
 
 The call status is separate from the frame status. Free each non-null buffer exactly once with `uat_v3_free(bytes,len)` even after close. Buffers are length-delimited, may contain NUL and have no trailing terminator. Output slots must be writable, disjoint and may be uninitialized. Inputs and encoded IPC payloads are limited to 4 MiB including JSON overhead. Invalid or oversized inputs return `INVALID` (1) before sending. Startup failure returns `FAILED`. Transport loss, oversized replies or uncertain completion return `UNKNOWN` (5); close the poisoned handle and reconcile history rather than retrying automatically.
 
-**Every selected tool call requires a decision.** Only answer `APPROVAL` frames; updates, model text and replay never grant permission. An accepted decision means permission was sent, not that execution succeeded. This is not a sandbox. Commands and file tools can reach anything accessible to the worker, including private storage. Isolate the worker and inspect arguments before approving. Treat event payloads, including tool output and provider errors, as sensitive.
+**Every selected tool requires authorization.** Only `APPROVAL` frames request permission; updates, model text and replay never authorize or invoke a tool. An accepted decision means permission was sent, not that execution succeeded. This is not a sandbox. Commands and file tools can reach anything accessible to the worker, including private storage. Isolate the worker and inspect arguments before approving. Treat event payloads, including tool output and provider errors, as sensitive.
 
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 
-While awaiting approval, decide or cancel before blocking again on the same thread. `uat_v3_cancel` and `uat_v3_decide` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v3_close`, which cancels and drains unread frames within its own deadline and consumes the handle even on failure.
+Answer or cancel before blocking again on the same thread. `uat_v3_cancel`, `uat_v3_decide` and `uat_v3_respond` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and callbacks and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v3_close`, which cancels and drains unread frames within its own deadline and consumes the handle even on failure.
+
+### Host tools
+
+Declare and select a tool in the open options. For a human question, declare a tool such as `ask_user` with a required string `question`, display the question on `CALLBACK`, then respond with the answer.
+
+```json
+{
+  "custom_tools": [{"name":"lookup_ticket","description":"Look up a ticket by ID","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}],
+  "tools": ["lookup_ticket"]
+}
+```
+
+Names use ASCII letters, digits and underscores only. Use distinct names that do not collide with built-ins or start with `context_` or `session_`. Descriptions must be nonblank. Provide an object JSON Schema with `properties`, `required` (possibly empty) and `additionalProperties:false`. Use only local fragment references. Resume requires the same declarations, including descriptions and schemas. Object key order does not matter; array order does.
+
+Requests are serial. An approved call with invalid arguments returns a failed tool result without a callback. For a valid call, respond to `CALLBACK` with one of:
+
+- `{"ok":true,"content":"Ticket 42 is open"}`. With `image_input:true`, optionally include `"images":[{"mimeType":"image/png","data":"..."}]` with inline base64 data and `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+- `{"ok":false,"message":"Ticket not found"}`. A nonblank business error reaches the model as a failed tool result and does not end the turn.
+
+The token belongs to one request and one frame kind. Wrong, stale or consumed tokens and invalid responses (including `stop_turn`) return `INVALID` without consuming a pending request. `OK` confirms transmission only. Cancel host-side work separately: cancelling the turn expires the token but cannot undo external effects.
 
 ## Native platform limits
 
