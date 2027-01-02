@@ -590,7 +590,7 @@ export interface AgentTaskRecord {
   readonly reason: unknown;
   readonly budget: TaskBudgetReport | null;
   readonly output_schema: unknown;
-  /** Native ledger flag for schema applicability to result; falls back to submission option when absent. */
+  /** Ledger flag for whether the answer-producing task used a schema (main task's flag for absorbed steers); falls back to submission option only when absent. */
   readonly structured?: boolean;
   readonly start_sequence: number | null;
   readonly end_sequence: number | null;
@@ -2059,7 +2059,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     const pendingCallbacks = new Set<QueuePendingCallback>();
     const pendingHooks = new Set<QueuePendingHook>();
     const cancelledOps = new Set<string>();
-    const cancelledDurableIds = new Set<string>();
+    const pendingInputCancels = new Map<string, Set<string>>();
     let closedFlag = false;
     let shutdownFlag = false;
     let streamEndedFlag = false;
@@ -2133,9 +2133,18 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
     };
 
+    const clearPendingInputCancelForOp = (opId: string) => {
+      for (const [inputId, set] of pendingInputCancels) {
+        set.delete(opId);
+        if (set.size === 0) pendingInputCancels.delete(inputId);
+      }
+    };
+
     const noteTurnInputId = (turn: QueueTurnRecord, inputId: string) => {
       if (!isCanonicalDecimalId(inputId)) return;
+      const matchesPendingCancel = turn.inputId !== inputId && (pendingInputCancels.get(inputId)?.has(turn.opId) ?? false);
       if (turn.inputId !== inputId) {
+        clearPendingInputCancelForOp(turn.opId);
         if (turn.inputId !== null) {
           const prev = inputIdToOps.get(turn.inputId);
           if (prev !== undefined) {
@@ -2151,14 +2160,23 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
         inputIdToOps.set(inputId, set);
       }
       set.add(turn.opId);
-      if (cancelledDurableIds.has(inputId)) markLocalCancelled(turn.opId);
+      if (matchesPendingCancel) markLocalCancelled(turn.opId);
     };
 
-    const markLocalCancelledByInputId = (inputId: string) => {
-      cancelledDurableIds.add(inputId);
-      const ops = inputIdToOps.get(inputId);
-      if (ops === undefined) return;
-      for (const opId of [...ops]) markLocalCancelled(opId);
+    const trackPendingInputCancel = (inputId: string) => {
+      for (const [opId, turn] of turns) {
+        if (turn.settled) continue;
+        if (turn.inputId === inputId) {
+          markLocalCancelled(opId);
+        } else if (turn.inputId === null) {
+          let set = pendingInputCancels.get(inputId);
+          if (set === undefined) {
+            set = new Set();
+            pendingInputCancels.set(inputId, set);
+          }
+          set.add(opId);
+        }
+      }
     };
 
     const settleTurn = (turn: QueueTurnRecord, result: AgentQueueTaskResult) => {
@@ -2173,6 +2191,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
       turns.delete(turn.opId);
       cancelledOps.delete(turn.opId);
+      clearPendingInputCancelForOp(turn.opId);
       if (turn.inputId !== null) {
         const set = inputIdToOps.get(turn.inputId);
         if (set !== undefined) {
@@ -2184,7 +2203,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     };
 
     const failRemainingWork = (turnStatus: 'cancelled' | 'unknown', commandStatus: number) => {
-      cancelledDurableIds.clear();
+      pendingInputCancels.clear();
       for (const turn of [...turns.values()]) {
         settleTurn(turn, { opId: turn.opId, inputId: turn.inputId, status: turnStatus });
       }
@@ -2564,7 +2583,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
       if (payload.op === 'cancel') {
         if (typeof payload.op_id === 'string') markLocalCancelled(payload.op_id);
-        else if (typeof payload.input_id === 'string') markLocalCancelledByInputId(payload.input_id);
+        else if (typeof payload.input_id === 'string') trackPendingInputCancel(payload.input_id);
       }
       const waiter = Promise.withResolvers<{ status: number; data?: string }>();
       commandWaiters.set(nativeRes.opId, waiter);

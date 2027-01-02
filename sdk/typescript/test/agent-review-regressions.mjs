@@ -3,7 +3,8 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { makeFixture, replyText, withTimeout } from './lib/v3-fixture.mjs';
+import { AgentCommandError } from '@4fu/uat-sdk';
+import { makeFixture, replyText, replyTool, withTimeout } from './lib/v3-fixture.mjs';
 
 const execFileAsync = promisify(execFile);
 const distUrl = pathToFileURL(fileURLToPath(new URL('../dist/index.js', import.meta.url))).href;
@@ -433,3 +434,189 @@ test('P1-2 on real bundled worker: exact wire integer 9007199254740993 rejected 
   }
 });
 
+
+test('inputId cancel affects only tasks existing at call time: failed future cancel never latches future tasks and unbound neighbor stays isolated', async () => {
+  const out = await runMockSessionChild(`
+    const s = await openAgentSession({
+      ...base,
+      queue: true,
+      hooks: { beforeModel(e) { (globalThis.__hooks ||= []).push(e.inputId); return true; } },
+    });
+
+    // Cancel 20 future inputIds before any submit; native rejects each with FAILED (2).
+    const failedCancels = [];
+    for (let i = 1; i <= 20; i++) {
+      const p = s.cancelTask({ inputId: String(i) }).then(
+        () => { throw new Error('unexpected cancel success'); },
+        err => {
+          assert.ok(err instanceof Error);
+          return { name: err.name, code: err.code, statusCode: err.statusCode };
+        },
+      );
+      failedCancels.push(p);
+    }
+    for (const c of calls.command.filter(c => c.parsed.op === 'cancel')) {
+      emitRaw({ opId: c.opId, inputId: '0', kind: 'result', status: 2, token: new Uint8Array(32) });
+    }
+    const cancelErrs = await Promise.all(failedCancels);
+    assert.ok(cancelErrs.every(e => e.name === 'AgentCommandError' && e.code === 'failed' && e.statusCode === 2));
+
+    // Now submit 'first' whose durable inputId will be '1': hook and decide must run normally.
+    const first = s.submit('first');
+    emitRaw({ opId: first.opId, inputId: '1', kind: 'accepted', status: 0, data: '{"input_id":"1","kind":"prompt"}', token: new Uint8Array(32) });
+    emitRaw({ opId: first.opId, inputId: '1', kind: 'hook', status: 0, data: '{"hook":"before_model","estimated_context":10,"attempt":1}', token: new Uint8Array(32).fill(1) });
+    await settleTick();
+    assert.deepEqual(globalThis.__hooks, ['1']);
+    assert.equal(calls.decide.length, 1);
+    assert.equal(calls.decide[0].id, first.opId);
+    assert.equal(calls.decide[0].allow, true);
+    emitRaw({ opId: first.opId, inputId: '1', kind: 'final', status: 0, data: '{"input_id":"1","state":"completed","status":0,"text":"first-ok"}', token: new Uint8Array(32) });
+    const firstRes = await first.result;
+
+    // Neighbor isolation: an unbound existing turn watching failed future inputId '99' binds to '50' instead.
+    const neighbor = s.submit('neighbor');
+    const c99 = s.cancelTask({ inputId: '99' });
+    const c99Cmd = calls.command.filter(c => c.parsed.op === 'cancel').at(-1);
+    emitRaw({ opId: neighbor.opId, inputId: '50', kind: 'accepted', status: 0, data: '{"input_id":"50","kind":"prompt"}', token: new Uint8Array(32) });
+    emitRaw({ opId: neighbor.opId, inputId: '50', kind: 'hook', status: 0, data: '{"hook":"before_model","estimated_context":11,"attempt":1}', token: new Uint8Array(32).fill(2) });
+    emitRaw({ opId: c99Cmd.opId, inputId: '0', kind: 'result', status: 0, data: '{"input_id":"99","absorbed_by":null}', token: new Uint8Array(32) });
+    await settleTick();
+    const neighborCancelRes = await c99;
+    emitRaw({ opId: neighbor.opId, inputId: '50', kind: 'final', status: 0, data: '{"input_id":"50","state":"completed","status":0,"text":"neighbor-ok"}', token: new Uint8Array(32) });
+    const neighborRes = await neighbor.result;
+
+    const closeRes = await s.close();
+    process.stdout.write(JSON.stringify({
+      cancelErrs, firstStatus: firstRes.status, firstText: firstRes.text, firstInputId: firstRes.inputId,
+      hooks: globalThis.__hooks, decideIds: calls.decide.map(d => d.id), decideAllows: calls.decide.map(d => d.allow),
+      neighborCancelRes, neighborStatus: neighborRes.status, neighborText: neighborRes.text, closeRes,
+    }));
+  `);
+
+  assert.equal(out.cancelErrs.length, 20);
+  assert.equal(out.firstStatus, 'completed');
+  assert.equal(out.firstText, 'first-ok');
+  assert.equal(out.firstInputId, '1');
+  assert.deepEqual(out.hooks, ['1', '50'], 'both first task after failed cancels and unbound neighbor binding elsewhere run hooks');
+  assert.deepEqual(out.decideIds.length, 2);
+  assert.deepEqual(out.decideAllows, [true, true]);
+  assert.deepEqual(out.neighborCancelRes, { inputId: '99', absorbedBy: null });
+  assert.equal(out.neighborStatus, 'completed');
+  assert.equal(out.neighborText, 'neighbor-ok');
+  assert.deepEqual(out.closeRes, { status: 'closed' });
+});
+
+test('inputId cancel before any submit fails FAILED(2) on real worker and never latches inputIds 1 or 2 for later submits', async t => {
+  const f = await makeFixture(t, (req, res, n) => replyText(res, 'answer-' + n));
+  let calls = 0;
+  const s = await f.open({
+    queue: true,
+    hooks: { timeoutMs: 1000, beforeModel() { calls++; return true; } },
+  });
+
+  for (const [targetId, expectedInputId, expectedText] of [['1', '1', 'answer-1'], ['2', '2', 'answer-2']]) {
+    await assert.rejects(
+      s.cancelTask({ inputId: targetId }),
+      err => err instanceof AgentCommandError && err.code === 'failed' && err.statusCode === 2,
+    );
+    const r = await withTimeout(s.submit(targetId === '1' ? 'first' : 'second').result, 8000, 'submit after failed cancel ' + targetId);
+    assert.equal(r.status, 'completed');
+    assert.equal(r.inputId, expectedInputId);
+    assert.equal(r.text, expectedText);
+    assert.equal(r.task.structured, false);
+  }
+  assert.equal(calls, 2, 'beforeModel ran once per real task with no hook_timeout');
+  assert.equal(f.requests.length, 2, 'exactly one model HTTP request per task');
+  assert.deepEqual(await s.close(), { status: 'closed' });
+});
+
+async function pollUntilLocal(cond, timeoutMs, label) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await cond();
+    if (v) return v;
+    if (Date.now() >= end) throw new Error('poll timed out: ' + label);
+    await new Promise(r => setTimeout(r, 15));
+  }
+}
+
+test('real worker absorbed steer decodes by native structured flag across differing formats (06fe259)', async t => {
+  const steerSchema = { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] };
+  const mainSchema = { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] };
+
+  async function runAbsorbedPair({ mainSchema: ms, steerSchema: ss, modelAnswer }) {
+    const f = await makeFixture(t, (req, res) => {
+      const hasToolResult = req.body.messages.some(m => m.role === 'tool');
+      if (!hasToolResult) replyTool(res, 'write', { path: 'fmt-absorb.txt', content: 'x' }, 'call-fmt-absorb');
+      else replyText(res, modelAnswer);
+    });
+    const approvalGate = Promise.withResolvers();
+    const attempt2Gate = Promise.withResolvers();
+    const approvalStarted = Promise.withResolvers();
+    const acceptedEvents = [];
+
+    const s = await f.open({
+      queue: true,
+      tools: ['write'],
+      hooks: { beforeModel: ev => (ev.attempt === 1 ? true : attempt2Gate.promise.then(() => true)) },
+      approve: () => { approvalStarted.resolve(); return approvalGate.promise; },
+      onEvent: ev => { if (ev.type === 'accepted') acceptedEvents.push(ev); },
+    });
+
+    const mainSub = s.submit('main format task', {
+      budget: { maxModelCalls: 3 },
+      ...(ms !== undefined ? { outputSchema: ms } : {}),
+    });
+    await withTimeout(approvalStarted.promise, 5000, 'main write approval started');
+    const steerSub = s.submit('steer format adjust', {
+      mode: 'steer',
+      ...(ss !== undefined ? { outputSchema: ss } : {}),
+    });
+    const steerAcc = await pollUntilLocal(
+      () => acceptedEvents.find(e => e.opId === steerSub.opId),
+      5000,
+      'steer ACCEPTED',
+    );
+    approvalGate.resolve(true);
+    await pollUntilLocal(async () => {
+      const rec = await s.getTask(steerAcc.inputId);
+      return rec && rec.state === 'absorbed' ? rec : null;
+    }, 5000, 'steer absorbed in ledger');
+    attempt2Gate.resolve();
+
+    const [mr, sr] = await withTimeout(Promise.all([mainSub.result, steerSub.result]), 10000, 'absorbed pair results');
+    const gotSteer = await s.getTask(sr.inputId);
+    assert.equal(f.requests.length, 2, 'absorbed steer shares main model calls without extra model request');
+    assert.deepEqual(await s.close(), { status: 'closed' });
+    return { mr, sr, gotSteer };
+  }
+
+  // A. Main plain text (no schema), absorbed steer carries its own object output_schema.
+  const a = await runAbsorbedPair({ mainSchema: undefined, steerSchema: steerSchema, modelAnswer: 'plain-main-answer' });
+  assert.equal(a.mr.status, 'completed');
+  assert.equal(a.mr.text, 'plain-main-answer');
+  assert.equal('value' in a.mr, false);
+  assert.equal(a.mr.task.structured, false);
+  assert.equal(a.mr.task.output_schema, null);
+  assert.equal(a.sr.status, 'completed');
+  assert.equal(a.sr.text, 'plain-main-answer');
+  assert.equal('value' in a.sr, false, 'steer own schema must not decode plain main answer');
+  assert.equal(a.sr.task.structured, false);
+  assert.deepEqual(a.sr.task.output_schema, steerSchema);
+  assert.equal(a.sr.task.absorbed_by, a.mr.inputId);
+  assert.equal(a.gotSteer.structured, false);
+
+  // B. Main object schema, absorbed steer has NO schema of its own (output_schema null, structured true).
+  const b = await runAbsorbedPair({ mainSchema: mainSchema, steerSchema: undefined, modelAnswer: '{"answer":"shared-json"}' });
+  assert.equal(b.mr.status, 'completed');
+  assert.equal(b.mr.text, '{"answer":"shared-json"}');
+  assert.deepEqual(b.mr.value, { answer: 'shared-json' });
+  assert.equal(b.mr.task.structured, true);
+  assert.equal(b.sr.status, 'completed');
+  assert.equal(b.sr.text, '{"answer":"shared-json"}');
+  assert.deepEqual(b.sr.value, { answer: 'shared-json' }, 'absorbed steer parses main JSON despite null own output_schema');
+  assert.equal(b.sr.task.structured, true);
+  assert.equal(b.sr.task.output_schema, null);
+  assert.equal(b.sr.task.absorbed_by, b.mr.inputId);
+  assert.equal(b.gotSteer.structured, true);
+});
