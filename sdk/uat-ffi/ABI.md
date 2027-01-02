@@ -37,15 +37,37 @@ python3 tests/session.py
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
 
-### Experimental host approval fixture
+## Streaming agent v3
 
-Run `cargo build --locked --offline --features agent-sample` and `python3 tests/sample.py` on Linux. This opt-in build adds a [test-only interface](tests/sample.h) and a [C host](tests/sample.c). Do not distribute it. The default build omits these symbols and the fixture tool. The worker disables built-ins and selects only `create_marker({})`, which requires approval to create an empty `uat-approved.txt` in the trusted working directory. It never replaces an existing file. This is not a sandbox.
+`uat_v3_open` copies a NUL-terminated UTF-8 JSON object. The required nonempty strings are `model`, `endpoint` (API base URL), `key`, `cwd` and `data` (absolute paths). The returned session ID is borrowed until close. Omit `resume` or use null for a fresh persistent root. To resume, pass an exact idle v3 ID, the same project, endpoint, model settings, system prompt and ordered tool selection. The v2 clean-boundary rules apply. Credentials and headers can rotate; the caller owns tenant identity. Never log the options.
 
-`uat_v3_open` requires a fresh session and no v2 tools. Submit one turn with `uat_v2_submit`. Call `uat_v3_next` until a final answer or terminal status. It returns live session updates and separate approval requests; only an approval frame can be answered with `uat_v3_decide`. The token identifies one request in one turn on this handle. A successful decision sends permission, not confirmation of execution. Free every successful frame's bytes exactly once with `uat_v2_free`, even if the session has closed. `uat_v2_wait` rejects sample handles.
+Optional fields:
+
+| Field | JSON value |
+| --- | --- |
+| `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch`. No MCP or script execution. |
+| `system_prompt` | `{"mode":"inherit"}` (default), `{"mode":"append","content":"..."}` or `{"mode":"replace","content":"..."}`. The session freezes the prompt. |
+| `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai` |
+| `provider`, `thinking` | Provider string (default `custom`); `off` (default), `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
+| `context_window`, `max_output_tokens` | Positive integers; omit to use provider defaults |
+| `headers` | Object of string names to string values, e.g. `{"X-Client":"example"}`. Default `{}`. |
+| `image_input` | Boolean, default false. Enable only for a model that accepts images. |
+
+`uat_v3_submit` takes a JSON object such as `{"content":[{"type":"text","text":"Inspect this"},{"type":"image","mimeType":"image/png","data":"..."}]}`. Supply ordered text and/or inline base64 image blocks. It returns a nonzero handle-local input ID on send, not proof of persistence. This implementation admits one input at a time and returns `BUSY` for competing submissions. Read the session stream with `uat_v3_next`; idle or concurrent reads return `INVALID` immediately. A successful read returns one frame tagged with its input ID:
+
+| Kind | Payload |
+| --- | --- |
+| `UPDATE` (1) | JSON `{"update":"persisted","event":{"sequence":N,"at":"...","kind":"...",...}}`, `{"update":"transient","event":{"kind":"...",...}}` or a gap marker. Persisted text replaces provisional deltas. |
+| `APPROVAL` (2) | JSON `{"name":"write","arguments":{"path":"example.txt","content":"..."}}`. Answer with `uat_v3_decide`, the input ID, the exact 32-byte token and 0 (deny) or 1 (permit). Tokens are single-use and expire across cancellation, completion and reopen. |
+| `FINAL` (0) | Exactly one terminal frame on a healthy transport. `status` is `OK` (0) with UTF-8 answer bytes, `FAILED` (2) or `CANCELLED` (3) without bytes. The next submission may proceed. |
+
+The call status is separate from the frame status. Free each non-null buffer exactly once with `uat_v3_free(bytes,len)` even after close. Buffers are length-delimited, may contain NUL and have no trailing terminator. Output slots must be writable, disjoint and may be uninitialized. Inputs and encoded IPC payloads are limited to 4 MiB including JSON overhead. Invalid or oversized inputs return `INVALID` (1) before sending. Startup failure returns `FAILED`. Transport loss, oversized replies or uncertain completion return `UNKNOWN` (5); close the poisoned handle and reconcile history rather than retrying automatically.
+
+**Every selected tool call requires a decision.** Only answer `APPROVAL` frames; updates, model text and replay never grant permission. An accepted decision means permission was sent, not that execution succeeded. This is not a sandbox. Commands and file tools can reach anything accessible to the worker, including private storage. Isolate the worker and inspect arguments before approving. Treat event payloads, including tool output and provider errors, as sensitive.
 
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 
-While awaiting approval, decide or cancel before blocking again on the same thread. `uat_v2_cancel` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v2_close`, which cancels and drains unread frames within its own deadline. Oversized frames and uncertain termination fail the transport with `UNKNOWN`; do not retry automatically. This fixture does not support resume, steer or queued turns.
+While awaiting approval, decide or cancel before blocking again on the same thread. `uat_v3_cancel` and `uat_v3_decide` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v3_close`, which cancels and drains unread frames within its own deadline and consumes the handle even on failure.
 
 ## Native platform limits
 
@@ -113,7 +135,7 @@ including aliases, by Unix device/inode or Windows volume/file ID. The Linux
 coexistence test checks WAL locks from a third process before and after host
 and tool reads, then verifies the persisted answer and database integrity.
 
-Both versions enforce one cooperating worker per data directory for the
+All versions enforce one cooperating worker per data directory for the
 worker lifetime. Unix uses a nonblocking exclusive directory lock (`flock`);
 Windows holds `.uat-worker.lock` open with sharing and deletion denied and
 rejects a reparse-point data directory/lock path. Keep that lock file in place;
