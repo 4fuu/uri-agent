@@ -33,6 +33,16 @@ pub unsafe extern "C" fn uat_v3_open(
         id.write(ptr::null());
         let opts: Box<AgentOptions> = serde_json::from_str(&text(options)?).map_err(|_| INVALID)?;
         let mut seen = std::collections::HashSet::new();
+        let mut custom = std::collections::HashSet::new();
+        for tool in &opts.custom_tools {
+            if !custom.insert(&tool.name)
+                || tool.name.starts_with("context_")
+                || tool.name.starts_with("session_")
+                || matches!(tool.name.as_str(), "write_binary" | "code_exec" | "mcp")
+            {
+                return Err(INVALID);
+            }
+        }
         if [
             &opts.model,
             &opts.endpoint,
@@ -62,7 +72,8 @@ pub unsafe extern "C" fn uat_v3_open(
                 !matches!(
                     name.as_str(),
                     "read" | "write" | "edit" | "bash" | "grep" | "apply_patch"
-                ) || !seen.insert(name)
+                ) && !custom.contains(name)
+                    || !seen.insert(name)
             })
         {
             return Err(INVALID);
@@ -145,7 +156,7 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
             let reply = decode(&mut reader);
             let state = session.state.lock().map_err(|_| FAILED)?;
             if session.cancelled.load(Ordering::Acquire)
-                && matches!(reply, Ok(Reply::Approval { id: target, .. }) if target == id)
+                && matches!(reply, Ok(Reply::Request { id: target, .. }) if target == id)
             {
                 continue;
             }
@@ -158,9 +169,10 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
                 (*out).kind = 1;
                 json
             }
-            Ok(Reply::Approval {
+            Ok(Reply::Request {
                 id: target,
                 request,
+                kind,
                 json,
             }) if target == id && state.pending.is_none() => {
                 let mut token = [0; 32];
@@ -169,8 +181,8 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
                     session.terminate();
                     return Err(UNKNOWN);
                 }
-                state.pending = Some((request, token));
-                (*out).kind = 2;
+                state.pending = Some((request, kind, token));
+                (*out).kind = kind as u32;
                 (*out).token = token;
                 json
             }
@@ -212,31 +224,104 @@ pub unsafe extern "C" fn uat_v3_decide(
     allow: u32,
 ) -> i32 {
     boundary(|| unsafe {
-        let session = session.as_ref().ok_or(INVALID)?;
-        let token = token.as_ref().ok_or(INVALID)?;
-        let mut state = session.state.lock().map_err(|_| FAILED)?;
-        let (request, expected) = state.pending.ok_or(INVALID)?;
-        if state.id != id
-            || token != &expected
-            || allow > 1
-            || session.cancelled.load(Ordering::Acquire)
-        {
+        if allow > 1 {
             return Err(INVALID);
         }
-        let frame = encode(&Control::Decide {
+        answer(
+            session.as_ref().ok_or(INVALID)?,
             id,
-            request,
-            allow: allow == 1,
-        })
-        .map_err(|_| FAILED)?;
-        state.pending = None;
-        if session.socket.send(frame, Instant::now() + TICK).is_err() {
-            state.broken = true;
-            session.terminate();
-            return Err(UNKNOWN);
-        }
-        Ok(())
+            token.as_ref().ok_or(INVALID)?,
+            Answer::Decision(allow == 1),
+        )
     })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Response {
+    ok: bool,
+    content: Option<String>,
+    images: Option<Vec<Image>>,
+    message: Option<String>,
+}
+
+/// # Safety
+/// Requires a live session, 32 readable token bytes and UTF-8 JSON. Never overlap close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_respond(
+    session: *const Turn,
+    id: u64,
+    token: *const [u8; 32],
+    response: *const c_char,
+) -> i32 {
+    boundary(|| unsafe {
+        let session = session.as_ref().ok_or(INVALID)?;
+        let response: Response = serde_json::from_str(&text(response)?).map_err(|_| INVALID)?;
+        let result = match (
+            response.ok,
+            response.content,
+            response.images,
+            response.message,
+        ) {
+            (true, Some(content), images, None) => {
+                let images = images.unwrap_or_default();
+                if !images.is_empty() {
+                    if !session.image_input
+                        || images.iter().any(|image| {
+                            !matches!(
+                                image.mime_type.as_str(),
+                                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                            )
+                        })
+                    {
+                        return Err(INVALID);
+                    }
+                    AgentPrompt::from_content(
+                        images
+                            .iter()
+                            .map(|image| PromptContent::Image {
+                                data: image.data.clone(),
+                                mime_type: image.mime_type.clone(),
+                            })
+                            .collect(),
+                    )
+                    .validate()
+                    .map_err(|_| INVALID)?;
+                }
+                Answer::Success { content, images }
+            }
+            (false, None, None, Some(message)) if !message.trim().is_empty() => {
+                Answer::Error(message)
+            }
+            _ => return Err(INVALID),
+        };
+        answer(session, id, token.as_ref().ok_or(INVALID)?, result)
+    })
+}
+
+fn answer(session: &Turn, id: u64, token: &[u8; 32], answer: Answer) -> Result<(), i32> {
+    let mut state = session.state.lock().map_err(|_| FAILED)?;
+    let (request, kind, expected) = state.pending.ok_or(INVALID)?;
+    if state.id != id
+        || token != &expected
+        || session.cancelled.load(Ordering::Acquire)
+        || (kind == RequestKind::Approval) != matches!(answer, Answer::Decision(_))
+    {
+        return Err(INVALID);
+    }
+    let frame = encode(&Control::Answer {
+        id,
+        request,
+        answer,
+    })
+    .map_err(|_| INVALID)?;
+    state.pending = None;
+    if session.socket.send(frame, Instant::now() + GRACE).is_err() {
+        state.broken = true;
+        session.terminate();
+        return Err(UNKNOWN);
+    }
+    Ok(())
 }
 
 /// # Safety

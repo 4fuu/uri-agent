@@ -53,7 +53,7 @@ struct State {
     active: bool,
     waiting: bool,
     broken: bool,
-    pending: Option<(u64, [u8; 32])>,
+    pending: Option<(u64, RequestKind, [u8; 32])>,
 }
 
 pub struct Turn {
@@ -224,7 +224,7 @@ impl Turn {
         };
         let mut reply = decode(&mut reader);
         while self.v3
-            && matches!(reply, Ok(Reply::Update { id: actual, .. } | Reply::Approval { id: actual, .. }) if actual == id)
+            && matches!(reply, Ok(Reply::Update { id: actual, .. } | Reply::Request { id: actual, .. }) if actual == id)
         {
             reply = decode(&mut reader);
         }

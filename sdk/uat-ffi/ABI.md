@@ -34,6 +34,7 @@ python3 tests/coexist.py
 python3 tests/worker.py
 python3 tests/session.py
 python3 tests/v3.py
+python3 tests/callback.py
 ```
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
@@ -87,7 +88,7 @@ Names use ASCII letters, digits and underscores only. Use distinct names that do
 
 Requests are serial. An approved call with invalid arguments returns a failed tool result without a callback. For a valid call, respond to `CALLBACK` with one of:
 
-- `{"ok":true,"content":"Ticket 42 is open"}`. With `image_input:true`, optionally include `"images":[{"mimeType":"image/png","data":"..."}]` with inline base64 data.
+- `{"ok":true,"content":"Ticket 42 is open"}`. With `image_input:true`, optionally include `"images":[{"mimeType":"image/png","data":"..."}]` with inline base64 data and `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
 - `{"ok":false,"message":"Ticket not found"}`. A nonblank business error reaches the model as a failed tool result and does not end the turn.
 
 The token belongs to one request and one frame kind. Wrong, stale or consumed tokens and invalid responses (including `stop_turn`) return `INVALID` without consuming a pending request. `OK` confirms transmission only. Cancel host-side work separately: cancelling the turn expires the token but cannot undo external effects.
