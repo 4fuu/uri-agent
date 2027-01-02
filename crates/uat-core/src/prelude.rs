@@ -18,6 +18,8 @@ pub use crate::model::{
     ModelBackend, ModelDelta, ModelFailure, ModelFailureKind, ModelFailurePhase, ModelRequest,
     ModelResponse, model_failure, model_failure_kind,
 };
+#[cfg(feature = "agent")]
+pub use crate::plugin::ToolAuthorization;
 pub use crate::plugin::{
     ModelTool, ModelToolDescriptor, ModelToolImage, ModelToolOutput, ModelToolRegistry, Plugin,
     PluginHost, PluginRegistry, StartupContribution, ToolCatalog, ToolCatalogCall,

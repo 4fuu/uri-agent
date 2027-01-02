@@ -298,6 +298,7 @@ struct AgentHostInner {
     config_dir: PathBuf,
     database_path: PathBuf,
     factory: Option<builder::BackendFactory>,
+    tool_authorizer: Option<crate::plugin::ToolAuthorizer>,
     extra_plugins: PluginRegistry,
     builtin_plugins: bool,
     local_tools_only: bool,
@@ -937,6 +938,9 @@ impl AgentHost {
         model_tools.register(code_exec.clone())?;
         let tool_search = crate::builtins::tool_search::ToolSearchTool::new(catalog.clone());
         model_tools.register(tool_search.clone())?;
+        if let Some(authorize) = &self.inner.tool_authorizer {
+            model_tools.authorization = Some((session.id().to_owned(), authorize.clone()));
+        }
         let model_tools = Arc::new(model_tools);
         #[cfg(feature = "code-exec")]
         code_exec.bind(Arc::downgrade(&model_tools));

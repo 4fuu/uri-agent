@@ -2,7 +2,7 @@ use super::{AgentHost, AgentHostInner, AgentSpec, ControlPlane, ModelLimits, Plu
 use crate::catalog::ModelCatalog;
 use crate::config::{AgentEnvironment, ConfigManager, config_directory};
 use crate::model::ModelBackend;
-use crate::plugin::Plugin;
+use crate::plugin::{Plugin, ToolAuthorization, ToolAuthorizer};
 use crate::session::Session;
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
@@ -30,6 +30,7 @@ pub struct AgentHostBuilder {
     catalog: Option<Arc<ModelCatalog>>,
     control: Option<Arc<ControlPlane>>,
     factory: Option<BackendFactory>,
+    tool_authorizer: Option<ToolAuthorizer>,
     extra_plugins: PluginRegistry,
     disable_builtins: bool,
     disable_mcp: bool,
@@ -75,6 +76,17 @@ impl AgentHostBuilder {
         Fut: Future<Output = Result<Option<(Arc<dyn ModelBackend>, ModelLimits)>>> + Send + 'static,
     {
         self.factory = Some(Box::new(move |spec| Box::pin(factory(spec))));
+        self
+    }
+
+    /// Check every registered call, including calls inside `code_exec`. Only `Ok(true)`
+    /// permits execution. Cancellation drops a pending future. By default no check runs.
+    pub fn tool_authorizer<F, Fut>(mut self, authorize: F) -> Self
+    where
+        F: Fn(ToolAuthorization) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<bool>> + Send + 'static,
+    {
+        self.tool_authorizer = Some(Arc::new(move |call| Box::pin(authorize(call))));
         self
     }
 
@@ -197,6 +209,7 @@ impl AgentHostBuilder {
                 cwd,
                 database_path,
                 factory: self.factory,
+                tool_authorizer: self.tool_authorizer,
                 extra_plugins: self.extra_plugins,
                 builtin_plugins: !self.disable_builtins,
                 #[cfg(feature = "mcp")]
