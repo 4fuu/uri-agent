@@ -166,6 +166,10 @@ jobs:
         timeout-minutes: 5
         run: python -Bu sdk/uat-ffi/tests/command_tree.py "$NATIVE_DIR"
 
+      - name: Verify queue delivery, cancellation and recovery with the C client
+        timeout-minutes: 5
+        run: python -Bu sdk/uat-ffi/tests/task_queue.py "$NATIVE_DIR"
+
       - name: Record provenance and inspect both native binaries
         env:
           SOURCE_REVISION: ${{ github.sha }}

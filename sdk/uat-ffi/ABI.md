@@ -25,7 +25,7 @@ from npm or `uat-sdk` from PyPI. Python imports `uat`. No Python sdist is publis
 
 ## Run the Linux fixture
 
-From `sdk/uat-ffi` with stable Rust, a C11 compiler and Python 3, build with the SDK's lockfile. With those dependencies cached:
+From `sdk/uat-ffi` with stable Rust, a C11 compiler and Python 3 with `psutil`, build with the SDK's lockfile. With those dependencies cached:
 
 ```sh
 cargo build --locked --offline
