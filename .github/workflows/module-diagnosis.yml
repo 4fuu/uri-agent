@@ -1,0 +1,68 @@
+name: PowerShell module diagnosis
+on:
+  push:
+    branches: [sdk-agent-win-diagnosis]
+permissions:
+  contents: read
+jobs:
+  discovery:
+    runs-on: windows-2025
+    timeout-minutes: 4
+    steps:
+      - shell: python
+        run: |
+          import os, pathlib, subprocess, tempfile, time
+          home = pathlib.Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0'
+          cmd = [home/'powershell.exe', '-NoLogo','-NoProfile','-NonInteractive','-Command','-']
+          src = 'Write-Output out; exit 17'
+          load = r'Import-Module "$PSHOME\Modules\Microsoft.PowerShell.{}\Microsoft.PowerShell.{}.psd1" -ErrorAction Stop; '
+          utility = load.format('Utility','Utility')
+          management = load.format('Management','Management')
+          with tempfile.TemporaryDirectory() as cwd:
+              env = {k:os.environ[k] for k in ('SYSTEMROOT','TEMP','TMP','USERPROFILE')}
+              env['PATH'] = cwd
+              for label, prefix in [('unrelated',management),('target',utility),('home-env',''),('home-session',r'$env:PSModulePath = "$PSHOME\Modules"; '),('pair',utility+management+'Start-Sleep -Milliseconds 1; '),('unrelated-after',management)]:
+                  e = env.copy()
+                  if label == 'home-env': e['PSModulePath'] = str(home/'Modules')
+                  script = prefix + "[Console]::Error.WriteLine('ready'); " + src
+                  t = time.monotonic()
+                  p = subprocess.Popen(cmd,env=e,cwd=cwd,creationflags=subprocess.CREATE_NO_WINDOW,stdin=-1,stdout=-1,stderr=-1)
+                  try:
+                      out, err = p.communicate(script.encode(),timeout=15)
+                  except subprocess.TimeoutExpired:
+                      p.kill()
+                      out, err = p.communicate()
+                  print(label,round(time.monotonic()-t,2),p.returncode,out==b'out\r\n',err.strip()==b'ready',len(err),flush=True)
+  sdk:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - working-directory: sdk/uat-ffi
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          python -m pip install psutil
+          cargo build --locked
+      - working-directory: sdk/uat-ffi
+        shell: python
+        run: |
+          import pathlib, sys, time
+          fixture = pathlib.Path('tests/command_tree.py').read_text()
+          sys.argv = ['command_tree.py','target/debug','exit']
+          for name in ['Utility','Management']:
+              prefix = rf'Import-Module "$PSHOME\Modules\Microsoft.PowerShell.{name}\Microsoft.PowerShell.{name}.psd1" -ErrorAction Stop; '
+              test = fixture.replace('Write-Output out; exit 17',prefix+'Write-Output out; exit 17').replace("assert expected in str(last['content']), last", "assert last['content'].splitlines() == ['exit_code: 17','out'], last")
+              t = time.monotonic()
+              try:
+                  exec(compile(test,sys.argv[0],'exec'),{})
+                  print(name,'verified exit 17 and out')
+              except AssertionError as error:
+                  if name != 'Management' or 'bash command timed out after 15s' not in str(error):
+                      raise
+                  print(name,'timeout after 15s')
+              finally:
+                  print(name,round(time.monotonic()-t,2),flush=True)
