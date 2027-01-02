@@ -113,9 +113,13 @@ making a model request. Opt-in `queue: true` opens a task-queue session
 `listTasks`/`cancelTask`/`reconcile`, `shutdown`) using one persistent `next_ex` reader,
 `opId` routing and exact decimal-string 64-bit IDs (`interrupted` and `unexecuted` stay
 distinct from `failed` and are never auto-retried); `reconcileOnly: true` (with `resume`)
-opens inspection/reconcile-only handles. `queue: true` requires a native worker whose
-ledger supports queues (workers before task-ledger support reject `queue: true` at open
-with `SessionOpenError('failed')` and clean teardown); default `queue: false` is unchanged.
+opens inspection/reconcile-only handles. `queue: true` runs against the durable task
+ledger in bundled `uat-worker` from native revision `59851f0`+ (earlier workers reject
+`queue: true` at open with `SessionOpenError('failed')` and clean teardown); default
+`queue: false` is unchanged. On real workers, targeted cancellation lets the next queued
+task run while a failed turn leaves skipped tasks `'unexecuted'` (distinct from
+`'failed'`), and unclean sessions require `reconcileOnly` + `reconcile()` before a clean
+`queue: true` resume.
 Cancel via
 `submission.cancel()`, `cancelTask({opId}|{inputId})`, `command({op:'cancel',...})` or `AbortSignal`
 (default mode: scoped to that input ID; queue mode: scoped to that handle-local `opId` or exact durable
