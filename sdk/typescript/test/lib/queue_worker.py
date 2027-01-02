@@ -137,6 +137,7 @@ def main():
     timers = []
     next_seq = 1
     next_req = 5000
+    pair_main = [None]
 
     def new_req():
         nonlocal next_req
@@ -240,6 +241,27 @@ def main():
                 timers.append((time.monotonic() + 0.05, lambda o=o: complete_op(
                     o, "completed", 0, text="steered-answer", budget=make_usage(2, 30)
                 )))
+        elif SCENARIO == "absorb-cancel-isolation":
+            if kind == "steer":
+                m = pair_main[0]
+                admit_op(o, BASE_INPUT_ID + o["seq"])
+                o["absorbed_by"] = str(m["input_id"])
+                o["stage"] = "absorbed"
+                tasks[str(o["input_id"])] = make_record(
+                    o["input_id"], "steer", "absorbed", None, absorbed_by=o["absorbed_by"]
+                )
+                log_event("steer_absorbed", op=op, input_id=str(o["input_id"]), main_input_id=o["absorbed_by"])
+            elif "pair-main" in text:
+                admit_op(o, BASE_INPUT_ID + o["seq"])
+                pair_main[0] = o
+                o["stage"] = "callback"
+                emit_request(op, "Callback", {"name": "lookup_ticket", "arguments": {"id": 1}})
+                log_event("pair_main_callback", op=op, input_id=str(o["input_id"]))
+            elif "neighbor" in text:
+                admit_op(o, BASE_INPUT_ID + o["seq"])
+                timers.append((time.monotonic() + 0.08, lambda o=o: complete_op(
+                    o, "completed", 0, text="neighbor-ok-" + str(o["input_id"])
+                )))
         elif SCENARIO == "reconcile-owner":
             admit_op(o, 5000000000000000001)
             tasks["5000000000000000002"] = make_record(5000000000000000002, "prompt", "pending", None)
@@ -315,7 +337,12 @@ def main():
         elif stage == "callback":
             if "Success" in ans:
                 content = ans["Success"]["content"]
-                complete_op(o, "completed", 0, text="callback-saw:" + content)
+                b = make_usage(1, 20) if SCENARIO == "absorb-cancel-isolation" else None
+                complete_op(o, "completed", 0, text="callback-saw:" + content, budget=b)
+                if SCENARIO == "absorb-cancel-isolation":
+                    for st in list(ops.values()):
+                        if st["kind"] == "steer" and not st["finished"] and st.get("absorbed_by") == str(o["input_id"]):
+                            complete_op(st, "completed", 0, text=o["record"]["text"], budget=b)
             else:
                 complete_op(o, "failed", 2, reason="callback_error")
 
@@ -378,6 +405,11 @@ def main():
             else:
                 resp_id = None
                 absorbed_by = None
+            if SCENARIO == "absorb-cancel-isolation" and o is not None and o.get("absorbed_by"):
+                # Absorbed steer reports its main ID without cancelling it or the main task.
+                result_ok(cid, {"input_id": o["absorbed_by"], "absorbed_by": o["absorbed_by"]})
+                log_event("absorbed_steer_cancel_reported", op=o["op"], main_input_id=o["absorbed_by"])
+                return
             result_ok(cid, {"input_id": resp_id, "absorbed_by": absorbed_by})
             if o is not None and not o["finished"]:
                 o["cancelled"] = True

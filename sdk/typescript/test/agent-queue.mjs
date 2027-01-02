@@ -454,3 +454,181 @@ test('real native queue: unclean worker crash -> unknown outcomes (never auto-re
     rmSync(sharedDir, { recursive: true, force: true });
   }
 });
+
+test('queue regression: synchronous session onEvent cancel via cancelTask/command/sub.cancel blocks execute and approver with zero side effects', { skip }, async () => {
+  const modes = [
+    'sub-cancel',
+    'cancelTask-opId',
+    'cancelTask-inputId',
+    'command-opId',
+    'command-inputId',
+  ];
+  const { log, stdout } = await runNativeQueueChild('concurrent-routing', `
+    const modes = ${JSON.stringify(modes)};
+    let executeCount = 0;
+    let approverCount = 0;
+    let cancelInObserver = null;
+    let targetOpForObserver = null;
+
+    const s = await openAgentSession({
+      ...base,
+      tools: ['lookup_ticket'],
+      customTools: [{
+        name: 'lookup_ticket',
+        description: 'Lookup ticket',
+        parameters: { type: 'object', properties: { ticket: { type: 'string' } }, required: ['ticket'], additionalProperties: false },
+        execute: () => {
+          executeCount++;
+          return { ok: true, content: 'should-not-run' };
+        },
+      }],
+      hooks: { beforeInput: () => true },
+      approve: () => { approverCount++; return true; },
+      onEvent: ev => {
+        if ((ev.type === 'callback' || ev.type === 'approval') && ev.opId === targetOpForObserver && cancelInObserver !== null) {
+          cancelInObserver(ev);
+        }
+      },
+    });
+
+    const results = [];
+    for (const kind of ['callback', 'approval']) {
+      for (const mode of modes) {
+        const execBefore = executeCount;
+        const apprBefore = approverCount;
+        let subRef = null;
+        const sub = s.submit('need-' + kind + ' ' + mode, {
+          onEvent: () => {},
+        });
+        assert.equal(sub.status, 'submitted');
+        subRef = sub;
+        targetOpForObserver = sub.opId;
+        cancelInObserver = ev => {
+          if (mode === 'sub-cancel') subRef.cancel();
+          else if (mode === 'cancelTask-opId') void s.cancelTask({ opId: ev.opId }).catch(() => {});
+          else if (mode === 'cancelTask-inputId') {
+            assert.equal(typeof ev.inputId, 'string');
+            void s.cancelTask({ inputId: ev.inputId }).catch(() => {});
+          } else if (mode === 'command-opId') void s.command({ op: 'cancel', opId: ev.opId }).catch(() => {});
+          else if (mode === 'command-inputId') {
+            assert.equal(typeof ev.inputId, 'string');
+            void s.command({ op: 'cancel', inputId: ev.inputId }).catch(() => {});
+          }
+        };
+
+        const r = await withTimeout(sub.result, 5000, kind + '/' + mode + ' result');
+        await delay(30);
+        assert.equal(r.status, 'cancelled', kind + '/' + mode + ' should cancel via FINAL, got ' + JSON.stringify(r));
+        assert.equal(executeCount - execBefore, 0, kind + '/' + mode + ' execute side effects after cancel');
+        assert.equal(approverCount - apprBefore, 0, kind + '/' + mode + ' approver side effects after cancel');
+        results.push({ kind, mode, status: r.status });
+        targetOpForObserver = null;
+        cancelInObserver = null;
+      }
+    }
+    assert.deepEqual(await s.close(), { status: 'closed' });
+    process.stdout.write(JSON.stringify(results));
+  `);
+
+  const results = JSON.parse(stdout);
+  assert.equal(results.length, 10);
+  const kindByRequest = new Map(log.filter(e => e.event === 'answer_kind').map(e => [e.request, e.req_kind]));
+  const toolAnswers = log.filter(e => e.event === 'answer' && (kindByRequest.get(e.request) === 'Approval' || kindByRequest.get(e.request) === 'Callback'));
+  assert.equal(toolAnswers.length, 0, 'no tool approval or callback response reached worker after observer cancel');
+});
+
+test('queue regression: cancelTask rejects extra op or unknown keys synchronously and never rewrites into reconcile/get', { skip }, async () => {
+  const { log } = await runNativeQueueChild('concurrent-routing', `
+    const s = await openAgentSession(base);
+    assert.throws(() => s.cancelTask({ op: 'reconcile' }), TypeError);
+    assert.throws(() => s.cancelTask({ op: 'reconcile', inputId: '42' }), TypeError);
+    assert.throws(() => s.cancelTask({ op: 'get', inputId: '42' }), TypeError);
+    assert.throws(() => s.cancelTask({ op: 'cancel', opId: '41' }), TypeError);
+    assert.throws(() => s.cancelTask({ inputId: '42', extra: true }), TypeError);
+    assert.throws(() => s.cancelTask({ input_id: '42' }), TypeError);
+    assert.throws(() => s.cancelTask({ opId: '41', inputId: '42' }), TypeError);
+    assert.throws(() => s.cancelTask({}), TypeError);
+    assert.throws(() => s.cancelTask(null), TypeError);
+    assert.throws(() => s.cancelTask(123), TypeError);
+    assert.throws(() => s.command({ op: 'cancel', opId: '41', extra: 'x' }), TypeError);
+    assert.throws(() => s.command({ op: 'cancel', opId: '41', input_id: '42' }), TypeError);
+    assert.throws(() => s.command({ op: 'cancel', opId: '41', inputId: '42' }), TypeError);
+    assert.deepEqual(await s.close(), { status: 'closed' });
+  `);
+  assert.equal(log.filter(e => e.event === 'command').length, 0, 'no command JSON was sent to native/worker for invalid cancel inputs');
+  assert.equal(log.some(e => e.event === 'reconciled'), false, 'reconcile never executed from cancelTask');
+});
+
+test('queue cancel isolation: absorbed steer cancel across all entry points never affects main task signal/result or neighbors', { skip }, async () => {
+  const { log } = await runNativeQueueChild('absorb-cancel-isolation', `
+    const modes = ['sub-cancel', 'cancelTask-opId', 'cancelTask-inputId', 'command-opId', 'command-inputId'];
+    const acceptedEvents = [];
+    const toolRuns = [];
+    const s = await openAgentSession({
+      ...base,
+      tools: ['lookup_ticket'],
+      customTools: [{
+        name: 'lookup_ticket',
+        description: 'Lookup ticket',
+        parameters: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'], additionalProperties: false },
+        execute: (args, ctx) => {
+          const deferred = Promise.withResolvers();
+          toolRuns.push({ opId: ctx.opId, inputId: ctx.inputId, signal: ctx.signal, deferred });
+          return deferred.promise;
+        },
+      }],
+      onEvent: ev => { if (ev.type === 'accepted') acceptedEvents.push(ev); },
+    });
+
+    for (const mode of modes) {
+      const runIdx = toolRuns.length;
+      const mSub = s.submit('pair-main work');
+      const stSub = s.submit('steer hint', { mode: 'steer' });
+      const nSub = s.submit('neighbor check');
+      await waitFor(() => toolRuns.length > runIdx && acceptedEvents.some(a => a.opId === stSub.opId), 4000, 'pair ready ' + mode);
+
+      const mainRun = toolRuns[runIdx];
+      assert.equal(mainRun.opId, mSub.opId);
+      const mainInputId = acceptedEvents.find(a => a.opId === mSub.opId).inputId;
+      const steerInputId = acceptedEvents.find(a => a.opId === stSub.opId).inputId;
+      assert.notEqual(mainInputId, steerInputId);
+
+      if (mode === 'sub-cancel') {
+        stSub.cancel();
+      } else if (mode === 'cancelTask-opId') {
+        const r = await s.cancelTask({ opId: stSub.opId });
+        assert.equal(r.inputId, mainInputId, 'absorbed steer cancel reports main ID');
+      } else if (mode === 'cancelTask-inputId') {
+        const r = await s.cancelTask({ inputId: steerInputId });
+        assert.equal(r.inputId, mainInputId, 'absorbed steer cancel by inputId reports main ID');
+      } else if (mode === 'command-opId') {
+        const r = await s.command({ op: 'cancel', opId: stSub.opId });
+        assert.equal(r.input_id, mainInputId);
+      } else if (mode === 'command-inputId') {
+        const r = await s.command({ op: 'cancel', inputId: steerInputId });
+        assert.equal(r.input_id, mainInputId);
+      }
+
+      await delay(20);
+      assert.equal(mainRun.signal.aborted, false, mode + ': main task in-flight signal must NOT abort when steer cancelled');
+
+      mainRun.deferred.resolve({ ok: true, content: 'main-result' });
+      const [mr, sr, nr] = await withTimeout(Promise.all([mSub.result, stSub.result, nSub.result]), 5000, 'pair results ' + mode);
+      assert.equal(mr.status, 'completed', mode + ': main task must complete normally');
+      assert.equal(mr.text, 'callback-saw:main-result');
+      assert.equal(mr.inputId, mainInputId);
+      assert.equal(sr.status, 'completed');
+      assert.equal(sr.text, mr.text, 'absorbed steer shares main outcome');
+      assert.equal(sr.inputId, steerInputId);
+      assert.equal(sr.task.absorbed_by, mainInputId);
+      assert.equal(nr.status, 'completed');
+      assert.equal(nr.text, 'neighbor-ok-' + nr.inputId, 'neighbor task unaffected');
+    }
+
+    assert.deepEqual(await s.close(), { status: 'closed' });
+  `);
+
+  assert.equal(log.filter(e => e.event === 'absorbed_steer_cancel_reported').length, 5, 'all 5 steer cancels reached worker and reported main ID');
+  assert.equal(log.filter(e => e.event === 'task_completed' && e.state === 'cancelled').length, 0, 'no task was marked cancelled in ledger');
+  assert.equal(log.filter(e => e.event === 'task_completed' && e.state === 'completed').length, 15, '5 main + 5 steer + 5 neighbor all completed');
+});

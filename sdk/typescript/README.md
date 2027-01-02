@@ -591,21 +591,41 @@ See `examples/queue.mjs` for a complete runnable example.
       `input_id` string) and share its outcome/answer/budget in their final record.
       `'absorbed'` is intermediate (visible via `getTask`); count budget usage once per
       `absorbed_by ?? input_id`.
-- **Cancellation semantics (never auto-retry):**
-  - `sub.cancel()` is synchronous, idempotent, fire-and-forget: it immediately voids
-    this `opId`'s pending approvals/callbacks/hooks (aborting signals and clearing hook
-    timers) and sends `{"op":"cancel","op_id": opId}` via `uat_v3_command`. It works
-    **even while `ACCEPTED` is still unread**. It never touches other operations and
-    never calls `uat_v3_cancel`.
+- **Cancellation semantics (unified across all cancel entry points, never auto-retry):**
+  - All cancel entry points share the same local host-side-effect blocking once the
+    cancel command is accepted for transmission (`uat_v3_command` returns OK):
+    - `sub.cancel()` (fire-and-forget, also used by `AbortSignal`), which works **even
+      while `ACCEPTED` is still unread**;
+    - `await s.cancelTask({ opId })` or `await s.cancelTask({ inputId })` (awaits the
+      cancel command `RESULT` and resolves `{ inputId, absorbedBy }`);
+    - `s.command({ op: 'cancel', opId })` or `s.command({ op: 'cancel', inputId })`.
+  - **Immediate local host cancellation (synchronous with the call):** pending
+    approvals/callbacks/hooks for the target are voided, their tokens are never
+    answered late, pre-microtask `approver`/`execute`/hook callbacks never run, and
+    **in-flight `execute` and hook `context.signal` abort immediately** (aborting
+    cooperative work without waiting for worker `RESULT`/`FINAL`). Late resolutions
+    of in-flight `approver`/`execute`/hook promises never call `uat_v3_decide` or
+    `uat_v3_respond` after cancel. Queue handles never call `uat_v3_cancel`.
+  - **Isolation:** local cancellation only touches the cancelled target's operations:
+    `opId` cancel matches only that `opId`; `inputId` cancel matches only local turns
+    with that exact durable `inputId` string. Neighboring tasks' approvals, callbacks,
+    hooks, `input_id=0` hooks and signals are untouched, and cancelling an absorbed
+    steer (by its `opId` or its own durable `inputId`) never aborts or cancels the
+    main task it was absorbed into (`absorbed_by`).
   - Local cancel does **not** pre-resolve `sub.result` with `'cancelled'`: actual
-    outcome comes from native `FINAL`/ledger because persistence or completion can
-    win the race. `OK` on a command confirms transmission only.
-  - `await s.cancelTask({ opId })` or `{ inputId }` awaits the cancel command `RESULT`
-    and resolves `{ inputId: string | null, absorbedBy: string | null }`. Native
-    client rules apply: cancel by `op_id` for an unknown/already-consumed local
-    operation is rejected locally with `AgentCommandError` code `'invalid'` — use
-    the durable `inputId` after consuming `FINAL` or reopening. An absorbed steer
-    reports its main ID without cancelling the main task.
+    outcome still comes from native `FINAL`/ledger because persistence or completion
+    can win the race. `OK` on a command confirms transmission only.
+  - **Strict `cancelTask` / cancel command input (no object spread rewriting):**
+    `cancelTask` accepts only `{ opId: string }` or `{ inputId: string }`. Its target
+    object is **never spread** into the command JSON; extra own keys such as `op`
+    (`{ op: 'reconcile', inputId }`), `input_id`, `extra`, or passing both `opId` and
+    `inputId` throw `TypeError` synchronously before any FFI call. `command({ op: 'cancel', ... })`
+    likewise allows only `op` plus exactly one of `opId` or `inputId` and rejects other
+    own keys with synchronous `TypeError`. Native client rules still apply: cancel by
+    `op_id` for an unknown/already-consumed local operation is rejected locally with
+    `AgentCommandError` code `'invalid'` — use the durable `inputId` after consuming
+    `FINAL` or reopening. An absorbed steer reports its main ID without cancelling the
+    main task.
 - **Ledger and reconciliation commands (`RESULT` routed by command `opId`):**
   - `getTask(inputId)` -> `Promise<AgentTaskRecord | null>`; `waitTask(inputId)` ->
     `Promise<AgentTaskRecord | null>` (terminal record, `null` if missing, or immediate

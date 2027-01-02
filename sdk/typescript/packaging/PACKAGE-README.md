@@ -117,8 +117,12 @@ opens inspection/reconcile-only handles. `queue: true` requires a native worker 
 ledger supports queues (workers before task-ledger support reject `queue: true` at open
 with `SessionOpenError('failed')` and clean teardown); default `queue: false` is unchanged.
 Cancel via
-`submission.cancel()` or `AbortSignal` (default mode: scoped to that input ID; queue mode:
-scoped to that handle-local `opId`); an `'unknown'`
+`submission.cancel()`, `cancelTask({opId}|{inputId})`, `command({op:'cancel',...})` or `AbortSignal`
+(default mode: scoped to that input ID; queue mode: scoped to that handle-local `opId` or exact durable
+`inputId`). On queue handles every accepted cancel synchronously voids pending host tokens, aborts
+in-flight callback/hook signals and blocks late `decide`/`respond` without touching neighbor tasks or
+an absorbed steer's main task; `cancelTask` rejects extra keys (`op`, `input_id`, etc.) with `TypeError`
+before FFI. An `'unknown'`
 turn poisons the session — close and reconcile history, never auto-retry.
 `dist/index.d.ts` and the source `README.md` on GitHub describe all v3 types.
 

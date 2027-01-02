@@ -300,3 +300,160 @@ test('queue shim: unreferenced idle queue session is collected by FinalizationRe
   assert.equal(stats.nextCalls, 0);
   assert.equal(stats.cancelCalls, 0);
 });
+
+for (const via of ['cancelTask-inputId', 'command-inputId', 'cancelTask-opId', 'command-opId']) {
+  test(`queue shim: in-flight callback cancelled via ${via} aborts its signal synchronously, blocks late respond and spares neighbor`, { skip }, async () => {
+    const { stats } = await runQueueShimChild('cancel-entries', `
+      const via = ${JSON.stringify(via)};
+      const runs = [];
+      const s = await openAgentSession({
+        ...base,
+        tools: ['lookup_ticket'],
+        customTools: [{
+          name: 'lookup_ticket',
+          description: 'Lookup ticket',
+          parameters: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'], additionalProperties: false },
+          execute: (args, ctx) => {
+            const deferred = Promise.withResolvers();
+            runs.push({ id: args.id, ctx, signal: ctx.signal, deferred });
+            return deferred.promise;
+          },
+        }],
+      });
+      const sub1 = s.submit('one');
+      const sub2 = s.submit('two');
+      await waitFor(() => runs.length === 2, 3000, 'two executes in-flight');
+      const r1 = runs.find(r => r.id === 1);
+      const r2 = runs.find(r => r.id === 2);
+      assert.equal(r1.ctx.opId, '61');
+      assert.equal(r2.ctx.opId, '62');
+
+      let cp;
+      if (via === 'cancelTask-inputId') cp = s.cancelTask({ inputId: '777' });
+      else if (via === 'command-inputId') cp = s.command({ op: 'cancel', inputId: '777' });
+      else if (via === 'cancelTask-opId') cp = s.cancelTask({ opId: '61' });
+      else cp = s.command({ op: 'cancel', opId: '61' });
+
+      assert.equal(r1.signal.aborted, true, 'cancelled task signal must abort synchronously during cancel call');
+      assert.equal(r2.signal.aborted, false, 'neighbor task signal must stay un-aborted');
+      await withTimeout(cp, 3000, 'cancel command result');
+
+      r2.deferred.resolve({ ok: true, content: 'neighbor-ok' });
+      await delay(40);
+      r1.deferred.resolve({ ok: true, content: 'late-cancelled-result' });
+      await delay(60);
+
+      assert.deepEqual(await s.close(), { status: 'closed' });
+    `, { extraEnv: { UAT_QSHIM_SUB: 'cb-neighbor' } });
+    assert.equal(stats.respondCalls, 1, 'exactly one respond (neighbor only) reached uat_v3_respond');
+    assert.equal(stats.decideCalls, 0);
+  });
+
+  test(`queue shim: approval cancelled via ${via} blocks pre-microtask approver and late in-flight allow`, { skip }, async () => {
+    for (const phase of ['pre', 'inflight']) {
+      const { stats } = await runQueueShimChild('cancel-entries', `
+        const via = ${JSON.stringify(via)};
+        const phase = ${JSON.stringify(phase)};
+        const gate = Promise.withResolvers();
+        let approverCalls = 0;
+        let cancelFn = null;
+        const s = await openAgentSession({
+          ...base,
+          approve: () => {
+            approverCalls++;
+            return phase === 'inflight' ? gate.promise : true;
+          },
+          onEvent: ev => {
+            if (phase === 'pre' && ev.type === 'approval' && cancelFn !== null) cancelFn(ev);
+          },
+        });
+        const sub = s.submit('go');
+        const callCancel = (opId, inputId) => {
+          if (via === 'cancelTask-opId') return s.cancelTask({ opId });
+          if (via === 'command-opId') return s.command({ op: 'cancel', opId });
+          if (via === 'cancelTask-inputId') return s.cancelTask({ inputId });
+          return s.command({ op: 'cancel', inputId });
+        };
+        cancelFn = ev => { void callCancel(ev.opId, ev.inputId); };
+        if (phase === 'inflight') {
+          await waitFor(() => approverCalls === 1, 3000, 'approver started');
+          await callCancel(sub.opId, '777');
+          gate.resolve(true);
+        }
+        await delay(80);
+        if (phase === 'pre') {
+          assert.equal(approverCalls, 0, 'pre-microtask cancel must prevent approver from running');
+        } else {
+          assert.equal(approverCalls, 1, 'approver started once in inflight phase');
+        }
+        assert.deepEqual(await s.close(), { status: 'closed' });
+      `, { extraEnv: { UAT_QSHIM_SUB: 'ap-pre' } });
+      assert.equal(stats.decideCalls, 0, `decide must not be called for cancelled approval (${via}/${phase})`);
+    }
+  });
+
+  if (via === 'cancelTask-opId' || via === 'command-opId') {
+    test(`queue shim: before_input hook at input_id=0 cancelled via ${via} aborts only its own hook signal and blocks late decide`, { skip }, async () => {
+      const { stats } = await runQueueShimChild('cancel-entries', `
+        const via = ${JSON.stringify(via)};
+        const hookRuns = new Map();
+        const s = await openAgentSession({
+          ...base,
+          hooks: {
+            beforeInput: (ev, ctx) => {
+              const deferred = Promise.withResolvers();
+              hookRuns.set(ev.opId, { signal: ctx.signal, deferred });
+              return deferred.promise;
+            },
+          },
+        });
+        const s1 = s.submit('one');
+        const s2 = s.submit('two');
+        assert.equal(s1.opId, '61');
+        assert.equal(s2.opId, '62');
+        await waitFor(() => hookRuns.size === 2, 3000, 'two hooks pending');
+        const h1 = hookRuns.get('61');
+        const h2 = hookRuns.get('62');
+        assert.equal(h1.signal.aborted, false);
+
+        const cp = via === 'cancelTask-opId' ? s.cancelTask({ opId: '61' }) : s.command({ op: 'cancel', opId: '61' });
+        assert.equal(h1.signal.aborted, true, 'target hook signal aborted synchronously');
+        assert.equal(h2.signal.aborted, false, 'neighbor hook signal untouched');
+        await withTimeout(cp, 3000, 'cancel result');
+        h1.deferred.resolve(true);
+        h2.deferred.resolve(true);
+        await delay(60);
+        assert.deepEqual(await s.close(), { status: 'closed' });
+      `, { extraEnv: { UAT_QSHIM_SUB: 'hk-pre' } });
+      assert.equal(stats.decideCalls, 1, 'only neighbor hook (op_id 62) decided via FFI with its exact token');
+    });
+  } else {
+    test(`queue shim: admitted hook cancelled by inputId via ${via} aborts in-flight hook signal and blocks late decide`, { skip }, async () => {
+      const { stats } = await runQueueShimChild('cancel-entries', `
+        const via = ${JSON.stringify(via)};
+        const gate = Promise.withResolvers();
+        let hookSignal = null;
+        const s = await openAgentSession({
+          ...base,
+          hooks: {
+            beforeModel: (ev, ctx) => {
+              assert.equal(ev.inputId, '777');
+              hookSignal = ctx.signal;
+              return gate.promise;
+            },
+          },
+        });
+        s.submit('one');
+        await waitFor(() => hookSignal !== null, 3000, 'hook started');
+        assert.equal(hookSignal.aborted, false);
+        const cp = via === 'cancelTask-inputId' ? s.cancelTask({ inputId: '777' }) : s.command({ op: 'cancel', inputId: '777' });
+        assert.equal(hookSignal.aborted, true, 'in-flight hook signal aborted synchronously');
+        await withTimeout(cp, 3000, 'cancel result');
+        gate.resolve(true);
+        await delay(60);
+        assert.deepEqual(await s.close(), { status: 'closed' });
+      `, { extraEnv: { UAT_QSHIM_SUB: 'hk-after-accept' } });
+      assert.equal(stats.decideCalls, 0, 'late hook allow after cancel never reaches uat_v3_decide');
+    });
+  }
+}
