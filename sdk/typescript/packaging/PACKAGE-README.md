@@ -94,7 +94,11 @@ to send images. Approval arguments are deeply frozen and independently cloned
 per recipient; `stream()` and native TSFN update queues are bounded (excess
 updates coalesce into `gap`; approvals, callbacks and `final` are never dropped).
 `onEvent` or `session.stream()` deliver real-time `update`
-(`persisted`, `transient` or `gap`), `approval` and `final` events. Cancel via
+(`persisted`, `transient` or `gap`), `approval` and `final` events. Per-input
+`outputSchema` (omit or `null` for text) returns `{ status: 'completed', text, value }`
+on validated success, or `'invalid_schema'` (`FINAL.status` 7, no model call) /
+`'invalid_output'` (`FINAL.status` 6) as non-call, non-poisoning final statuses
+that are never auto-retried. Cancel via
 `submission.cancel()` or `AbortSignal` (scoped to that input ID); an `'unknown'`
 turn poisons the session — close and reconcile history, never auto-retry.
 `dist/index.d.ts` and the source `README.md` on GitHub describe all v3 types.

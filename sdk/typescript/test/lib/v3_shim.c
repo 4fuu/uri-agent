@@ -44,6 +44,14 @@ static double mono_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
+static void sleep_us(long us) {
+    if (us <= 0) return;
+    struct timespec ts;
+    ts.tv_sec = us / 1000000L;
+    ts.tv_nsec = (us % 1000000L) * 1000L;
+    nanosleep(&ts, NULL);
+}
+
 static const char* scenario(void) {
     const char* s = getenv("UAT_V3_SHIM_SCENARIO");
     return s != NULL ? s : "burst";
@@ -232,6 +240,31 @@ int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
             rc = emit_approval(out, s, "{\"arguments\":123}", 1);
         } else {
             rc = wait_for_decision_or_cancel(out, s, "all-handled", 5);
+        }
+    } else if (strcmp(sc, "paced-persisted") == 0) {
+        int count = getenv("UAT_V3_SHIM_PACE_COUNT") ? atoi(getenv("UAT_V3_SHIM_PACE_COUNT")) : 320;
+        long delay_us = getenv("UAT_V3_SHIM_DELAY_US") ? atol(getenv("UAT_V3_SHIM_DELAY_US")) : 300;
+        if (step < count) {
+            sleep_us(delay_us);
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"update\":\"persisted\",\"event\":{\"sequence\":%d,\"kind\":\"assistant_text\",\"text\":\"p%d\"}}", step + 1, step + 1);
+            rc = send_json(out, UAT_V3_UPDATE, buf);
+        } else {
+            rc = send_final_text(out, s, "paced-done");
+        }
+    } else if (strcmp(sc, "transients-then-persisted") == 0) {
+        int pre = getenv("UAT_V3_SHIM_TRANSIENTS") ? atoi(getenv("UAT_V3_SHIM_TRANSIENTS")) : 300;
+        long delay_us = getenv("UAT_V3_SHIM_DELAY_US") ? atol(getenv("UAT_V3_SHIM_DELAY_US")) : 300;
+        if (step < pre) {
+            sleep_us(delay_us);
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"update\":\"transient\",\"event\":{\"kind\":\"assistant_text\",\"text\":\"t%d\"}}", step);
+            rc = send_json(out, UAT_V3_UPDATE, buf);
+        } else if (step == pre) {
+            sleep_us(delay_us);
+            rc = send_json(out, UAT_V3_UPDATE, "{\"update\":\"persisted\",\"event\":{\"sequence\":10,\"kind\":\"assistant_text\",\"text\":\"persisted-10\"}}");
+        } else {
+            rc = send_final_text(out, s, "after-p10");
         }
     } else if (strcmp(sc, "gap") == 0) {
         if (step == 0) {

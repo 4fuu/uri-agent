@@ -375,6 +375,13 @@ export interface AgentRunOptions {
   approve?: ToolApprover;
   /** Per-input observer in addition to the session's `onEvent`. */
   onEvent?: (event: AgentEvent) => void;
+  /**
+   * Per-input JSON Schema for structured output (local fragment refs only).
+   * Omit or pass null for ordinary text. Non-object values are rejected on submit
+   * with status `'invalid'`. Compile failures finish with `'invalid_schema'`;
+   * JSON/schema mismatches finish with `'invalid_output'`. Never auto-retried.
+   */
+  outputSchema?: Record<string, unknown> | null;
 }
 
 export interface PersistedAgentUpdate {
@@ -401,8 +408,9 @@ export type AgentEvent =
   | { readonly type: 'final'; readonly inputId: number; readonly result: AgentTurnResult };
 
 export type AgentTurnResult =
+  | { id: number | null; status: 'completed'; text: string; value: unknown }
   | { id: number | null; status: 'completed'; text: string }
-  | { id: number | null; status: 'cancelled' | 'busy' | 'invalid' | 'unknown' | 'failed' | 'close_failed' };
+  | { id: number | null; status: 'invalid_output' | 'invalid_schema' | 'cancelled' | 'busy' | 'invalid' | 'unknown' | 'failed' | 'close_failed' };
 
 export type AgentSubmission =
   | {
@@ -438,6 +446,8 @@ export interface AgentTurnOptions extends AgentSessionOptions {
   /** Shorthand for a single text block. Pass either `input` or `prompt`, not both. */
   prompt?: string;
   signal?: AbortSignal;
+  /** Per-task structured output schema; omit or null for plain text. */
+  outputSchema?: Record<string, unknown> | null;
 }
 
 const AGENT_TOOLS: readonly string[] = ['read', 'write', 'edit', 'bash', 'grep', 'apply_patch'];
@@ -493,7 +503,7 @@ function checkAgentSignal(value: unknown): AbortSignal | undefined {
   return value as AbortSignal;
 }
 
-function buildInputJson(input: AgentInput): string {
+function buildInputJson(input: AgentInput, outputSchema?: Record<string, unknown> | null): string {
   let rawBlocks: readonly AgentContentBlock[];
   if (typeof input === 'string') {
     rawBlocks = [{ type: 'text', text: input }];
@@ -518,7 +528,9 @@ function buildInputJson(input: AgentInput): string {
     }
     throw new TypeError('Content block type must be text or image');
   });
-  return JSON.stringify({ content });
+  const payload: Record<string, unknown> = { content };
+  if (outputSchema !== undefined && outputSchema !== null) payload.output_schema = outputSchema;
+  return JSON.stringify(payload);
 }
 
 interface CustomToolPlan {
@@ -674,9 +686,11 @@ interface V3TurnRecord {
   approver: ToolApprover | undefined;
   onEvent: ((event: AgentEvent) => void) | undefined;
   streamPush: ((event: AgentEvent, sizeHint?: number) => void) | undefined;
+  streamCoalesceGap: (() => void) | undefined;
   streamFinish: (() => void) | undefined;
   cleanupSignal: (() => void) | undefined;
   lastPersistedSeq: number;
+  structured: boolean;
 }
 
 function normalizeHostResultJson(value: unknown, imageInputEnabled: boolean): string {
@@ -748,6 +762,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
     const turns = new Map<number, V3TurnRecord>();
     const pendingApprovals = new Set<PendingApprovalEntry>();
     const pendingCallbacks = new Set<PendingCallbackEntry>();
+    const cancelledInputs = new Set<number>();
     let closedFlag = false;
     let sessionPoisoned = false;
     let closeAttempt: PromiseWithResolvers<AgentSessionCloseResult> | undefined;
@@ -799,6 +814,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         record.cleanupSignal = undefined;
       }
       turns.delete(inputId);
+      cancelledInputs.delete(inputId);
       if (record.streamFinish !== undefined) {
         try { record.streamFinish(); } catch {}
       }
@@ -825,9 +841,9 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
 
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
-          !isPlainRecord(parsed.arguments) || closedFlag || turn.settled) {
+          !isPlainRecord(parsed.arguments) || closedFlag || turn.settled || cancelledInputs.has(inputId)) {
         // Malformed requests never reach user approvers and can never be permitted.
-        if (!closedFlag) {
+        if (!closedFlag && !cancelledInputs.has(inputId)) {
           try { handle.decide(inputId, token, false); } catch {}
         }
         return;
@@ -842,6 +858,9 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         turn.streamPush({ type: 'approval', inputId, request: frozenToolRequest(inputId, name, argsText) }, 256);
       }
 
+      // An observer may have cancelled synchronously before user approver runs.
+      if (closedFlag || turn.settled || cancelledInputs.has(inputId)) return;
+
       const approverRequest = frozenToolRequest(inputId, name, argsText);
       const entry: PendingApprovalEntry = { inputId, state: 'pending' };
       pendingApprovals.add(entry);
@@ -849,11 +868,14 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
 
       const decision = approver === undefined
         ? Promise.resolve(false)
-        : Promise.resolve().then(() => approver(approverRequest)).then(value => value === true, () => false);
+        : Promise.resolve().then(() => {
+          if (entry.state !== 'pending' || closedFlag || cancelledInputs.has(inputId)) return false;
+          return approver(approverRequest);
+        }).then(value => value === true, () => false);
 
       void decision.then(allow => {
         pendingApprovals.delete(entry);
-        if (entry.state !== 'pending' || closedFlag) return;
+        if (entry.state !== 'pending' || closedFlag || cancelledInputs.has(inputId)) return;
         entry.state = 'sent';
         let rc = 5;
         try { rc = handle.decide(inputId, token, allow); } catch { rc = 5; }
@@ -886,18 +908,25 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       emitIsolated(turn.onEvent, callbackView());
       if (turn.streamPush !== undefined) turn.streamPush(callbackView(), 256);
 
+      // Cancellation during observer delivery (or before microtasks run) must never call execute.
+      if (closedFlag || turn.settled || cancelledInputs.has(inputId)) return;
+
       const entry: PendingCallbackEntry = { inputId, state: 'pending', controller: new AbortController() };
       pendingCallbacks.add(entry);
       const hostArgs = JSON.parse(argsText) as Record<string, unknown>;
       const context: CustomToolContext = Object.freeze({ inputId, signal: entry.controller.signal });
 
+      const SKIP = Symbol('skip-host');
       const runHost = Promise.resolve()
-        .then(() => handler(hostArgs, context))
-        .then(value => normalizeHostResultJson(value, imageInputEnabled), () => HOST_TOOL_EXCEPTION_JSON);
+        .then(() => {
+          if (entry.state !== 'pending' || closedFlag || cancelledInputs.has(inputId)) return SKIP;
+          return handler(hostArgs, context);
+        })
+        .then(value => (value === SKIP ? SKIP : normalizeHostResultJson(value, imageInputEnabled)), () => HOST_TOOL_EXCEPTION_JSON);
 
       void runHost.then(responseJson => {
         pendingCallbacks.delete(entry);
-        if (entry.state !== 'pending' || closedFlag) return;
+        if (responseJson === SKIP || entry.state !== 'pending' || closedFlag || cancelledInputs.has(inputId)) return;
         entry.state = 'sent';
         deliverHostResponse(inputId, token, responseJson);
       }, () => {
@@ -912,7 +941,20 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
           const st = frame.status;
           let result: AgentTurnResult;
           if (st === 0) {
-            result = { id: frame.inputId, status: 'completed', text: typeof frame.text === 'string' ? frame.text : '' };
+            const text = typeof frame.text === 'string' ? frame.text : '';
+            if (turn !== undefined && turn.structured) {
+              try {
+                result = { id: frame.inputId, status: 'completed', text, value: JSON.parse(text) };
+              } catch {
+                result = { id: frame.inputId, status: 'invalid_output' };
+              }
+            } else {
+              result = { id: frame.inputId, status: 'completed', text };
+            }
+          } else if (st === 6) {
+            result = { id: frame.inputId, status: 'invalid_output' };
+          } else if (st === 7) {
+            result = { id: frame.inputId, status: 'invalid_schema' };
           } else if (st === 3) {
             result = { id: frame.inputId, status: 'cancelled' };
           } else if (st === 2) {
@@ -924,9 +966,13 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
             sessionPoisoned = true;
           }
           if (turn !== undefined) {
-            if (turn.streamPush !== undefined) turn.streamPush({ type: 'final', inputId: frame.inputId, result });
-            emitIsolated(sessionOnEvent, { type: 'final', inputId: frame.inputId, result });
-            emitIsolated(turn.onEvent, { type: 'final', inputId: frame.inputId, result });
+            // Each consumer gets its own deeply frozen result copy; never share `result` with observers.
+            const resultView = (): AgentTurnResult => deepFreeze('value' in result
+              ? { ...result, value: JSON.parse(JSON.stringify(result.value)) }
+              : { ...result });
+            if (turn.streamPush !== undefined) turn.streamPush({ type: 'final', inputId: frame.inputId, result: resultView() });
+            emitIsolated(sessionOnEvent, { type: 'final', inputId: frame.inputId, result: resultView() });
+            emitIsolated(turn.onEvent, { type: 'final', inputId: frame.inputId, result: resultView() });
             settleTurn(frame.inputId, result);
           }
           return;
@@ -934,8 +980,8 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         if (turn === undefined || turn.settled || closedFlag) return;
 
         if (frame.kind === 'backpressure') {
+          if (turn.streamCoalesceGap !== undefined) turn.streamCoalesceGap();
           const makeGap = (): AgentEvent => ({ type: 'update', inputId: frame.inputId, update: { update: 'gap', after: turn.lastPersistedSeq } });
-          if (turn.streamPush !== undefined) turn.streamPush(makeGap(), 64);
           emitIsolated(sessionOnEvent, makeGap());
           emitIsolated(turn.onEvent, makeGap());
           return;
@@ -979,7 +1025,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
     };
 
     const submit = (input: AgentInput, runOptions?: AgentRunOptions): AgentSubmission => {
-      const inputJson = buildInputJson(input);
+      const inputJson = buildInputJson(input, runOptions?.outputSchema);
       let signal: AbortSignal | undefined;
       if (runOptions !== undefined) {
         if (runOptions === null || typeof runOptions !== 'object') throw new TypeError('Expected run options');
@@ -1015,13 +1061,16 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         approver: runOptions?.approve ?? sessionApprove,
         onEvent: runOptions?.onEvent,
         streamPush: undefined,
+        streamCoalesceGap: undefined,
         streamFinish: undefined,
         cleanupSignal: undefined,
         lastPersistedSeq: 0,
+        structured: runOptions?.outputSchema !== undefined && runOptions.outputSchema !== null,
       };
       turns.set(id, record);
 
       const cancelTurn = () => {
+        cancelledInputs.add(id);
         invalidateApprovalsFor(id);
         invalidateCallbacksFor(id);
         try { handle.cancel(id); } catch {}
@@ -1082,6 +1131,19 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         };
       }
 
+      // Highest persisted sequence actually enqueued for this stream (never a dropped one).
+      let lastEnqueuedPersistedSeq = 0;
+      const pushCoalescedGap = () => {
+        if (finished || gapQueued) return;
+        gapQueued = true;
+        queue.push({
+          event: { type: 'update', inputId: sub.id, update: { update: 'gap', after: lastEnqueuedPersistedSeq } },
+          tag: 'gap',
+          bytes: 64,
+        });
+        notify();
+      };
+
       const record = turns.get(sub.id);
       if (record !== undefined) {
         record.streamPush = (event, sizeHint = 256) => {
@@ -1094,22 +1156,18 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
           const isGap = event.update.update === 'gap';
           const overBudget = queuedUpdates >= MAX_STREAM_UPDATES || queuedBytes + sizeHint > MAX_STREAM_BYTES;
           if (!isGap && !overBudget) {
+            if (event.update.update === 'persisted' && isPlainRecord(event.update.event) && typeof event.update.event.sequence === 'number') {
+              if (event.update.event.sequence > lastEnqueuedPersistedSeq) lastEnqueuedPersistedSeq = event.update.event.sequence;
+            }
             queue.push({ event, tag: 'update', bytes: sizeHint });
             queuedUpdates++;
             queuedBytes += sizeHint;
             notify();
             return;
           }
-          if (!gapQueued) {
-            gapQueued = true;
-            queue.push({
-              event: { type: 'update', inputId: sub.id, update: { update: 'gap', after: record.lastPersistedSeq } },
-              tag: 'gap',
-              bytes: 64,
-            });
-            notify();
-          }
+          pushCoalescedGap();
         };
+        record.streamCoalesceGap = pushCoalescedGap;
         record.streamFinish = () => {
           finished = true;
           notify();
@@ -1215,10 +1273,10 @@ export async function startAgentTurn(options: AgentTurnOptions): Promise<AgentTu
   const signal = checkAgentSignal(options.signal);
 
   if (signal?.aborted) return { id: null, status: 'cancelled' };
-  const { input: _input, prompt: _prompt, signal: _signal, approve: _approve, onEvent: _onEvent, ...sessionOptions } = options;
+  const { input: _input, prompt: _prompt, signal: _signal, approve: _approve, onEvent: _onEvent, outputSchema: _os, ...sessionOptions } = options;
   const session = await openAgentSession(sessionOptions);
   try {
-    const result = await session.run(input, { signal, approve: options.approve, onEvent: options.onEvent });
+    const result = await session.run(input, { signal, approve: options.approve, onEvent: options.onEvent, outputSchema: options.outputSchema });
     const closed = await session.close();
     if (result.status === 'completed' && closed.status !== 'closed') {
       return { id: result.id, status: 'close_failed' };

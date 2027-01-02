@@ -134,7 +134,9 @@ length-delimited UTF-8 and may contain NUL.
   observability only; emitted whether or not an approver is configured.
 - `{ type: 'callback', inputId, name, arguments }` — observability for a host tool
   callback; executing the handler never depends on consuming this event.
-- `{ type: 'final', inputId, result }` — terminal outcome of that input.
+- `{ type: 'final', inputId, result }` — terminal outcome of that input. Observers
+  receive an independent deeply frozen result copy: mutating `e.result` cannot
+  change the `result` promise value.
 
 Persisted `assistant_text` text replaces provisional `transient` deltas. When a
 `gap` marker arrives, discard provisional progress since sequence `after`: the
@@ -152,8 +154,11 @@ were coalesced. Replay and updates never grant tool permission.
   single backpressure `gap` notification (`after` = last delivered persisted
   sequence). On the JS side, `stream()` keeps a bounded local queue (at most 256
   buffered updates / 8 MiB plus at most one pending coalesced `gap` marker, and
-  all `approval`/`callback`/`final` events). `update` payloads and approval
-  views delivered to JS are deeply frozen.
+  all `approval`/`callback`/`final` events). Local coalesced `gap.after` is the
+  highest persisted sequence **actually enqueued** for that stream (never a
+  dropped sequence number); consumers can also detect persisted `sequence` jumps
+  and resync from durable history. `update` payloads and approval views delivered
+  to JS are deeply frozen.
 - **Parameter isolation (anti-tampering):** `approve`, `onEvent` observers (both
   session and per-run) and `stream()` consumers each receive **separate deep
   copies** of `arguments` (nested objects/arrays included), and approval/observer
@@ -224,6 +229,54 @@ const lookupTicket = defineCustomTool<{ id: number }>({
   external effects already performed by host code. See `examples/ask-user.mjs`
   for an `ask_user` human-question tool with `readline`.
 
+### Per-input structured output (`outputSchema`)
+
+Pass `outputSchema` in `AgentRunOptions` (`session.submit`/`run`/`stream`) or
+`AgentTurnOptions` (`startAgentTurn`) to request a JSON answer for **one input**:
+
+```ts
+const result = await session.run('Summarize ticket 42 as JSON.', {
+  outputSchema: {
+    type: 'object',
+    properties: { open: { type: 'boolean' }, id: { type: 'integer' } },
+    required: ['open', 'id'],
+    additionalProperties: false,
+  },
+});
+if (result.status === 'completed' && 'value' in result) {
+  console.log(result.value, result.text); // parsed validated value + original text
+}
+```
+
+- **Omitted or `null`** `outputSchema` keeps ordinary text behavior: result is
+  `{ id, status: 'completed', text }` with no `value` property and no schema
+  instruction added to model requests.
+- **Non-object `outputSchema` values** (string, number, boolean, array) are
+  rejected by `uat_v3_submit` with `INVALID` on submit: `submit` returns
+  `{ status: 'invalid' }` and `run`/`startAgentTurn` resolve `{ id: null, status: 'invalid' }`
+  without consuming an input ID or contacting the model.
+- **Local schema compilation:** schemas using external `$ref`s (e.g. `https://...`,
+  `file://...`) or invalid JSON Schema compile-fail **locally** and produce
+  `result.status === 'invalid_schema'` (native `FINAL.status = 7`,
+  `UAT_V3_INVALID_SCHEMA`) — `submit` itself still returned `'submitted'`, **no
+  model request is sent, no tools run and no input history is recorded**.
+- **Valid schema + model answer:** the schema is appended to the model's system
+  instruction **for this input only** (including follow-up requests after tool
+  calls; cleared afterwards, stored session prompt and user/assistant transcript
+  unchanged). `FINAL.status = OK` returns original UTF-8 JSON bytes: result is
+  `{ id, status: 'completed', text, value }` with `text` the exact original string
+  and `value` its parsed value (already validated by the worker against the schema).
+- **INVALID_OUTPUT (6):** a completed turn whose answer is missing, not valid JSON,
+  wrapped in Markdown fences or fails schema validation produces
+  `{ id, status: 'invalid_output' }` (`FINAL.status = 6`,
+  `UAT_V3_INVALID_OUTPUT`), without `text`/`value` bytes. Model failure stays
+  `'failed'` and cancellation stays `'cancelled'`.
+- **No auto-retry, never poisons session:** neither `6` nor `7` is a C call return
+  code (`uat_v3_next` returns `OK` with those `FINAL.status` values) and neither
+  poisons the session. The SDK **never retries** (`6` turn already ran and tools
+  may have had side effects; updates and persisted terminal events do not certify
+  a valid result). The next submission on the same session proceeds normally.
+
 ### Async tool approval (fail closed)
 
 **Every selected tool call requires a decision.** `approve(request)` receives
@@ -258,7 +311,11 @@ never log `options` (it contains `key`).
 ### Cancellation, close, errors and native threading
 
 - **Input-scoped cancellation:** `submission.cancel()` (or `AbortSignal` abort
-  during `run`/`submit`) cancels only that input ID. Repeated calls are
+  during `run`/`submit`) cancels only that input ID. Cancellation during observer
+  delivery (including synchronous `ac.abort()` or `submission.cancel()` inside
+  `onEvent` on `'approval'`/`'callback'`, or microtasks queued before handler
+  execution) prevents `approve`/`execute` from being invoked at all — even before
+  native cancellation frames return. Repeated calls are
   idempotent; stale or late cancels never touch later inputs. Native `uat_v3_cancel`
   starts one 3-second deadline for reading the outcome; `uat_v3_next` skips queued
   approvals after cancellation and continues to the actual terminal frame
