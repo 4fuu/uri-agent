@@ -577,10 +577,105 @@ struct v3_submit_result {
     explicit operator bool() const noexcept { return ok(); }
 };
 
+struct v3_command_result {
+    status code = status::failed;
+    std::uint64_t op_id = 0;
+
+    bool ok() const noexcept { return code == status::ok; }
+    explicit operator bool() const noexcept { return ok(); }
+};
+
 class v3_session;
 struct v3_open_result;
 
 namespace detail {
+
+inline std::string decimal_id(std::uint64_t value) {
+    char buffer[24];
+    const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    return std::string(buffer, converted.ptr);
+}
+
+inline bool is_complete_json_object(const std::string& value) {
+    const auto is_space = [](unsigned char character) {
+        return character == ' ' || character == '\t' || character == '\n' || character == '\r';
+    };
+    const auto is_hex = [](unsigned char character) {
+        return (character >= '0' && character <= '9') ||
+               (character >= 'a' && character <= 'f') ||
+               (character >= 'A' && character <= 'F');
+    };
+    std::size_t index = 0;
+    while (index < value.size() && is_space(static_cast<unsigned char>(value[index]))) {
+        ++index;
+    }
+    if (index == value.size() || value[index] != '{') {
+        return false;
+    }
+    std::size_t braces = 0;
+    std::size_t brackets = 0;
+    bool in_string = false;
+    while (index < value.size()) {
+        const unsigned char character = static_cast<unsigned char>(value[index]);
+        if (in_string) {
+            if (character == '\\') {
+                if (++index >= value.size()) {
+                    return false;
+                }
+                const unsigned char escaped = static_cast<unsigned char>(value[index]);
+                if (escaped == 'u') {
+                    if (value.size() - index < 5) {
+                        return false;
+                    }
+                    for (std::size_t offset = 1; offset <= 4; ++offset) {
+                        if (!is_hex(static_cast<unsigned char>(value[index + offset]))) {
+                            return false;
+                        }
+                    }
+                    index += 4;
+                } else if (escaped != '"' && escaped != '\\' && escaped != '/' &&
+                           escaped != 'b' && escaped != 'f' && escaped != 'n' &&
+                           escaped != 'r' && escaped != 't') {
+                    return false;
+                }
+            } else if (character == '"') {
+                in_string = false;
+            } else if (character < 0x20) {
+                return false;
+            }
+            ++index;
+            continue;
+        }
+        if (character == '"') {
+            in_string = true;
+        } else if (character == '{') {
+            ++braces;
+        } else if (character == '}') {
+            if (braces == 0) {
+                return false;
+            }
+            --braces;
+            ++index;
+            if (braces == 0 && brackets == 0) {
+                while (index < value.size() &&
+                       is_space(static_cast<unsigned char>(value[index]))) {
+                    ++index;
+                }
+                return index == value.size();
+            }
+            continue;
+        } else if (character == '[') {
+            ++brackets;
+        } else if (character == ']') {
+            if (brackets == 0) {
+                return false;
+            }
+            --brackets;
+        }
+        ++index;
+    }
+    return false;
+}
 
 inline void append_json_string(std::string& out, const std::string& value) {
     static const char digits[] = "0123456789abcdef";
@@ -702,7 +797,8 @@ inline bool build_v3_options_json(const v3_options& opts, std::string& out) {
     }
     for (const auto& custom : opts.custom_tools) {
         if (has_embedded_nul(custom.name) || has_embedded_nul(custom.description) ||
-            has_embedded_nul(custom.parameters_json)) {
+            has_embedded_nul(custom.parameters_json) ||
+            !is_complete_json_object(custom.parameters_json)) {
             return false;
         }
     }
@@ -835,8 +931,12 @@ inline bool build_v3_input_json(const v3_input& input, std::string& out) {
             return false;
         }
     }
-    if ((input.output_schema_json.has_value() && has_embedded_nul(*input.output_schema_json)) ||
-        (input.mode.has_value() && has_embedded_nul(*input.mode))) {
+    if (input.output_schema_json.has_value() &&
+        (has_embedded_nul(*input.output_schema_json) ||
+         !is_complete_json_object(*input.output_schema_json))) {
+        return false;
+    }
+    if (input.mode.has_value() && has_embedded_nul(*input.mode)) {
         return false;
     }
     out.clear();
@@ -990,42 +1090,66 @@ public:
         return result;
     }
 
-    v3_next_result next() {
-        v3_next_result result;
-        if (handle_ == nullptr) {
+    v3_next_result next() { return read_frame(false); }
+    v3_next_result next_ex() { return read_frame(true); }
+
+    v3_command_result command_json(const std::string& command_json) noexcept {
+        v3_command_result result;
+        if (handle_ == nullptr || detail::has_embedded_nul(command_json)) {
             result.code = status::invalid;
             return result;
         }
-        uat_v3_frame raw{};
-        const std::int32_t call_status = uat_v3_next(handle_, &raw);
-        struct frame_release {
-            std::uint8_t* bytes;
-            std::size_t len;
-            ~frame_release() {
-                if (bytes != nullptr) {
-                    uat_v3_free(bytes, len);
-                }
-            }
-        } release{raw.bytes, raw.len};
-        result.code = detail::to_status(call_status);
-        if (result.code != status::ok) {
-            return result;
-        }
-        if (raw.len != 0 && raw.bytes == nullptr) {
-            result.code = status::failed;
-            return result;
-        }
-        result.frame.input_id = raw.input_id;
-        result.frame.op_id = raw.input_id;
-        result.frame.kind = static_cast<v3_frame_kind>(raw.kind);
-        result.frame.frame_status = detail::to_status(raw.status);
-        for (std::size_t index = 0; index < result.frame.token.size(); ++index) {
-            result.frame.token[index] = raw.token[index];
-        }
-        if (raw.len != 0) {
-            result.frame.payload.assign(reinterpret_cast<const char*>(raw.bytes), raw.len);
+        std::uint64_t op_id = 0;
+        result.code = detail::to_status(uat_v3_command(handle_, command_json.c_str(), &op_id));
+        if (result.code == status::ok) {
+            result.op_id = op_id;
         }
         return result;
+    }
+
+    v3_command_result get_task(std::uint64_t input_id) {
+        return command_json("{\"op\":\"get\",\"input_id\":\"" + detail::decimal_id(input_id) + "\"}");
+    }
+
+    v3_command_result wait_task(std::uint64_t input_id) {
+        return command_json("{\"op\":\"wait\",\"input_id\":\"" + detail::decimal_id(input_id) + "\"}");
+    }
+
+    v3_command_result list_tasks(std::optional<std::uint64_t> after_input_id = std::nullopt,
+                                std::optional<std::uint32_t> limit = std::nullopt) {
+        if (limit.has_value() && (*limit == 0 || *limit > 100)) {
+            v3_command_result invalid;
+            invalid.code = status::invalid;
+            return invalid;
+        }
+        std::string json = "{\"op\":\"list\"";
+        if (after_input_id.has_value()) {
+            json += ",\"after_input_id\":\"" + detail::decimal_id(*after_input_id) + "\"";
+        }
+        if (limit.has_value()) {
+            json += ",\"limit\":" + std::to_string(*limit);
+        }
+        json += "}";
+        return command_json(json);
+    }
+
+    v3_command_result cancel_op(std::uint64_t op_id) {
+        return command_json("{\"op\":\"cancel\",\"op_id\":\"" + detail::decimal_id(op_id) + "\"}");
+    }
+
+    v3_command_result cancel_task(std::uint64_t input_id) {
+        return command_json("{\"op\":\"cancel\",\"input_id\":\"" + detail::decimal_id(input_id) + "\"}");
+    }
+
+    v3_command_result reconcile() {
+        return command_json("{\"op\":\"reconcile\"}");
+    }
+
+    status shutdown() noexcept {
+        if (handle_ == nullptr) {
+            return status::invalid;
+        }
+        return detail::to_status(uat_v3_shutdown(handle_));
     }
 
     status decide(std::uint64_t op_id, const std::array<std::uint8_t, 32>& token,
@@ -1073,6 +1197,46 @@ public:
 private:
     v3_session(uat_v3_session* handle, std::string id, bool queue) noexcept
         : handle_(handle), id_(std::move(id)), queue_(queue) {}
+
+    v3_next_result read_frame(bool use_queue) {
+        v3_next_result result;
+        if (handle_ == nullptr) {
+            result.code = status::invalid;
+            return result;
+        }
+        uat_v3_frame raw{};
+        std::uint64_t op_id = 0;
+        const std::int32_t call_status =
+            use_queue ? uat_v3_next_ex(handle_, &raw, &op_id) : uat_v3_next(handle_, &raw);
+        struct frame_release {
+            std::uint8_t* bytes;
+            std::size_t len;
+            ~frame_release() {
+                if (bytes != nullptr) {
+                    uat_v3_free(bytes, len);
+                }
+            }
+        } release{raw.bytes, raw.len};
+        result.code = detail::to_status(call_status);
+        if (result.code != status::ok) {
+            return result;
+        }
+        if (raw.len != 0 && raw.bytes == nullptr) {
+            result.code = status::failed;
+            return result;
+        }
+        result.frame.input_id = raw.input_id;
+        result.frame.op_id = use_queue ? op_id : raw.input_id;
+        result.frame.kind = static_cast<v3_frame_kind>(raw.kind);
+        result.frame.frame_status = detail::to_status(raw.status);
+        for (std::size_t index = 0; index < result.frame.token.size(); ++index) {
+            result.frame.token[index] = raw.token[index];
+        }
+        if (raw.len != 0) {
+            result.frame.payload.assign(reinterpret_cast<const char*>(raw.bytes), raw.len);
+        }
+        return result;
+    }
 
     static v3_open_result open_raw(const std::string& options_json, bool queue) noexcept;
 
