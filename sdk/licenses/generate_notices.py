@@ -618,6 +618,13 @@ def lock_markers_for_bundle(bname: str) -> list[str]:
         "Copyright (c) 2022 Hanno Becker",
         "Julian Popescu",
         "SQLite",
+        "Copyright (c) 2019 Jason Williams",
+        "Copyright (c) 2024-2025 Model Context Protocol",
+        "Copyright 2018 Ulf Adams",
+        "Copyright 2014-2020 The Rust Project Developers",
+        "Copyright (c) 2016 Alex Crichton",
+        "Copyright © 1991-2023 Unicode, Inc.",
+        "Copyright 2020 Amari Robinson",
     ]
     # Deduplicate preserving order.
     full = list(dict.fromkeys(base_common + full_extra))
