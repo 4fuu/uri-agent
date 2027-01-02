@@ -172,12 +172,24 @@ async fn guard_mcp() -> Result<()> {
     let (program, args, environment): (String, Vec<String>, BTreeMap<String, String>) =
         decode(&mut socket)?;
     socket.set_nonblocking(true)?;
-    let mut control = tokio::net::UnixStream::from_std(socket)?;
-    let mut server = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    command
         .args(args)
         .envs(environment)
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .stderr(std::process::Stdio::null());
+    let mut byte = [0];
+    match io::Read::read(&mut socket, &mut byte) {
+        Ok(0) => return Ok(()),
+        Ok(_) => {
+            ensure!(byte == [1], "invalid MCP guard command");
+            socket.write_all(&byte)?;
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut control = tokio::net::UnixStream::from_std(socket)?;
+    let mut server = command.spawn()?;
     tokio::select! {
         _ = server.wait() => {}
         request = control.read_u8() => if let Ok(1) = request {

@@ -1,14 +1,59 @@
 """Unix: python3 tests/mcp_tree.py [target/debug] after building uat-ffi."""
 import ctypes
+import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 
 from mcp import FIXTURE, bind_ffi, open_v3
+
+
+def guard_startup(worker):
+    payload = json.dumps(['/bin/sleep', ['30'], {}]).encode()
+    frame = len(payload).to_bytes(4, 'big') + payload
+    adopted = {}
+    closed_cleanly = 0
+    for mode in ('truncated', 'eof', 'close', 'live'):
+        count = 0
+        for _ in range(10):
+            control, peer = socket.socketpair()
+            with subprocess.Popen([worker, '--guard-mcp'], stderr=peer,
+                                  start_new_session=True) as guard, peer, control:
+                peer.close()
+                guard.send_signal(signal.SIGSTOP)
+                assert os.WIFSTOPPED(os.waitpid(guard.pid, os.WUNTRACED)[1])
+                control.sendall(frame[:-1] if mode == 'truncated' else frame)
+                if mode == 'close':
+                    control.sendall(b'\x01')
+                elif mode != 'live':
+                    control.close()
+                guard.send_signal(signal.SIGCONT)
+                if mode == 'live':
+                    children = Path(f'/proc/{guard.pid}/task/{guard.pid}/children')
+                    deadline = time.monotonic() + 5
+                    while not children.read_text().strip():
+                        assert time.monotonic() < deadline
+                        time.sleep(0.01)
+                    control.close()
+                guard.wait(timeout=5)
+                if mode == 'close':
+                    assert control.recv(1) == b'\x01'
+                    closed_cleanly += guard.returncode == 0
+                try:
+                    _, status = os.wait()
+                    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+                    count += 1
+                except ChildProcessError:
+                    pass
+        adopted[mode] = count
+    print('guard startup adopted children per 10 trials', adopted, 'clean close', closed_cleanly, flush=True)
+    assert adopted == dict(truncated=0, eof=0, close=0, live=10)
+    assert closed_cleanly == 10
 
 
 def descendant(depth):
@@ -91,6 +136,8 @@ if __name__ == '__main__':
         if sys.platform == 'linux':
             assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # Test-only subreaper.
         build = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug').resolve()
+        if sys.platform == 'linux':
+            guard_startup(build / 'uat-worker')
         lib = bind_ffi(build / ('libuat_ffi.dylib' if sys.platform == 'darwin' else 'libuat_ffi.so'))
         for forced in (False, True):
             with tempfile.TemporaryDirectory() as tmp:
