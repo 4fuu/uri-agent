@@ -156,6 +156,7 @@ const native = isMainThread ? createRequire(import.meta.url)(addon) as {
     | { status: 'ok'; sessionId: string; session: NativeV3SessionHandle }
     | { status: 'invalid' | 'failed' }
   >;
+  manageOffline(requestJson: string): Promise<{ status: string; code?: number; data?: string }>;
 } : undefined;
 
 function checkString(value: unknown): asserts value is string {
@@ -589,6 +590,8 @@ export interface AgentTaskRecord {
   readonly reason: unknown;
   readonly budget: TaskBudgetReport | null;
   readonly output_schema: unknown;
+  /** Native ledger flag for schema applicability to result; falls back to submission option when absent. */
+  readonly structured?: boolean;
   readonly start_sequence: number | null;
   readonly end_sequence: number | null;
   readonly orphaned: boolean;
@@ -772,6 +775,78 @@ export interface AgentQueueSession {
   close(): Promise<AgentSessionCloseResult>;
 }
 
+export type ManageErrorCode = 'invalid' | 'failed' | 'cancelled' | 'busy' | 'unknown';
+
+/** Offline management failure. `unknown` or mutation `'unknown'` means outcome uncertain: never auto-retry. */
+export class ManageError extends Error {
+  readonly code: ManageErrorCode;
+  readonly statusCode: number;
+  constructor(code: ManageErrorCode, statusCode: number, message?: string) {
+    super(message ?? `Offline session management failed: ${code} (${statusCode})`);
+    this.name = 'ManageError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export interface ManageListCommand {
+  readonly op: 'list';
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+export interface ManageHistoryCommand {
+  readonly op: 'history';
+  readonly session_id: string;
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+export interface ManageRenameCommand {
+  readonly op: 'rename';
+  readonly session_id: string;
+  readonly name: string;
+}
+
+export interface ManageArchiveCommand {
+  readonly op: 'archive' | 'restore';
+  readonly session_id: string;
+}
+
+export type ManageSessionsCommand = ManageListCommand | ManageHistoryCommand | ManageRenameCommand | ManageArchiveCommand;
+
+export interface ManageSessionListResult {
+  readonly sessions: readonly unknown[];
+  readonly has_more: boolean;
+  readonly next_after: string | null;
+  readonly [key: string]: unknown;
+}
+
+export interface ManageHistoryResult {
+  readonly events: readonly unknown[];
+  readonly has_more: boolean;
+  readonly next_after: string | null;
+  readonly [key: string]: unknown;
+}
+
+export interface ManageRenameResult {
+  readonly name: string;
+  readonly [key: string]: unknown;
+}
+
+export interface ManageArchiveResult {
+  readonly archived: boolean;
+  readonly [key: string]: unknown;
+}
+
+export type ManageSessionsResult = ManageSessionListResult | ManageHistoryResult | ManageRenameResult | ManageArchiveResult;
+
+export interface ManageSessionsOptions<C extends ManageSessionsCommand = ManageSessionsCommand> {
+  cwd: string;
+  data: string;
+  command: C;
+}
+
 export interface AgentTurnOptions extends Omit<AgentSessionOptions, 'queue' | 'reconcileOnly'> {
   input?: AgentInput;
   /** Shorthand for a single text block. Pass either `input` or `prompt`, not both. */
@@ -796,6 +871,7 @@ const HOST_TOOL_INVALID_JSON = '{"ok":false,"message":"Invalid host tool result"
 const HOST_TOOL_REQUEST_INVALID_JSON = '{"ok":false,"message":"Invalid host tool request"}';
 const HOST_TOOL_TOO_LARGE_JSON = '{"ok":false,"message":"Host tool result exceeds size limit"}';
 const HOST_TOOL_IMAGE_DISABLED_JSON = '{"ok":false,"message":"Host tool images require imageInput"}';
+const HOST_TOOL_UNSAFE_ARGS_JSON = '{"ok":false,"message":"Tool arguments contain numbers outside JavaScript safe integer range"}';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -1150,6 +1226,45 @@ interface V3TurnRecord {
   budgetReport: TaskBudgetReport | undefined;
 }
 
+function hasLossyNumbers(jsonText: string): boolean {
+  const len = jsonText.length;
+  let i = 0;
+  while (i < len) {
+    const ch = jsonText.charCodeAt(i);
+    if (ch === 0x22) {
+      i++;
+      while (i < len) {
+        const c = jsonText.charCodeAt(i);
+        if (c === 0x5c) {
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === 0x22) break;
+      }
+      continue;
+    }
+    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+      const start = i;
+      i++;
+      while (i < len) {
+        const c = jsonText.charCodeAt(i);
+        if ((c >= 0x30 && c <= 0x39) || c === 0x2e || c === 0x65 || c === 0x45 || c === 0x2b || c === 0x2d) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      const num = Number(jsonText.slice(start, i));
+      if (!Number.isFinite(num)) return true;
+      if (Number.isInteger(num) && !Number.isSafeInteger(num)) return true;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
 function normalizeHostResultJson(value: unknown, imageInputEnabled: boolean): string {
   try {
     if (!isPlainRecord(value)) return HOST_TOOL_INVALID_JSON;
@@ -1333,9 +1448,10 @@ function openDefaultAgentSession(options: AgentSessionOptions, optionsJson: stri
     const startApproval = (inputId: number, token: Uint8Array, data: string | undefined, turn: V3TurnRecord) => {
       let parsed: unknown;
       try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+      const lossyArgs = typeof data === 'string' && hasLossyNumbers(data);
 
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
-          !isPlainRecord(parsed.arguments) || closedFlag || turn.settled || cancelledInputs.has(inputId)) {
+          !isPlainRecord(parsed.arguments) || closedFlag || turn.settled || cancelledInputs.has(inputId) || lossyArgs) {
         // Malformed requests never reach user approvers and can never be permitted.
         if (!closedFlag && !cancelledInputs.has(inputId)) {
           try { handle.decide(inputId, token, false); } catch {}
@@ -1384,6 +1500,10 @@ function openDefaultAgentSession(options: AgentSessionOptions, optionsJson: stri
       try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
 
       if (closedFlag || turn.settled) return;
+      if (typeof data === 'string' && hasLossyNumbers(data)) {
+        deliverHostResponse(inputId, token, HOST_TOOL_UNSAFE_ARGS_JSON);
+        return;
+      }
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
           !isPlainRecord(parsed.arguments) || !customPlan.handlers.has(parsed.name)) {
         deliverHostResponse(inputId, token, HOST_TOOL_REQUEST_INVALID_JSON);
@@ -1939,6 +2059,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     const pendingCallbacks = new Set<QueuePendingCallback>();
     const pendingHooks = new Set<QueuePendingHook>();
     const cancelledOps = new Set<string>();
+    const cancelledDurableIds = new Set<string>();
     let closedFlag = false;
     let shutdownFlag = false;
     let streamEndedFlag = false;
@@ -2001,6 +2122,17 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       for (const entry of [...pendingHooks]) disposeHookEntry(entry);
     };
 
+    const markLocalCancelled = (opId: string) => {
+      invalidateApprovalsForOp(opId);
+      invalidateCallbacksForOp(opId);
+      invalidateHooksForOp(opId);
+      const turn = turns.get(opId);
+      if (turn !== undefined && !turn.settled) {
+        turn.cancelRequested = true;
+        cancelledOps.add(opId);
+      }
+    };
+
     const noteTurnInputId = (turn: QueueTurnRecord, inputId: string) => {
       if (!isCanonicalDecimalId(inputId)) return;
       if (turn.inputId !== inputId) {
@@ -2019,20 +2151,11 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
         inputIdToOps.set(inputId, set);
       }
       set.add(turn.opId);
-    };
-
-    const markLocalCancelled = (opId: string) => {
-      invalidateApprovalsForOp(opId);
-      invalidateCallbacksForOp(opId);
-      invalidateHooksForOp(opId);
-      const turn = turns.get(opId);
-      if (turn !== undefined && !turn.settled) {
-        turn.cancelRequested = true;
-        cancelledOps.add(opId);
-      }
+      if (cancelledDurableIds.has(inputId)) markLocalCancelled(turn.opId);
     };
 
     const markLocalCancelledByInputId = (inputId: string) => {
+      cancelledDurableIds.add(inputId);
       const ops = inputIdToOps.get(inputId);
       if (ops === undefined) return;
       for (const opId of [...ops]) markLocalCancelled(opId);
@@ -2061,6 +2184,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     };
 
     const failRemainingWork = (turnStatus: 'cancelled' | 'unknown', commandStatus: number) => {
+      cancelledDurableIds.clear();
       for (const turn of [...turns.values()]) {
         settleTurn(turn, { opId: turn.opId, inputId: turn.inputId, status: turnStatus });
       }
@@ -2093,10 +2217,11 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     const startApproval = (opId: string, inputId: string | null, token: Uint8Array, data: string | undefined, turn: QueueTurnRecord) => {
       let parsed: unknown;
       try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+      const lossyArgs = typeof data === 'string' && hasLossyNumbers(data);
 
       const isCancelled = () => closedFlag || turn.settled || turn.cancelRequested || cancelledOps.has(opId);
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
-          !isPlainRecord(parsed.arguments) || isCancelled()) {
+          !isPlainRecord(parsed.arguments) || isCancelled() || lossyArgs) {
         if (!isCancelled()) sendDecide(opId, token, false);
         return;
       }
@@ -2136,6 +2261,10 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
 
       const isCancelled = () => closedFlag || turn.settled || turn.cancelRequested || cancelledOps.has(opId);
       if (isCancelled()) return;
+      if (typeof data === 'string' && hasLossyNumbers(data)) {
+        sendRespond(opId, token, HOST_TOOL_UNSAFE_ARGS_JSON);
+        return;
+      }
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
           !isPlainRecord(parsed.arguments) || !customPlan.handlers.has(parsed.name)) {
         sendRespond(opId, token, HOST_TOOL_REQUEST_INVALID_JSON);
@@ -2268,7 +2397,8 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
 
         if (semanticStatus === 'completed') {
           const text = typeof task.text === 'string' ? task.text : '';
-          if (turn?.structured) {
+          const useStructured = typeof task.structured === 'boolean' ? task.structured : (turn?.structured ?? false);
+          if (useStructured) {
             try {
               const value: unknown = JSON.parse(text);
               return { opId, inputId, status: 'completed', state, text, value, task, ...(budget !== undefined ? { budget } : {}) };
@@ -2696,6 +2826,118 @@ function emitIsolatedQueue(event: AgentQueueEvent, ...fns: Array<((event: AgentQ
     if (fn === undefined) continue;
     try { fn(deepFreeze(JSON.parse(JSON.stringify(event)) as AgentQueueEvent)); } catch {}
   }
+}
+
+function checkManageKeys(obj: Record<string, unknown>, allowed: readonly string[], label: string): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (!allowed.includes(key)) throw new TypeError(`${label} does not accept key: ${key}`);
+  }
+}
+
+function checkManageLimit(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 100) {
+    throw new TypeError('limit must be an integer from 1 through 100');
+  }
+  return value;
+}
+
+/**
+ * Offline session management via paired native uat_v3_manage (directly linked).
+ * The blocking C call runs on a dedicated background thread and returned buffers are freed once via
+ * uat_v3_free. Request JSON to native has exactly three fields: cwd, data and command.
+ * Precondition: close every session using the same data directory before calling; directory lock
+ * conflicts return FAILED (2) as ManageError code 'failed' statusCode 2. Mutating commands are never
+ * automatically retried on 'unknown' or lock conflict.
+ */
+export function manageSessions(options: ManageSessionsOptions<ManageListCommand>): Promise<ManageSessionListResult>;
+export function manageSessions(options: ManageSessionsOptions<ManageHistoryCommand>): Promise<ManageHistoryResult>;
+export function manageSessions(options: ManageSessionsOptions<ManageRenameCommand>): Promise<ManageRenameResult>;
+export function manageSessions(options: ManageSessionsOptions<ManageArchiveCommand>): Promise<ManageArchiveResult>;
+export function manageSessions(options: ManageSessionsOptions): Promise<ManageSessionsResult>;
+export function manageSessions(options: ManageSessionsOptions): Promise<ManageSessionsResult> {
+  if (!native) throw new Error('manageSessions requires the Node.js main thread');
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('Expected manage options object { cwd, data, command }');
+  }
+  checkString(options.cwd);
+  checkString(options.data);
+  if (options.cwd.trim().length === 0 || options.data.trim().length === 0) {
+    throw new TypeError('cwd and data must be non-empty strings');
+  }
+  const cmd: unknown = options.command;
+  if (!isPlainRecord(cmd) || typeof cmd.op !== 'string') throw new TypeError('command must be an object with string op');
+
+  let nativeCommand: Record<string, unknown>;
+  switch (cmd.op) {
+    case 'list': {
+      checkManageKeys(cmd, ['op', 'after', 'limit'], 'list command');
+      const out: Record<string, unknown> = { op: 'list' };
+      if (cmd.after !== undefined) { checkString(cmd.after); out.after = cmd.after; }
+      if (cmd.limit !== undefined) out.limit = checkManageLimit(cmd.limit);
+      nativeCommand = out;
+      break;
+    }
+    case 'history': {
+      checkManageKeys(cmd, ['op', 'session_id', 'after', 'limit'], 'history command');
+      checkString(cmd.session_id);
+      if (cmd.session_id.length === 0) throw new TypeError('session_id must not be empty');
+      const out: Record<string, unknown> = { op: 'history', session_id: cmd.session_id };
+      if (cmd.after !== undefined) { checkString(cmd.after); out.after = cmd.after; }
+      if (cmd.limit !== undefined) out.limit = checkManageLimit(cmd.limit);
+      nativeCommand = out;
+      break;
+    }
+    case 'rename': {
+      checkManageKeys(cmd, ['op', 'session_id', 'name'], 'rename command');
+      checkString(cmd.session_id);
+      if (cmd.session_id.length === 0) throw new TypeError('session_id must not be empty');
+      if (cmd.name === undefined) throw new TypeError('rename requires name');
+      checkString(cmd.name);
+      nativeCommand = { op: 'rename', session_id: cmd.session_id, name: cmd.name };
+      break;
+    }
+    case 'archive':
+    case 'restore': {
+      checkManageKeys(cmd, ['op', 'session_id'], `${cmd.op} command`);
+      checkString(cmd.session_id);
+      if (cmd.session_id.length === 0) throw new TypeError('session_id must not be empty');
+      nativeCommand = { op: cmd.op, session_id: cmd.session_id };
+      break;
+    }
+    default:
+      throw new TypeError(`Unknown manage command op: ${cmd.op}`);
+  }
+
+  const requestJson = JSON.stringify({ cwd: options.cwd, data: options.data, command: nativeCommand });
+  const op = cmd.op;
+
+  return native.manageOffline(requestJson).then(res => {
+    if (res.status !== 'ok') {
+      const known: ManageErrorCode[] = ['invalid', 'failed', 'cancelled', 'busy', 'unknown'];
+      const code = (known.includes(res.status as ManageErrorCode) ? res.status : 'failed') as ManageErrorCode;
+      throw new ManageError(code, typeof res.code === 'number' ? res.code : -1);
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(res.data ?? ''); } catch {
+      throw new ManageError('unknown', 5, 'uat_v3_manage returned non-JSON response bytes');
+    }
+    if (!isPlainRecord(parsed)) throw new ManageError('unknown', 5, 'uat_v3_manage response must be a JSON object');
+
+    if (op === 'list' || op === 'history') {
+      const itemsKey = op === 'list' ? 'sessions' : 'events';
+      if (!Array.isArray(parsed[itemsKey]) || typeof parsed.has_more !== 'boolean' ||
+          !(parsed.next_after === null || typeof parsed.next_after === 'string')) {
+        throw new ManageError('unknown', 5, 'uat_v3_manage list/history response envelope mismatch');
+      }
+      return deepFreeze(parsed) as unknown as ManageSessionListResult | ManageHistoryResult;
+    }
+    if (op === 'rename') {
+      if (typeof parsed.name !== 'string') throw new ManageError('unknown', 5, 'rename response missing name');
+      return deepFreeze(parsed) as unknown as ManageRenameResult;
+    }
+    if (typeof parsed.archived !== 'boolean') throw new ManageError('unknown', 5, 'archive/restore response missing archived');
+    return deepFreeze(parsed) as unknown as ManageArchiveResult;
+  });
 }
 
 /**

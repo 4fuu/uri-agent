@@ -79,8 +79,8 @@ host loader audit on the installed tree, opens/closes a real v2 session with
 worker executable), runs `agent-smoke.mjs` (v3 `startAgentTurn` and
 `openAgentSession` with tool approval against a loopback provider), runs
 the unmodified `offline.mjs` and `session.mjs` loopback fixtures against the
-packed package, and type-checks `consumer.mts` (v1, v2, v3 and v3 task-queue types)
-with the
+packed package, and type-checks `consumer.mts` (v1, v2, v3, v3 task-queue and
+offline-management types) with the
 builder's TypeScript.
 No provider credentials or network service are required. If the build directory
 is not supplied, pass `--tsc /path/to/typescript/bin/tsc`; an offline consumer

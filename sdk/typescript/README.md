@@ -170,7 +170,15 @@ were coalesced. Replay and updates never grant tool permission.
   handler never affect `approve` or observers. Malformed `APPROVAL` frames are
   **denied (`allow=0`) immediately without calling `approve`**; malformed or
   unregistered `CALLBACK` frames never invoke `execute` and receive a fixed safe
-  `ok:false` response.
+  `ok:false` response. **Numerically lossy arguments are rejected before
+  `approve`/`execute` in both default and queue modes:** a string-aware JSON token
+  scanner (skipping string values and keys, so strings/keys containing digits like
+  `"9007199254740993"` never false-trigger) rejects any numeric token that is
+  non-finite or an integer outside `Number.isSafeInteger` (including nested or
+  negative integers and scientific/exponent forms). Lossy `APPROVAL` frames deny
+  via `decide(..., false)` without calling `approve` or emitting rounded argument
+  events; lossy `CALLBACK` frames never call `execute` and reply with a fixed
+  `ok:false` business error instead of operating on a rounded ID.
 
 ### Host tools (`customTools`)
 
@@ -571,8 +579,11 @@ See `examples/queue.mjs` for a complete runnable example.
   - `result` (`AgentQueueTaskResult`) resolves with `{ opId, inputId, status, ... }`:
     - `'completed'`: `text` (from task record `text` only on success), `task` (verbatim
       deep-frozen ledger record with string `input_id`, all keys unchanged), and `value`
-      when `outputSchema` was supplied and the answer parsed; `budget` from task record
-      when present.
+      when the result uses structured output; `budget` from task record when present.
+      Structured decoding uses native task record `structured` (boolean schema-applies
+      flag, which for an absorbed steer reflects the main task's schema rather than the
+      steer's own `output_schema`) and falls back to the turn's submitted `outputSchema`
+      presence only when `structured` is absent (older native or stubs).
     - Non-`completed` statuses keep `task` (and `state`, `budget`) when a task record was
       supplied. `status` is mapped **by `task.state` first**, never by merging on
       numeric `status`/`FINAL.status`:
@@ -609,10 +620,12 @@ See `examples/queue.mjs` for a complete runnable example.
     `uat_v3_respond` after cancel. Queue handles never call `uat_v3_cancel`.
   - **Isolation:** local cancellation only touches the cancelled target's operations:
     `opId` cancel matches only that `opId`; `inputId` cancel matches only local turns
-    with that exact durable `inputId` string. Neighboring tasks' approvals, callbacks,
-    hooks, `input_id=0` hooks and signals are untouched, and cancelling an absorbed
-    steer (by its `opId` or its own durable `inputId`) never aborts or cancels the
-    main task it was absorbed into (`absorbed_by`).
+    with that exact durable `inputId` string (and latches the target `inputId` so an
+    `ACCEPTED` frame that was already queued in native TSFN unread by JS still marks
+    its `opId` cancelled upon binding, before subsequent host frames run). Neighboring
+    tasks' approvals, callbacks, hooks, `input_id=0` hooks and signals are untouched,
+    and cancelling an absorbed steer (by its `opId` or its own durable `inputId`)
+    never aborts or cancels the main task it was absorbed into (`absorbed_by`).
   - Local cancel does **not** pre-resolve `sub.result` with `'cancelled'`: actual
     outcome still comes from native `FINAL`/ledger because persistence or completion
     can win the race. `OK` on a command confirms transmission only.
@@ -715,6 +728,60 @@ See `examples/queue.mjs` for a complete runnable example.
     still joining the reader and reaping the worker. **Never auto-resubmit after
     `'unknown'`.**
 
+### Offline session management (`manageSessions`)
+
+`manageSessions({ cwd, data, command })` wraps the C entry point
+`int32_t uat_v3_manage(const char *request_json, uint8_t **bytes, size_t *len)`
+without requiring a live `AgentSession` handle.
+
+- **Lifecycle precondition (required by contract):** **close every session using the
+  same `data` directory before calling `manageSessions`** (including any background
+  sessions on that directory). The manager takes the same exclusive data-directory
+  lock as a live agent: while a session on that directory is still open, calls fail
+  with `FAILED (2)` -> `ManageError` `code: 'failed'`, `statusCode: 2`. Lock conflicts
+  are **never automatically retried**; close the sessions and call again explicitly.
+- **Paired library and symbol linking:** `uat_v3_manage` is linked **directly** from
+  the paired `libuat_ffi` (`uat.h`), matching the same native build that supplies
+  `uat_v3_free`. There is no dynamic `dlsym` lookup and no cross-build symbol fallback.
+- **Non-blocking thread model and buffer ownership:** each call runs
+  `uat_v3_manage` on a dedicated detached background `std::thread` (never on the main
+  JS thread and never on a libuv threadpool worker). Returned bytes on `status == OK`
+  (and any non-null buffer pointer returned by native) are copied and freed **exactly
+  once** with `uat_v3_free(bytes, len)` on that background thread via an RAII guard,
+  then the parsed response is delivered to JS via TSFN. Results and nested arrays
+  are deeply frozen.
+- **Request JSON shape:** exactly three top-level fields are sent to native —
+  `{ "cwd": ..., "data": ..., "command": ... }`. JS validates arguments first and
+  throws **`TypeError` synchronously** (before spawning any native thread or FFI
+  call) on invalid types, empty `cwd`/`data`/`session_id`, unknown `op`, extra
+  command keys (never spreads caller objects), `after` given as a non-string, or
+  `limit` outside integer `1..100`:
+  - `{ op: 'list', after?, limit? }` -> `Promise<ManageSessionListResult>` resolving
+    `{ sessions, has_more, next_after }`. `after` and `next_after` are strings (never
+    numbers); `next_after` is `null` when there is no next page. Omit `limit` to use
+    native default 50 (`1..100` allowed).
+  - `{ op: 'history', session_id, after?, limit? }` -> `Promise<ManageHistoryResult>`
+    resolving `{ events, has_more, next_after }` with the same cursor and `limit`
+    rules (`session_id` is a string; the first history event carries `sequence: 0`
+    and its cursor string is `'0'`).
+  - `{ op: 'rename', session_id, name }` -> `Promise<ManageRenameResult>` resolving
+    `{ name }` (`name` string).
+  - `{ op: 'archive', session_id }` or `{ op: 'restore', session_id }` ->
+    `Promise<ManageArchiveResult>` resolving `{ archived }` (boolean).
+  - Overloads narrow `manageSessions` return types from the literal `command.op`.
+- **Errors and retry safety (`ManageError`):** non-zero C return codes reject with
+  `ManageError` (`err.name === 'ManageError'`, `err.code` in `'invalid' | 'failed' |
+  'cancelled' | 'busy' | 'unknown'`, and exact numeric C status in `err.statusCode`).
+  Native status conventions (`ABI.md`): invalid request syntax/paths/limits return
+  `INVALID` (`1`, `code: 'invalid'`); directory ownership/lock conflict, inaccessible
+  or missing session, invalid stored name, or oversized record return `FAILED` (`2`,
+  `code: 'failed'`, `statusCode: 2`); transport or uncertain completion returns
+  `UNKNOWN` (`5`, `code: 'unknown'`). `rc === 0` responses that are not valid JSON
+  objects or do not match the expected command envelope also reject with
+  `ManageError` `code: 'unknown'`. **After `unknown` or a `FAILED` lock conflict,
+  never retry automatically:** close any live sessions first, and for `unknown`
+  read back state with `list`/`history` before any explicit manual retry.
+
 ### Tests and shared acceptance fixture
 
 From `sdk/typescript` (with `libuat_ffi.so` and `uat-worker` built by the same
@@ -746,10 +813,19 @@ sequence bounds, `steer` absorb with shared answer/budget and steer-cancel prese
 main task, targeted cancel continuing the queue and pre-admission cancel, failure-stop
 leaving skipped tasks `'unexecuted'`, `SIGKILL` of worker with `'unknown'` outcomes and
 clean zombie reaping, unclean resume rejection, `reconcileOnly` + `reconcile()` state
-transitions, and clean reopen without replay), plus queue C++ invariants under `test/agent-queue-shim.mjs` / `test/lib/queue_shim.c` for
-op/input/command IDs above 2^53 up to near `uint64_t` max, FFI `UNKNOWN` poisoning,
-idle-reader wake on `close()`, slow-consumer flood non-drop and `close()` inside a
-callback), and `agent-fixture.mjs` (shared RunSpec acceptance via
+transitions, and clean reopen without replay), queue C++ invariants under
+`test/agent-queue-shim.mjs` / `test/lib/queue_shim.c` (IDs above 2^53 up to near
+`uint64_t` max, FFI `UNKNOWN` poisoning, idle-reader wake on `close()`, slow-consumer
+flood non-drop and `close()` inside a callback), `agent-review-regressions.mjs`
+(pre-binding `inputId` cancel race, lossy integer arguments in both modes including
+real-worker tests, and `task.structured` absorbed-steer decode with fallback), and
+`agent-manage.mjs` (direct-linked real `uat_v3_manage` against paired `libuat_ffi.so`
+and short-lived real `uat-worker` over real session databases: `list` pagination and
+project/owner scope, `history` first `sequence: 0` and string cursor pages, `rename`
+conflict suffix, `archive`/`restore` effects on list/history/resume, `FAILED(2)`
+lock conflict and nonexistent-session errors without retries, non-blocking main
+thread and JS `TypeError` validation), and `agent-fixture.mjs` (shared RunSpec
+acceptance via
 `test/adapter/agent-adapter.mjs`, kept in a subdirectory so `test/*.mjs` does not
 execute it directly). On a standalone branch without `sdk/tests/agent`, run with
 `UAT_AGENT_FIXTURE_DIR=/path/to/fixture-dir npm test`.
