@@ -881,11 +881,7 @@ impl Session {
         cwd: &Path,
     ) -> Result<Option<AgentSpec>> {
         validate_session_id(id)?;
-        let project = cwd
-            .canonicalize()
-            .unwrap_or_else(|_| cwd.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+        let (_, project) = canonical_project(cwd)?;
         let connection = open_database(database_path.to_path_buf()).await?;
         let id = id.to_string();
         connection
@@ -920,11 +916,7 @@ impl Session {
         owner: &str,
     ) -> Result<Option<Value>> {
         validate_session_id(id)?;
-        let project = cwd
-            .canonicalize()
-            .unwrap_or_else(|_| cwd.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+        let (_, project) = canonical_project(cwd)?;
         let connection = open_database(session_database_path(cwd)).await?;
         let id = id.to_string();
         let owner = owner.to_string();
@@ -1040,9 +1032,8 @@ impl Session {
         mut spec: AgentSpec,
         context: Option<SessionContext>,
     ) -> Result<Self> {
+        let (project_directory, project) = canonical_project(cwd)?;
         let connection = open_database(database_path.clone()).await?;
-        let project_directory = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-        let project = project_directory.to_string_lossy().into_owned();
 
         if let Some(id) = requested.filter(|id| *id != "latest") {
             validate_session_id(id)?;
@@ -2530,11 +2521,7 @@ impl Session {
 }
 
 async fn list_project_sessions(database_path: PathBuf, cwd: &Path) -> Result<Vec<SessionSummary>> {
-    let project = cwd
-        .canonicalize()
-        .unwrap_or_else(|_| cwd.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
+    let (_, project) = canonical_project(cwd)?;
     let connection = open_database(database_path).await?;
     connection
         .call(move |db| {
@@ -2651,7 +2638,8 @@ fn upsert_collaboration_identity(
     normalized: &str,
     now_text: &str,
 ) -> tokio_rusqlite::rusqlite::Result<()> {
-    transaction.execute(
+    execute_one(
+        transaction,
         "INSERT INTO collaboration_identities
          (session_id, name, normalized_name, updated_at)
          VALUES (?1, ?2, ?3, ?4)
@@ -2660,8 +2648,7 @@ fn upsert_collaboration_identity(
            normalized_name = excluded.normalized_name,
            updated_at = excluded.updated_at",
         params![session_id, name, normalized, now_text],
-    )?;
-    Ok(())
+    )
 }
 
 fn collaboration_summary(payload: Option<String>) -> String {
@@ -3441,6 +3428,20 @@ fn validate_session_id(id: &str) -> Result<()> {
         return Err(anyhow!("invalid session ID"));
     }
     Ok(())
+}
+
+pub(super) fn canonical_project(cwd: &Path) -> Result<(PathBuf, String)> {
+    let directory = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let project = directory
+        .to_str()
+        .ok_or_else(|| {
+            anyhow!(
+                "project canonical path is not lossless UTF-8: {:?}",
+                directory.as_os_str()
+            )
+        })?
+        .to_owned();
+    Ok((directory, project))
 }
 
 fn new_session_id() -> String {
