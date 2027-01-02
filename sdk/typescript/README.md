@@ -622,11 +622,9 @@ See `examples/queue.mjs` for a complete runnable example.
     time of the call: `opId` cancel matches only that `opId`; `inputId` cancel matches
     local turns that already exist in JS with that exact durable `inputId` string, plus
     existing local turns whose `ACCEPTED` was still unread at cancel time whose
-    subsequent binding matches that `inputId` (tracked per existing turn and cleared
-    once bound or settled). An `inputId` that has no matching existing task (for
-    example a future ID whose native cancel fails with `FAILED`) is **never latched**,
-    so later submissions or submissions after a failed cancel are never affected and
-    pending tracking never accumulates. Neighboring
+    subsequent binding matches that `inputId` before the cancel command's `RESULT`.
+    A failed cancellation cannot affect a task still awaiting `beforeInput` or a
+    later submission that receives the requested ID. Neighboring
     tasks' approvals, callbacks, hooks, `input_id=0` hooks and signals are untouched,
     and cancelling an absorbed steer (by its `opId` or its own durable `inputId`)
     never aborts or cancels the main task it was absorbed into (`absorbed_by`).
