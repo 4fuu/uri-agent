@@ -223,12 +223,16 @@ enum McpConfigSource {
 pub(crate) struct McpConfigStore {
     base_dir: PathBuf,
     source: McpConfigSource,
+    #[cfg(unix)]
+    pub(super) guard: Option<PathBuf>,
 }
 
 impl McpConfigStore {
     pub(crate) fn new(cwd: &Path, config_directory: &Path) -> Self {
         Self {
             base_dir: cwd.to_path_buf(),
+            #[cfg(unix)]
+            guard: None,
             source: McpConfigSource::Layered {
                 project: cwd.join(PROJECT_CONFIG),
                 global: config_directory.join(GLOBAL_CONFIG),
@@ -241,6 +245,8 @@ impl McpConfigStore {
     pub(super) fn explicit(cwd: &Path, servers: BTreeMap<String, Value>) -> Self {
         Self {
             base_dir: cwd.to_path_buf(),
+            #[cfg(unix)]
+            guard: None,
             source: McpConfigSource::Explicit { servers },
         }
     }

@@ -410,12 +410,16 @@ impl McpRuntime {
         environment: &BTreeMap<String, String>,
         explicit_only: bool,
     ) -> Result<ProcessTreeTransport> {
-        let mut command = Command::new(executable);
+        #[cfg(unix)]
+        let guard = self.resolver.store().guard.as_deref();
+        #[cfg(not(unix))]
+        let guard: Option<&Path> = None;
+        let mut command = Command::new(guard.unwrap_or_else(|| Path::new(executable)));
         if explicit_only {
             crate::process::sanitize_command_environment(&mut command);
         }
         #[cfg(target_os = "linux")]
-        if explicit_only {
+        if explicit_only && guard.is_none() {
             use std::os::unix::process::CommandExt;
             let parent_pid = std::process::id() as libc::pid_t;
             // SAFETY: prctl and getppid are async-signal-safe syscalls.
@@ -432,7 +436,6 @@ impl McpRuntime {
             }
         }
         command
-            .args(args)
             .current_dir(cwd.map_or_else(
                 || self.project_directory(),
                 |cwd| {
@@ -446,11 +449,30 @@ impl McpRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (target, value) in environment {
-            command.env(target, value);
+        if guard.is_none() {
+            command.args(args).envs(environment);
         }
+        #[cfg(unix)]
+        let mut control = if guard.is_some() {
+            let (socket, peer) = std::os::unix::net::UnixStream::pair()?;
+            socket.set_nonblocking(true)?;
+            command
+                .arg("--guard-mcp")
+                .stderr(std::os::fd::OwnedFd::from(peer));
+            Some(tokio::net::UnixStream::from_std(socket)?)
+        } else {
+            None
+        };
         let (mut child, tree) = ProcessTree::spawn(&mut command)
             .with_context(|| format!("could not start MCP server {name:?}"))?;
+        drop(command);
+        #[cfg(unix)]
+        if let Some(socket) = &mut control {
+            use tokio::io::AsyncWriteExt;
+            let payload = serde_json::to_vec(&(executable, args, environment))?;
+            socket.write_u32(payload.len().try_into()?).await?;
+            socket.write_all(&payload).await?;
+        }
         let stdout = child
             .stdout
             .take()
@@ -468,6 +490,8 @@ impl McpRuntime {
             inner: AsyncRwTransport::new_client(stdout, stdin),
             child,
             tree,
+            #[cfg(unix)]
+            control,
         })
     }
 
@@ -570,6 +594,8 @@ struct ProcessTreeTransport {
     inner: AsyncRwTransport<RoleClient, ChildStdout, ChildStdin>,
     child: Child,
     tree: ProcessTree,
+    #[cfg(unix)]
+    control: Option<tokio::net::UnixStream>,
 }
 
 impl Transport<RoleClient> for ProcessTreeTransport {
@@ -588,6 +614,15 @@ impl Transport<RoleClient> for ProcessTreeTransport {
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.inner.close().await?;
+        #[cfg(unix)]
+        if let Some(socket) = &mut self.control {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                socket.write_u8(1).await?;
+                socket.read_u8().await
+            })
+            .await;
+        }
         self.tree.terminate_and_wait(&mut self.child).await?;
         Ok(())
     }

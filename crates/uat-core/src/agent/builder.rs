@@ -37,6 +37,8 @@ pub struct AgentHostBuilder {
     extra_mcp: BTreeMap<String, Value>,
     #[cfg(feature = "mcp")]
     explicit_mcp: Option<BTreeMap<String, Value>>,
+    #[cfg(all(unix, feature = "mcp"))]
+    mcp_guard: Option<PathBuf>,
     local_tools_only: bool,
 }
 
@@ -127,6 +129,13 @@ impl AgentHostBuilder {
     #[cfg(feature = "mcp")]
     pub fn explicit_mcp(mut self, servers: BTreeMap<String, Value>) -> Self {
         self.explicit_mcp = Some(servers);
+        self
+    }
+
+    /// Use the SDK worker's `--guard-mcp` supervisor for explicit stdio servers.
+    #[cfg(all(unix, feature = "mcp"))]
+    pub fn mcp_guard(mut self, worker: PathBuf) -> Self {
+        self.mcp_guard = Some(worker);
         self
     }
 
@@ -230,6 +239,8 @@ impl AgentHostBuilder {
                 extra_mcp: self.extra_mcp,
                 #[cfg(feature = "mcp")]
                 explicit_mcp: self.explicit_mcp,
+                #[cfg(all(unix, feature = "mcp"))]
+                mcp_guard: self.mcp_guard,
                 local_tools_only: self.local_tools_only,
                 active: Default::default(),
                 open_lock: Default::default(),
