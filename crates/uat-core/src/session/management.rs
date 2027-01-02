@@ -91,7 +91,7 @@ impl OfflineSessionManager {
         allowed_owners: &[impl AsRef<str>],
     ) -> Result<Vec<ManagedSessionSummary>> {
         let owners = validate_allowed_owners(allowed_owners)?;
-        let project = project_key(project_directory);
+        let project = project_key(project_directory)?;
         let connection = self.open_readonly().await?;
         connection
             .call(move |db| -> SqlResult<_> {
@@ -113,7 +113,7 @@ impl OfflineSessionManager {
     ) -> Result<Option<ManagedSessionSummary>> {
         validate_exact_id(id)?;
         let owners = validate_allowed_owners(allowed_owners)?;
-        let project = project_key(project_directory);
+        let project = project_key(project_directory)?;
         let id = id.to_string();
         let connection = self.open_readonly().await?;
         connection
@@ -141,7 +141,7 @@ impl OfflineSessionManager {
         if limit == 0 || limit > MAX_EVENT_PAGE {
             bail!("history page limit must be between 1 and {MAX_EVENT_PAGE}");
         }
-        let project = project_key(project_directory);
+        let project = project_key(project_directory)?;
         let id = id.to_string();
         let connection = self.open_readonly().await?;
         connection
@@ -200,6 +200,8 @@ impl OfflineSessionManager {
     /// name or session-ID collision -> `name 2`, `name 3`, ...) as online
     /// `AgentHost` naming. Returns the stored name, or `Ok(None)` if the exact ID
     /// is not in project and owner scope. Does not bump `sessions.updated_at`.
+    /// The identity upsert must change exactly one row: a write ignored by a
+    /// trigger (`RAISE(IGNORE)`) fails with `Err` and rolls back the transaction.
     pub async fn rename(
         &self,
         project_directory: &Path,
@@ -210,7 +212,7 @@ impl OfflineSessionManager {
         validate_exact_id(id)?;
         let owners = validate_allowed_owners(allowed_owners)?;
         let requested = validate_collaboration_name(requested_name)?;
-        let project = project_key(project_directory);
+        let project = project_key(project_directory)?;
         let id = id.to_string();
         let connection = self.open_writable().await?;
         connection
@@ -220,38 +222,18 @@ impl OfflineSessionManager {
                         return Ok(None);
                     }
                     let others = other_project_identities(&transaction, &project, &id)?;
-                    let mut suffix = 1_u64;
-                    loop {
-                        let candidate = if suffix == 1 {
-                            requested.clone()
-                        } else {
-                            format!("{requested} {suffix}")
-                        };
-                        let validated =
-                            validate_collaboration_name(&candidate).map_err(|error| {
-                                SqliteError::InvalidParameterName(error.to_string())
-                            })?;
-                        let normalized = normalize_collaboration_name(&validated);
-                        let conflict = others.iter().any(|(other_id, other_name)| {
-                            other_id.eq_ignore_ascii_case(&normalized)
-                                || other_name.as_deref().is_some_and(|name| {
-                                    normalize_collaboration_name(name) == normalized
-                                })
-                        });
-                        if !conflict {
-                            let now_text = Utc::now().to_rfc3339();
-                            upsert_collaboration_identity(
-                                &transaction,
-                                &id,
-                                &validated,
-                                &normalized,
-                                &now_text,
-                            )?;
-                            transaction.commit()?;
-                            return Ok(Some(validated));
-                        }
-                        suffix = suffix.saturating_add(1);
-                    }
+                    let validated = unique_collaboration_candidate(&others, &requested)?;
+                    let normalized = normalize_collaboration_name(&validated);
+                    let now_text = Utc::now().to_rfc3339();
+                    upsert_collaboration_identity(
+                        &transaction,
+                        &id,
+                        &validated,
+                        &normalized,
+                        &now_text,
+                    )?;
+                    transaction.commit()?;
+                    Ok(Some(validated))
                 })
             })
             .await
@@ -261,6 +243,10 @@ impl OfflineSessionManager {
     /// Archive or unarchive one exact session in project and owner scope by
     /// appending a `SessionArchived` event in one `IMMEDIATE` transaction, like
     /// `Session::set_archived`. Never resumes pending inputs or runs tasks.
+    /// Unarchiving also ensures the restored session's collaboration name is
+    /// unique among non-archived project sessions in that same transaction
+    /// (suffixing the restored session's own name, never another session's);
+    /// an ignored or failed identity write rolls back the entire restore.
     /// Returns `Ok(Some(current_archived))`, or `Ok(None)` when out of scope.
     pub async fn set_archived(
         &self,
@@ -271,7 +257,7 @@ impl OfflineSessionManager {
     ) -> Result<Option<bool>> {
         validate_exact_id(id)?;
         let owners = validate_allowed_owners(allowed_owners)?;
-        let project = project_key(project_directory);
+        let project = project_key(project_directory)?;
         let id = id.to_string();
         let connection = self.open_writable().await?;
         connection
@@ -303,6 +289,29 @@ impl OfflineSessionManager {
                          WHERE id = ?1",
                         params![id, at_text, sequence, archived],
                     )?;
+                    if !archived {
+                        let current_name: Option<String> = transaction
+                            .query_row(
+                                "SELECT name FROM collaboration_identities WHERE session_id = ?1",
+                                params![id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if let Some(current_name) = current_name {
+                            let others = other_project_identities(&transaction, &project, &id)?;
+                            let validated = unique_collaboration_candidate(&others, &current_name)?;
+                            if validated != current_name {
+                                let normalized = normalize_collaboration_name(&validated);
+                                upsert_collaboration_identity(
+                                    &transaction,
+                                    &id,
+                                    &validated,
+                                    &normalized,
+                                    &at_text,
+                                )?;
+                            }
+                        }
+                    }
                     transaction.commit()?;
                     Ok(Some(archived))
                 })
@@ -410,12 +419,37 @@ fn validate_allowed_owners(allowed_owners: &[impl AsRef<str>]) -> Result<Vec<Str
     Ok(owners)
 }
 
-fn project_key(project_directory: &Path) -> String {
-    project_directory
-        .canonicalize()
-        .unwrap_or_else(|_| project_directory.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+fn project_key(project_directory: &Path) -> Result<String> {
+    Ok(super::canonical_project(project_directory)?.1)
+}
+
+fn unique_collaboration_candidate(
+    others: &[(String, Option<String>)],
+    requested: &str,
+) -> SqlResult<String> {
+    let base = validate_collaboration_name(requested)
+        .map_err(|error| SqliteError::InvalidParameterName(error.to_string()))?;
+    let mut suffix = 1_u64;
+    loop {
+        let candidate = if suffix == 1 {
+            base.clone()
+        } else {
+            format!("{base} {suffix}")
+        };
+        let validated = validate_collaboration_name(&candidate)
+            .map_err(|error| SqliteError::InvalidParameterName(error.to_string()))?;
+        let normalized = normalize_collaboration_name(&validated);
+        let conflict = others.iter().any(|(other_id, other_name)| {
+            other_id.eq_ignore_ascii_case(&normalized)
+                || other_name
+                    .as_deref()
+                    .is_some_and(|name| normalize_collaboration_name(name) == normalized)
+        });
+        if !conflict {
+            return Ok(validated);
+        }
+        suffix = suffix.saturating_add(1);
+    }
 }
 
 fn owner_placeholders(owners: &[String]) -> String {
@@ -603,6 +637,7 @@ mod tests {
     use crate::agent::{AgentHost, AgentPrompt, AgentSpec, SubmitKind};
     use crate::model::{ModelBackend, ModelDelta, ModelRequest, ModelResponse};
     use crate::runtime::{TaskOptions, TaskState, TurnOutcome};
+    use crate::session::Session;
     use async_trait::async_trait;
     use rig::completion::FinishReason;
     use rig::message::{AssistantContent, Message, ToolCall, ToolCallId, ToolFunction};
@@ -1514,6 +1549,342 @@ mod tests {
         assert_eq!(first.events[0].sequence, 0);
         assert!(first.has_more);
         assert_eq!(first.next_after, Some(0));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_lossless_utf8_canonical_project_paths_rejected_on_all_surfaces() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data)?;
+        let ufffd_dir = dir.path().join("real-\u{FFFD}");
+        std::fs::create_dir_all(&ufffd_dir)?;
+        let raw_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"real-\xff"));
+        std::fs::create_dir_all(&raw_dir)?;
+        let alias_to_raw = dir.path().join("alias-to-raw");
+        std::os::unix::fs::symlink(&raw_dir, &alias_to_raw)?;
+        let alias_to_ufffd = dir.path().join("alias-to-ufffd");
+        std::os::unix::fs::symlink(&ufffd_dir, &alias_to_ufffd)?;
+
+        assert!(raw_dir.canonicalize()?.to_str().is_none());
+        assert!(alias_to_raw.canonicalize()?.to_str().is_none());
+        assert!(ufffd_dir.canonicalize()?.to_str().is_some());
+
+        let (host, spec, _) = test_host(&ufffd_dir, &data, &["ufffd answer"]).await;
+        let handle = host
+            .open_bound_root(None, spec, "uat-ffi/3", binding("ufffd"))
+            .await?;
+        let ufffd_id = handle.session_id().to_string();
+        handle
+            .settle_turn("utf8 project ok", Default::default())
+            .await?;
+        handle.close().await;
+        drop(host);
+        drain_close().await;
+        wait_store_quiescent(&data).await;
+
+        let db_path = data.join("sessions.db");
+        let manager = OfflineSessionManager::for_data_directory(&data);
+        let ufffd_before = manager
+            .get(&ufffd_dir, &ufffd_id, &SDK_OWNERS)
+            .await?
+            .unwrap();
+        assert_eq!(ufffd_before.owner, "uat-ffi/3");
+        assert!(!ufffd_before.archived);
+        assert_eq!(ufffd_before.name, None);
+
+        // Positive controls for the valid literal U+FFFD path and a symlink to it.
+        assert_eq!(
+            manager.get(&alias_to_ufffd, &ufffd_id, &SDK_OWNERS).await?,
+            Some(ufffd_before.clone())
+        );
+        assert_eq!(
+            Session::list_at_database(&db_path, &ufffd_dir).await?.len(),
+            1
+        );
+        assert!(
+            Session::persisted_spec_at_database(&db_path, &ufffd_id, &ufffd_dir)
+                .await?
+                .is_some()
+        );
+
+        let logical_before = logical_dump(&db_path).await;
+
+        for bad in [&raw_dir, &alias_to_raw] {
+            assert!(crate::session::canonical_project(bad).is_err());
+
+            // New session open must fail before creating any database file or directory.
+            let fresh_parent = dir.path().join("never-created-parent");
+            let fresh_db = fresh_parent.join("fresh.db");
+            assert!(
+                Session::open_at_database(
+                    &fresh_db,
+                    None,
+                    bad,
+                    AgentSpec::root("fake", "m", Default::default(), bad)
+                )
+                .await
+                .is_err()
+            );
+            assert!(!fresh_parent.exists());
+
+            // Resume with an existing session ID must also fail.
+            assert!(
+                Session::open_at_database(
+                    &db_path,
+                    Some(&ufffd_id),
+                    bad,
+                    AgentSpec::root("fake", "m", Default::default(), bad),
+                )
+                .await
+                .is_err()
+            );
+
+            // List, spec, and private-record queries reject before touching any store.
+            assert!(Session::list_at_database(&db_path, bad).await.is_err());
+            assert!(
+                Session::persisted_spec_at_database(&db_path, &ufffd_id, bad)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                Session::persisted_private_record(bad, &ufffd_id, "uat-ffi/3")
+                    .await
+                    .is_err()
+            );
+
+            // Public AgentHost open/list/spec paths also reject.
+            let (host_bad, spec_bad, _) = test_host(bad, &data, &[]).await;
+            assert!(host_bad.open_root(None, spec_bad.clone()).await.is_err());
+            assert!(
+                host_bad
+                    .open_root(Some(&ufffd_id), spec_bad.clone())
+                    .await
+                    .is_err()
+            );
+            assert!(host_bad.sessions().await.is_err());
+            assert!(host_bad.persisted_session_spec(&ufffd_id).await.is_err());
+            drop(host_bad);
+
+            // Management read and write methods all reject with Err, never touching U+FFFD session.
+            assert!(manager.list(bad, &SDK_OWNERS).await.is_err());
+            assert!(manager.get(bad, &ufffd_id, &SDK_OWNERS).await.is_err());
+            assert!(
+                manager
+                    .history_page(bad, &ufffd_id, &SDK_OWNERS, None, 10)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                manager
+                    .rename(bad, &ufffd_id, &SDK_OWNERS, "Hijacked Name")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                manager
+                    .set_archived(bad, &ufffd_id, &SDK_OWNERS, true)
+                    .await
+                    .is_err()
+            );
+        }
+
+        assert_eq!(logical_before, logical_dump(&db_path).await);
+        assert_eq!(
+            manager.get(&ufffd_dir, &ufffd_id, &SDK_OWNERS).await?,
+            Some(ufffd_before)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_ignored_identity_writes_and_rolls_back() -> Result<()> {
+        let fx = seed_store().await;
+        let manager = OfflineSessionManager::for_data_directory(&fx.data);
+        let db_path = fx.data.join("sessions.db");
+
+        assert_eq!(
+            manager
+                .rename(&fx.p1, &fx.sdk3, &SDK_OWNERS, "Original Name")
+                .await?,
+            Some("Original Name".to_string())
+        );
+
+        // BEFORE UPDATE RAISE(IGNORE) on an existing name row: UPDATE branch ignored.
+        {
+            let raw = tokio_rusqlite::rusqlite::Connection::open(&db_path)?;
+            raw.execute_batch(
+                "CREATE TRIGGER ignore_name_update BEFORE UPDATE ON collaboration_identities
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )?;
+            raw.close().map_err(|(_, e)| e)?;
+        }
+        assert!(
+            manager
+                .rename(&fx.p1, &fx.sdk3, &SDK_OWNERS, "Changed Name")
+                .await
+                .is_err()
+        );
+        {
+            let raw = tokio_rusqlite::rusqlite::Connection::open(&db_path)?;
+            raw.execute_batch("DROP TRIGGER ignore_name_update")?;
+            raw.close().map_err(|(_, e)| e)?;
+        }
+        assert_eq!(
+            manager
+                .get(&fx.p1, &fx.sdk3, &SDK_OWNERS)
+                .await?
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Original Name")
+        );
+
+        // BEFORE INSERT RAISE(IGNORE) on a session without an identity row.
+        {
+            let raw = tokio_rusqlite::rusqlite::Connection::open(&db_path)?;
+            raw.execute_batch(
+                "CREATE TRIGGER ignore_name_insert BEFORE INSERT ON collaboration_identities
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )?;
+            raw.close().map_err(|(_, e)| e)?;
+        }
+        assert!(
+            manager
+                .rename(&fx.p1, &fx.sdk2, &SDK_OWNERS, "Brand New")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .get(&fx.p1, &fx.sdk2, &SDK_OWNERS)
+                .await?
+                .unwrap()
+                .name,
+            None
+        );
+        {
+            let raw = tokio_rusqlite::rusqlite::Connection::open(&db_path)?;
+            raw.execute_batch("DROP TRIGGER ignore_name_insert")?;
+            raw.close().map_err(|(_, e)| e)?;
+        }
+
+        // After dropping triggers, normal renames commit again.
+        assert_eq!(
+            manager
+                .rename(&fx.p1, &fx.sdk3, &SDK_OWNERS, "Changed Name")
+                .await?,
+            Some("Changed Name".to_string())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unarchive_uniquifies_restored_name_atomically_and_rolls_back_on_failure() -> Result<()>
+    {
+        let fx = seed_store().await;
+        let manager = OfflineSessionManager::for_data_directory(&fx.data);
+        let db_path = fx.data.join("sessions.db");
+        let a = &fx.sdk3;
+        let b = &fx.sdk2;
+
+        assert_eq!(
+            manager
+                .rename(&fx.p1, a, &SDK_OWNERS, "Shared Name")
+                .await?,
+            Some("Shared Name".to_string())
+        );
+        assert_eq!(
+            manager.set_archived(&fx.p1, a, &SDK_OWNERS, true).await?,
+            Some(true)
+        );
+        assert_eq!(
+            manager
+                .rename(&fx.p1, b, &SDK_OWNERS, "Shared Name")
+                .await?,
+            Some("Shared Name".to_string())
+        );
+        assert_eq!(
+            manager.set_archived(&fx.p1, a, &SDK_OWNERS, false).await?,
+            Some(false)
+        );
+
+        let a_after = manager.get(&fx.p1, a, &SDK_OWNERS).await?.unwrap();
+        let b_after = manager.get(&fx.p1, b, &SDK_OWNERS).await?.unwrap();
+        assert!(!a_after.archived);
+        assert_eq!(a_after.name.as_deref(), Some("Shared Name 2"));
+        assert_eq!(b_after.name.as_deref(), Some("Shared Name"), "B unchanged");
+
+        // Failure path: B takes A's restored-name candidate while A is archived again,
+        // then a BEFORE UPDATE RAISE(IGNORE) blocks A's identity update on restore.
+        assert_eq!(
+            manager.set_archived(&fx.p1, a, &SDK_OWNERS, true).await?,
+            Some(true)
+        );
+        assert_eq!(
+            manager
+                .rename(&fx.p1, b, &SDK_OWNERS, "Shared Name 2")
+                .await?,
+            Some("Shared Name 2".to_string())
+        );
+        let logical_before = logical_dump(&db_path).await;
+        {
+            let raw = tokio_rusqlite::rusqlite::Connection::open(&db_path)?;
+            raw.execute_batch(
+                "CREATE TRIGGER block_restore_name BEFORE UPDATE ON collaboration_identities
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )?;
+            raw.close().map_err(|(_, e)| e)?;
+        }
+        assert!(
+            manager
+                .set_archived(&fx.p1, a, &SDK_OWNERS, false)
+                .await
+                .is_err()
+        );
+        let logical_after_failed = logical_dump(&db_path).await;
+        {
+            let raw = tokio_rusqlite::rusqlite::Connection::open(&db_path)?;
+            raw.execute_batch("DROP TRIGGER block_restore_name")?;
+            raw.close().map_err(|(_, e)| e)?;
+        }
+        assert_eq!(
+            logical_before, logical_after_failed,
+            "failed identity write rolled back SessionArchived event and archived flag too"
+        );
+        let a_still_archived = manager.get(&fx.p1, a, &SDK_OWNERS).await?.unwrap();
+        assert!(a_still_archived.archived);
+        assert_eq!(a_still_archived.name.as_deref(), Some("Shared Name 2"));
+        assert_eq!(
+            manager
+                .get(&fx.p1, b, &SDK_OWNERS)
+                .await?
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Shared Name 2")
+        );
+
+        // Retry without the trigger commits restore and next unique suffix atomically.
+        assert_eq!(
+            manager.set_archived(&fx.p1, a, &SDK_OWNERS, false).await?,
+            Some(false)
+        );
+        let a_restored = manager.get(&fx.p1, a, &SDK_OWNERS).await?.unwrap();
+        assert!(!a_restored.archived);
+        assert_eq!(a_restored.name.as_deref(), Some("Shared Name 2 2"));
+        assert_eq!(
+            manager
+                .get(&fx.p1, b, &SDK_OWNERS)
+                .await?
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Shared Name 2")
+        );
         Ok(())
     }
 }
