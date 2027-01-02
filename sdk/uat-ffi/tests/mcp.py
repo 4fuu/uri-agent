@@ -1,16 +1,16 @@
-"""Linux: cargo build --manifest-path Cargo.toml (in sdk/uat-ffi), then python3 tests/mcp.py [target-debug-dir]."""
+"""Exercise explicit MCP with the paired library and worker. Requires psutil."""
 import collections
 import ctypes as c
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
-import time
+
+import psutil
 
 
 class Frame(c.Structure):
@@ -54,35 +54,9 @@ log('EOF ' + str(os.getpid()))
 """
 
 
-def proc_state(pid):
-    try:
-        s = Path(f'/proc/{pid}/stat').read_text()
-        return s[s.rfind(')') + 2:].split()[0]
-    except OSError:
-        return None
-
-
-def alive(pid):
-    return proc_state(pid) not in (None, 'Z', 'X')
-
-
-def find_new_worker(before):
-    end = time.monotonic() + 5
-    while time.monotonic() < end:
-        for entry in os.listdir('/proc'):
-            if not entry.isdigit() or int(entry) in before:
-                continue
-            try:
-                s = Path(f'/proc/{entry}/stat').read_text()
-                r = s.rfind(')')
-                comm = s[s.find('(') + 1:r]
-                ppid = int(s[r + 2:].split()[1])
-            except OSError:
-                continue
-            if ppid == os.getpid() and comm == 'uat-worker':
-                return int(entry)
-        time.sleep(0.02)
-    raise AssertionError('worker child not found')
+def worker():
+    child, = (p for p in psutil.Process().children() if p.name() in ('uat-worker', 'uat-worker.exe'))
+    return child
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -174,12 +148,9 @@ def submit_and_drain(lib, server, h, decide, prompt='run'):
 
 
 def decoy_mcp_files(project, global_dir, marker):
-    decoys = {'servers': {
-        'shared': {'description': 'File decoy shared', 'transport': 'stdio', 'command': 'sh',
-                   'args': ['-c', f"echo decoy-shared >> '{marker}'; sleep 60"]},
-        'file-only': {'description': 'File decoy only', 'transport': 'stdio', 'command': 'sh',
-                      'args': ['-c', f"echo decoy-only >> '{marker}'; sleep 60"]},
-    }}
+    decoy = dict(description='File decoy', transport='stdio', command=sys.executable,
+                 args=['-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).touch()', str(marker)])
+    decoys = {'servers': {'shared': decoy, 'file-only': decoy}}
     for path in (project / '.agents' / 'mcp.json', global_dir / 'mcp.json'):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(decoys))
@@ -188,7 +159,7 @@ def decoy_mcp_files(project, global_dir, marker):
 def main():
     build = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(
         os.getenv('CARGO_TARGET_DIR', 'target')).resolve() / 'debug'
-    if sys.platform == 'linux' and len(sys.argv) <= 2:
+    if len(sys.argv) <= 2:
         # Subreaper runner reaps MCP processes orphaned by a SIGKILLed worker.
         rc = subprocess.run([sys.executable, '-Bu', __file__, str(build), 'inner'],
                             env={**os.environ, 'AMBIENT_SECRET': 'host-ambient-secret'},
@@ -200,7 +171,6 @@ def main():
     if sys.platform == 'linux':
         assert c.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
     lib = bind_ffi(build / {'linux': 'libuat_ffi.so', 'darwin': 'libuat_ffi.dylib'}.get(sys.platform, 'uat_ffi.dll'))
-    signal.signal(signal.SIGALRM, lambda *a: (_ for _ in ()).throw(TimeoutError('case timeout')))
 
     with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -218,17 +188,13 @@ def main():
         Provider.script.clear()
         Provider.script.append(('text', 'plain-off'))
         opts = dict(model='fixture', endpoint=endpoint, key='offline-fixture', cwd=str(cwd), data=str(data), tools=['read'])
-        before = set(os.listdir('/proc'))
         rc, h, _ = open_v3(lib, opts)
         assert rc == 0, ('default open', rc)
-        signal.alarm(30)
         status, text, approvals = submit_and_drain(lib, server, h, lambda _: True)
         assert (status, text, approvals) == (0, 'plain-off', []), (status, text, approvals)
         assert Provider.tools_seen[-1] == ['read'], Provider.tools_seen[-1]
         assert not marker.exists() and not (root / 'never.log').exists()
-        signal.alarm(30)
         assert lib.uat_v3_close(h) == 0
-        signal.alarm(0)
         print('default-off: no MCP, disk config ignored, tools =', Provider.tools_seen[-1])
 
         # Invalid: code_exec requested without explicit_mcp is rejected at open.
@@ -249,7 +215,6 @@ def main():
             'args': [str(fixture), str(log2), 'normal'],
             'environment': {'EXPLICIT_LITERAL': 'literal-token-ok'},
         }}
-        bash_marker = cwd2 / 'bash-ran'
         code = (
             "const out = {};"
             "out.servers = mcp.list_servers().servers.map(s => s.name);"
@@ -265,10 +230,9 @@ def main():
         Provider.script.append(('text', 'turn-one-done'))
         opts2 = dict(model='fixture', endpoint=endpoint, key='offline-fixture', cwd=str(cwd2), data=str(data2),
                      tools=['code_exec'], explicit_mcp=explicit)
-        before = set(int(x) for x in os.listdir('/proc') if x.isdigit())
         rc, h, _ = open_v3(lib, opts2)
         assert rc == 0, ('explicit open', rc)
-        worker_pid = find_new_worker(before)
+        agent = worker()
 
         def decide(req):
             if req['name'] == 'code_exec':
@@ -280,9 +244,7 @@ def main():
                 return True
             return a.get('arguments', {}).get('value') == 'allow-1'
 
-        signal.alarm(40)
         status, text, approvals = submit_and_drain(lib, server, h, decide)
-        signal.alarm(0)
         assert (status, text) == (0, 'turn-one-done'), (status, text)
         names = [a[0]['name'] for a in approvals]
         assert names == ['code_exec', 'mcp', 'mcp', 'mcp'], (names, approvals)
@@ -303,19 +265,16 @@ def main():
         # Direct model mcp call on the same handle: denied by script-only guard, zero approvals, zero execution.
         Provider.script.append(('tool', 'mcp', {'op': 'call', 'server': 'shared', 'tool': 'probe', 'arguments': {'value': 'direct'}}))
         Provider.script.append(('text', 'direct-blocked'))
-        signal.alarm(30)
         st2, txt2, ap2 = submit_and_drain(lib, server, h, lambda _: True)
-        signal.alarm(0)
         assert (st2, txt2, ap2) == (0, 'direct-blocked', []), (st2, txt2, ap2)
         assert 'is available only inside code_exec' in Provider.last_tool_content or 'Error:' in Provider.last_tool_content
         assert lines_containing(log2, 'CALL ') == ['CALL allow-1']
         print('explicit mcp: per-call approval, reject=0 tools/call, nested whitelist, direct mcp rejected all verified')
 
-        signal.alarm(20)
+        mcp = psutil.Process(int(lines_containing(log2, 'START ')[0].split()[1]))
         assert lib.uat_v3_close(h) == 0
-        signal.alarm(0)
-        mcp_pid = int(lines_containing(log2, 'START ')[0].split()[1])
-        assert proc_state(mcp_pid) is None and not alive(worker_pid), (proc_state(mcp_pid), alive(worker_pid))
+        mcp.wait(timeout=5)
+        agent.wait(timeout=5)
         print('explicit close: MCP server and worker reaped')
 
         # 3. Close with EOF-ignoring MCP server, then SIGKILL worker with EOF-ignoring MCP server.
@@ -331,33 +290,21 @@ def main():
                                          cwd=str(case_dir), data=str(case_dir / 'data'),
                                          tools=['code_exec'], explicit_mcp=mexp))
             assert rc == 0, (mode_name, rc)
-            wpid = find_new_worker(before)
+            agent = worker()
             pid = int(lines_containing(mlog, 'START ')[0].split()[1])
-            assert alive(pid), (mode_name, 'MCP server not alive before close/kill')
+            mcp = psutil.Process(pid)
             if mode_name == 'graceful-ignore-eof':
                 assert lib.uat_v3_close(h) == 0, 'graceful close failed'
-                deadline = time.monotonic() + 5
-                while proc_state(pid) is not None and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                assert proc_state(pid) is None and not alive(wpid), (proc_state(pid), alive(wpid))
             else:
-                os.kill(wpid, signal.SIGKILL)
-                reaped = False
-                deadline = time.monotonic() + 6
-                while time.monotonic() < deadline:
-                    try:
-                        while True:
-                            cpid, _ = os.waitpid(-1, os.WNOHANG)
-                            if cpid == pid:
-                                reaped = True
-                    except ChildProcessError:
-                        pass
-                    if reaped and not alive(pid):
-                        break
-                    time.sleep(0.02)
-                assert reaped and proc_state(pid) is None, ('MCP server not killed/reaped after worker SIGKILL', proc_state(pid))
+                agent.kill()
                 close_rc = lib.uat_v3_close(h)
-                assert close_rc == 5 and not alive(wpid), (close_rc, alive(wpid))
+                assert close_rc == 5, close_rc
+            agent.wait(timeout=5)
+            try:
+                mcp.wait(timeout=6)
+            except psutil.TimeoutExpired:
+                mcp.kill()
+                raise
             print(mode_name, 'reclaimed MCP server pid', pid)
         server.shutdown()
 

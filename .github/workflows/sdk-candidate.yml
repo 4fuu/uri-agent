@@ -166,6 +166,10 @@ jobs:
         timeout-minutes: 5
         run: python -Bu sdk/uat-ffi/tests/command_tree.py "$NATIVE_DIR"
 
+      - name: Verify explicit MCP approvals and server cleanup
+        timeout-minutes: 5
+        run: python -Bu sdk/uat-ffi/tests/mcp.py "$NATIVE_DIR"
+
       - name: Verify queue delivery, cancellation and recovery with the C client
         timeout-minutes: 5
         run: python -Bu sdk/uat-ffi/tests/task_queue.py "$NATIVE_DIR"

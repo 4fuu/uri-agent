@@ -51,7 +51,9 @@ Close sessions using the data directory first. `uat_v3_manage(request_json, &byt
 | `{"op":"list"}` | `sessions`, `has_more`, `next_after`. Each summary includes `id`, `name`, `archived` and `owner` (`uat-ffi/2`, `uat-ffi/3` or `uat-ffi/3/queue`). |
 | `{"op":"history","session_id":"..."}` | `events` in sequence order, `has_more`, `next_after`. Events include sensitive prompts and tool data. Do not execute replayed events. |
 | `{"op":"rename","session_id":"...","name":"Review"}` | `name` as stored, including a suffix for conflicts. |
-| `{"op":"archive","session_id":"..."}` or `{"op":"restore","session_id":"..."}` | `archived` after the change. Restore does not run pending work or repair interrupted turns. |
+| `{"op":"archive","session_id":"..."}` or `{"op":"restore","session_id":"..."}` | `archived` after the change. Restore adds a suffix to the restored name if it conflicts with an active session. It does not run pending work or repair interrupted turns. |
+
+The resolved project path must be valid UTF-8. A link to a directory whose name cannot be represented in UTF-8 fails with `FAILED`, even when the link name itself is valid UTF-8.
 
 Use exact IDs. For list and history, `limit` defaults to 50 (1 through 100). Pass the returned string `next_after` as `after` while `has_more` is true. Each call reads the current store. Restart pagination after changes. Free a successful result exactly once with `uat_v3_free(bytes,len)`. Invalid request syntax returns `INVALID`. An unavailable store, ownership conflict, inaccessible session or oversized record returns `FAILED`. After `UNKNOWN`, read back the state before retrying a mutation.
 
@@ -64,7 +66,7 @@ Optional fields:
 | Field | JSON value |
 | --- | --- |
 | `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch` and tools declared in `custom_tools`. `"code_exec"` is also allowed only when `explicit_mcp` is set. `mcp` itself is never selectable. |
-| `explicit_mcp` | Optional object mapping server names to MCP server config objects (same schema as UAT `mcp.json` server entries). Default omitted/null: MCP is disabled and no MCP server starts. When set, MCP uses only this map — global/project `mcp.json` and `extra_mcp` are never read or merged. Requires `code_exec` in `tools` to call MCP from scripts. |
+| `explicit_mcp` | Optional map from server names to UAT `mcp.json` server entries. Omit it or use null to disable MCP. Only this map supplies servers. Calling them requires `code_exec` in `tools`. |
 | `custom_tools` | Array of host tool declarations, default `[]`. Declaration alone never enables a tool. |
 | `system_prompt` | `{"mode":"inherit"}` (default), `{"mode":"append","content":"..."}` or `{"mode":"replace","content":"..."}`. The session freezes the prompt. |
 | `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai` |
@@ -90,7 +92,9 @@ The call status is separate from the frame status. Free each non-null buffer exa
 
 **Every selected tool requires authorization.** Only `APPROVAL` frames request permission; updates, model text and replay never authorize or invoke a tool. An accepted decision means permission was sent, not that execution succeeded. This is not a sandbox. Commands and file tools can reach anything accessible to the worker, including private storage. Isolate the worker and inspect arguments before approving. Treat event payloads, including tool output and provider errors, as sensitive.
 
-With `explicit_mcp`, server tools run through `code_exec` (`server.tool(...)` or `mcp.*` inside the script). Each nested `mcp` call sends its own `APPROVAL` frame with `{"name":"mcp","arguments":{"op":"call","server":"...","tool":"...","arguments":{...}}}`; deny (`allow=0`) prevents the server receiving `tools/call`. Nested non-`mcp` calls are allowed only for tool names in `tools`, and `mcp` calls only for servers in `explicit_mcp` (plus `mcp.list_servers`); out-of-whitelist calls are denied without an `APPROVAL` frame and without executing. Each session owns its MCP processes: `close`/`shutdown` closes and reaps that session's servers. On Linux, explicit stdio children also use parent-death signals so killing the worker does not leave them running.
+**Configure only trusted MCP servers.** Opening a session can start enabled servers and list their tools before any approval, even when `code_exec` is absent. Stdio servers run with the host user's filesystem permissions. A changed server map requires a new session.
+
+Server tools run through `code_exec` (`server.tool(...)` or `mcp.*` inside the script). Each eligible nested `mcp` call sends its own `APPROVAL` frame with `{"name":"mcp","arguments":{"op":"call","server":"...","tool":"...","arguments":{...}}}`. Denying it prevents the server receiving `tools/call`. The worker rejects unselected tools and unknown servers before approval. `mcp.list_servers` needs no server name. Closing the session stops its servers.
 
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 
