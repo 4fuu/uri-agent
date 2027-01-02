@@ -92,7 +92,8 @@ static void make_token(ShimSession* s, ShimSession* locked_unused) {
     }
 }
 
-static int emit_approval(uat_v3_frame* out, ShimSession* s, const char* json_text, int is_callback) {
+static int emit_approval_kind(uat_v3_frame* out, ShimSession* s, const char* json_text, uint32_t frame_kind) {
+    int is_callback = frame_kind == UAT_V3_CALLBACK;
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += 5;
@@ -116,7 +117,11 @@ static int emit_approval(uat_v3_frame* out, ShimSession* s, const char* json_tex
     s->pending_token = 1;
     s->pending_is_callback = is_callback;
     pthread_mutex_unlock(&s->m);
-    return send_json(out, is_callback ? UAT_V3_CALLBACK : UAT_V3_APPROVAL, json_text);
+    return send_json(out, frame_kind, json_text);
+}
+
+static int emit_approval(uat_v3_frame* out, ShimSession* s, const char* json_text, int is_callback) {
+    return emit_approval_kind(out, s, json_text, is_callback ? UAT_V3_CALLBACK : UAT_V3_APPROVAL);
 }
 
 static int wait_for_decision_or_cancel(uat_v3_frame* out, ShimSession* s, const char* ok_text, int timeout_sec) {
@@ -277,6 +282,52 @@ int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
             rc = emit_approval(out, s, "{\"name\":\"write\",\"arguments\":{\"path\":\"x.txt\",\"content\":\"v\"}}", 0);
         } else {
             rc = wait_for_decision_or_cancel(out, s, "final-after-decide", 5);
+        }
+    } else if (strcmp(sc, "hook-timeout-late") == 0) {
+        if (step == 0) {
+            rc = emit_approval_kind(out, s, "{\"hook\":\"before_input\",\"text_blocks\":1,\"image_blocks\":0}", UAT_V3_HOOK);
+        } else {
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_nsec += 300L * 1000000L;
+            if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec += 1; deadline.tv_nsec -= 1000000000L; }
+            pthread_mutex_lock(&s->m);
+            while (s->pending_token && !s->cancelled) {
+                if (pthread_cond_timedwait(&s->cv, &s->m, &deadline) != 0) break;
+            }
+            int cancelled = s->cancelled;
+            pthread_mutex_unlock(&s->m);
+            if (cancelled) {
+                rc = send_final_text(out, s, NULL);
+            } else {
+                pthread_mutex_lock(&s->m);
+                s->pending_token = 0; // timeout expires native token; late answers ignored
+                s->active = 0;
+                pthread_mutex_unlock(&s->m);
+                out->kind = UAT_V3_FINAL;
+                out->status = UAT_V3_HOOK_TIMEOUT;
+                out->bytes = NULL;
+                out->len = 0;
+                rc = UAT_V3_OK;
+            }
+        }
+    } else if (strcmp(sc, "budget-slow-flood") == 0) {
+        if (step < 3000) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"update\":\"transient\",\"event\":{\"kind\":\"assistant_text\",\"text\":\"flood-%d\"}}", step);
+            rc = send_json(out, UAT_V3_UPDATE, buf);
+        } else if (step == 3000) {
+            rc = send_json(out, UAT_V3_UPDATE, "{\"update\":\"budget\",\"usage\":{\"model_calls\":1,\"input_tokens\":10,\"output_tokens\":5,\"reasoning_tokens\":0,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"total_tokens\":15,\"cost_usd\":0.6,\"usage_reports\":1,\"unpriced_reports\":0,\"unreported_calls\":0},\"exceeded\":\"model_calls\"}");
+        } else {
+            pthread_mutex_lock(&s->m);
+            s->active = 0;
+            s->pending_token = 0;
+            pthread_mutex_unlock(&s->m);
+            out->kind = UAT_V3_FINAL;
+            out->status = UAT_V3_BUDGET_EXCEEDED;
+            out->bytes = NULL;
+            out->len = 0;
+            rc = UAT_V3_OK;
         }
     } else if (strcmp(sc, "unknown-next") == 0) {
         if (step == 0) {

@@ -113,7 +113,7 @@ const addon = existsSync(new URL('./uat.node', import.meta.url))
   ? './uat.node'
   : `./${process.platform}-${process.arch}/uat.node`;
 interface NativeV3Frame {
-  kind: 'update' | 'approval' | 'callback' | 'backpressure' | 'final';
+  kind: 'update' | 'approval' | 'callback' | 'hook' | 'backpressure' | 'final';
   inputId: number;
   data?: string;
   token?: Uint8Array;
@@ -341,6 +341,49 @@ export function defineCustomTool<A extends Record<string, unknown>>(definition: 
   return definition;
 }
 
+export interface BeforeInputHookEvent {
+  readonly hook: 'before_input';
+  readonly inputId: number;
+  readonly textBlocks: number;
+  readonly imageBlocks: number;
+}
+
+export interface BeforeModelHookEvent {
+  readonly hook: 'before_model';
+  readonly inputId: number;
+  readonly attempt: number;
+  readonly estimatedContext: number;
+}
+
+export interface LifecycleHookContext {
+  readonly inputId: number;
+  /** Aborts on input cancel, close, hook timeout or turn settlement. */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Lifecycle hook callback. Only a resolved literal `true` permits proceeding;
+ * missing callback, false/non-true values, throws and rejections deny or leave
+ * native timeout semantics to produce HOOK_TIMEOUT when expired. Hooks never
+ * authorize tools and tool `approve` never answers hooks.
+ */
+export type BeforeInputHook = (
+  event: BeforeInputHookEvent,
+  context: LifecycleHookContext,
+) => boolean | PromiseLike<boolean>;
+
+export type BeforeModelHook = (
+  event: BeforeModelHookEvent,
+  context: LifecycleHookContext,
+) => boolean | PromiseLike<boolean>;
+
+export interface LifecycleHooksOptions {
+  beforeInput?: BeforeInputHook;
+  beforeModel?: BeforeModelHook;
+  /** Integer 1..600000 ms, default 30000. */
+  timeoutMs?: number;
+}
+
 export interface AgentSessionOptions {
   model: string;
   endpoint: string;
@@ -367,6 +410,53 @@ export interface AgentSessionOptions {
   approve?: ToolApprover;
   /** Observes every stream event for this session. Listener exceptions are isolated. */
   onEvent?: (event: AgentEvent) => void;
+  /**
+   * Optional lifecycle gates for THIS open handle only. Resume/reopen never inherits
+   * or replays hook decisions: pass `hooks` explicitly on every open that wants gates.
+   */
+  hooks?: LifecycleHooksOptions;
+}
+
+export type TaskBudgetPricing =
+  | 'auto'
+  | 'unknown'
+  | {
+      readonly input: number;
+      readonly output: number;
+      readonly cache_read: number;
+      readonly cache_write: number;
+    };
+
+export interface TaskBudgetOptions {
+  /** Safe integer >= 0; 0 blocks the first model request. */
+  maxModelCalls?: number;
+  /** Safe integer >= 0. */
+  maxTokens?: number;
+  /** Finite number >= 0 (USD). */
+  maxCostUsd?: number;
+  /** Default 'auto'; 'unknown' forces unknown pricing; explicit object supplies all four finite nonneg rates per 1M tokens. */
+  pricing?: TaskBudgetPricing;
+}
+
+export type BudgetExceededReason = 'model_calls' | 'tokens' | 'cost' | 'unknown_price' | (string & {});
+
+export interface TaskBudgetUsage {
+  readonly model_calls: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly reasoning_tokens: number;
+  readonly cache_read_tokens: number;
+  readonly cache_write_tokens: number;
+  readonly total_tokens: number;
+  readonly cost_usd: number;
+  readonly usage_reports: number;
+  readonly unpriced_reports: number;
+  readonly unreported_calls: number;
+}
+
+export interface TaskBudgetReport {
+  readonly usage: TaskBudgetUsage;
+  readonly exceeded: BudgetExceededReason | null;
 }
 
 export interface AgentRunOptions {
@@ -382,6 +472,12 @@ export interface AgentRunOptions {
    * JSON/schema mismatches finish with `'invalid_output'`. Never auto-retried.
    */
   outputSchema?: Record<string, unknown> | null;
+  /**
+   * Per-task budget limits and pricing. Omit or null restores unlimited auto-pricing.
+   * Invalid limits/rates (including NaN, Infinity, negative or non-safe-integer call/token
+   * limits) return status `'invalid'` on submit without being stringified to null.
+   */
+  budget?: TaskBudgetOptions | null;
 }
 
 export interface PersistedAgentUpdate {
@@ -399,7 +495,13 @@ export interface GapAgentUpdate {
   readonly after: number;
 }
 
-export type AgentStreamUpdate = PersistedAgentUpdate | TransientAgentUpdate | GapAgentUpdate;
+export interface BudgetAgentUpdate {
+  readonly update: 'budget';
+  readonly usage: TaskBudgetUsage;
+  readonly exceeded: BudgetExceededReason | null;
+}
+
+export type AgentStreamUpdate = PersistedAgentUpdate | TransientAgentUpdate | GapAgentUpdate | BudgetAgentUpdate;
 
 export type AgentEvent =
   | { readonly type: 'update'; readonly inputId: number; readonly update: AgentStreamUpdate }
@@ -408,9 +510,9 @@ export type AgentEvent =
   | { readonly type: 'final'; readonly inputId: number; readonly result: AgentTurnResult };
 
 export type AgentTurnResult =
-  | { id: number | null; status: 'completed'; text: string; value: unknown }
-  | { id: number | null; status: 'completed'; text: string }
-  | { id: number | null; status: 'invalid_output' | 'invalid_schema' | 'cancelled' | 'busy' | 'invalid' | 'unknown' | 'failed' | 'close_failed' };
+  | { id: number | null; status: 'completed'; text: string; value: unknown; budget?: TaskBudgetReport }
+  | { id: number | null; status: 'completed'; text: string; budget?: TaskBudgetReport }
+  | { id: number | null; status: 'budget_exceeded' | 'hook_denied' | 'hook_timeout' | 'invalid_output' | 'invalid_schema' | 'cancelled' | 'busy' | 'invalid' | 'unknown' | 'failed' | 'close_failed'; budget?: TaskBudgetReport };
 
 export type AgentSubmission =
   | {
@@ -448,6 +550,8 @@ export interface AgentTurnOptions extends AgentSessionOptions {
   signal?: AbortSignal;
   /** Per-task structured output schema; omit or null for plain text. */
   outputSchema?: Record<string, unknown> | null;
+  /** Per-task budget limits and pricing; omit or null for unlimited auto pricing. */
+  budget?: TaskBudgetOptions | null;
 }
 
 const AGENT_TOOLS: readonly string[] = ['read', 'write', 'edit', 'bash', 'grep', 'apply_patch'];
@@ -503,7 +607,80 @@ function checkAgentSignal(value: unknown): AbortSignal | undefined {
   return value as AbortSignal;
 }
 
-function buildInputJson(input: AgentInput, outputSchema?: Record<string, unknown> | null): string {
+function pickBudgetField(obj: Record<string, unknown>, camel: string, snake: string): { ok: boolean; value?: unknown } {
+  const hasCamel = Object.hasOwn(obj, camel) && obj[camel] !== undefined;
+  const hasSnake = Object.hasOwn(obj, snake) && obj[snake] !== undefined;
+  if (hasCamel && hasSnake) return { ok: false };
+  if (hasCamel) return { ok: true, value: obj[camel] };
+  if (hasSnake) return { ok: true, value: obj[snake] };
+  return { ok: true, value: undefined };
+}
+
+/**
+ * Validates budget into fresh JSON-safe primitives so NaN/Infinity/null never turn
+ * into JSON `null` (which native serde Option<u64>/f64 would treat as "no limit").
+ */
+function serializeTaskBudget(budget: unknown): { ok: true; value?: Record<string, unknown> } | { ok: false } {
+  if (budget === undefined || budget === null) return { ok: true, value: undefined };
+  if (!isPlainRecord(budget)) return { ok: false };
+
+  const allowed = new Set([
+    'maxModelCalls', 'max_model_calls', 'maxTokens', 'max_tokens',
+    'maxCostUsd', 'max_cost_usd', 'pricing',
+  ]);
+  for (const key of Object.keys(budget)) {
+    if (!allowed.has(key)) return { ok: false };
+  }
+
+  const out: Record<string, unknown> = {};
+  const safeInt = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  const nonnegFinite = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
+  const calls = pickBudgetField(budget, 'maxModelCalls', 'max_model_calls');
+  if (!calls.ok) return { ok: false };
+  if (calls.value !== undefined) {
+    if (!safeInt(calls.value)) return { ok: false };
+    out.max_model_calls = calls.value;
+  }
+
+  const tokens = pickBudgetField(budget, 'maxTokens', 'max_tokens');
+  if (!tokens.ok) return { ok: false };
+  if (tokens.value !== undefined) {
+    if (!safeInt(tokens.value)) return { ok: false };
+    out.max_tokens = tokens.value;
+  }
+
+  const cost = pickBudgetField(budget, 'maxCostUsd', 'max_cost_usd');
+  if (!cost.ok) return { ok: false };
+  if (cost.value !== undefined) {
+    if (!nonnegFinite(cost.value)) return { ok: false };
+    out.max_cost_usd = cost.value;
+  }
+
+  if (budget.pricing !== undefined) {
+    if (budget.pricing === 'auto' || budget.pricing === 'unknown') {
+      out.pricing = budget.pricing;
+    } else if (isPlainRecord(budget.pricing)) {
+      const pAllowed = new Set(['input', 'output', 'cache_read', 'cacheRead', 'cache_write', 'cacheWrite']);
+      for (const key of Object.keys(budget.pricing)) {
+        if (!pAllowed.has(key)) return { ok: false };
+      }
+      const cr = pickBudgetField(budget.pricing, 'cacheRead', 'cache_read');
+      const cw = pickBudgetField(budget.pricing, 'cacheWrite', 'cache_write');
+      if (!cr.ok || !cw.ok) return { ok: false };
+      const { input, output } = budget.pricing;
+      if (!nonnegFinite(input) || !nonnegFinite(output) || !nonnegFinite(cr.value) || !nonnegFinite(cw.value)) {
+        return { ok: false };
+      }
+      out.pricing = { input, output, cache_read: cr.value, cache_write: cw.value };
+    } else {
+      return { ok: false };
+    }
+  }
+  return { ok: true, value: out };
+}
+
+function buildInputJson(input: AgentInput, outputSchema?: Record<string, unknown> | null, budgetJson?: Record<string, unknown>): string {
   let rawBlocks: readonly AgentContentBlock[];
   if (typeof input === 'string') {
     rawBlocks = [{ type: 'text', text: input }];
@@ -530,6 +707,7 @@ function buildInputJson(input: AgentInput, outputSchema?: Record<string, unknown
   });
   const payload: Record<string, unknown> = { content };
   if (outputSchema !== undefined && outputSchema !== null) payload.output_schema = outputSchema;
+  if (budgetJson !== undefined) payload.budget = budgetJson;
   return JSON.stringify(payload);
 }
 
@@ -659,6 +837,25 @@ function serializeAgentOptions(options: AgentSessionOptions, customPlan: CustomT
     if (typeof options.imageInput !== 'boolean') throw new TypeError('imageInput must be a boolean');
     json.image_input = options.imageInput;
   }
+  if (options.hooks !== undefined) {
+    if (options.hooks === null || typeof options.hooks !== 'object' || Array.isArray(options.hooks)) {
+      throw new TypeError('Expected hooks options object');
+    }
+    const hooksOpt = options.hooks as LifecycleHooksOptions;
+    const beforeInput = hooksOpt.beforeInput;
+    const beforeModel = hooksOpt.beforeModel;
+    const timeoutMs = hooksOpt.timeoutMs;
+    if (beforeInput !== undefined && typeof beforeInput !== 'function') throw new TypeError('hooks.beforeInput must be a function');
+    if (beforeModel !== undefined && typeof beforeModel !== 'function') throw new TypeError('hooks.beforeModel must be a function');
+    if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000)) {
+      throw new TypeError('hooks.timeoutMs must be an integer from 1 through 600000');
+    }
+    json.hooks = {
+      before_input: beforeInput !== undefined,
+      before_model: beforeModel !== undefined,
+      timeout_ms: timeoutMs ?? 30000,
+    };
+  }
   if (options.approve !== undefined && typeof options.approve !== 'function') {
     throw new TypeError('approve must be a function');
   }
@@ -680,6 +877,13 @@ interface PendingCallbackEntry {
   controller: AbortController;
 }
 
+interface PendingHookEntry {
+  inputId: number;
+  state: 'pending' | 'void' | 'sent';
+  controller: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 interface V3TurnRecord {
   deferred: PromiseWithResolvers<AgentTurnResult>;
   settled: boolean;
@@ -691,6 +895,7 @@ interface V3TurnRecord {
   cleanupSignal: (() => void) | undefined;
   lastPersistedSeq: number;
   structured: boolean;
+  budgetReport: TaskBudgetReport | undefined;
 }
 
 function normalizeHostResultJson(value: unknown, imageInputEnabled: boolean): string {
@@ -748,6 +953,9 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
   const sessionApprove = options.approve;
   const sessionOnEvent = options.onEvent;
   const imageInputEnabled = options.imageInput === true;
+  const beforeInputHook = options.hooks?.beforeInput;
+  const beforeModelHook = options.hooks?.beforeModel;
+  const hookTimeoutMs = options.hooks?.timeoutMs ?? 30000;
 
   // Native holds onFrame strongly until env teardown. Route through a WeakRef and a
   // WeakMap ephemeron so an unreferenced session wrapper stays collectable and its
@@ -762,6 +970,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
     const turns = new Map<number, V3TurnRecord>();
     const pendingApprovals = new Set<PendingApprovalEntry>();
     const pendingCallbacks = new Set<PendingCallbackEntry>();
+    const pendingHooks = new Set<PendingHookEntry>();
     const cancelledInputs = new Set<number>();
     let closedFlag = false;
     let sessionPoisoned = false;
@@ -787,6 +996,27 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       }
     };
 
+    const disposeHookEntry = (entry: PendingHookEntry) => {
+      entry.state = 'void';
+      pendingHooks.delete(entry);
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+      try { entry.controller.abort(); } catch {}
+    };
+
+    const invalidateHooksFor = (inputId: number) => {
+      for (const entry of [...pendingHooks]) {
+        if (entry.inputId === inputId && entry.state === 'pending') disposeHookEntry(entry);
+      }
+    };
+
+    const invalidateAllHooks = () => {
+      for (const entry of [...pendingHooks]) disposeHookEntry(entry);
+      pendingHooks.clear();
+    };
+
     const invalidateAllApprovals = () => {
       for (const entry of [...pendingApprovals]) {
         if (entry.state === 'pending') entry.state = 'void';
@@ -809,6 +1039,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       record.settled = true;
       invalidateApprovalsFor(inputId);
       invalidateCallbacksFor(inputId);
+      invalidateHooksFor(inputId);
       if (record.cleanupSignal !== undefined) {
         try { record.cleanupSignal(); } catch {}
         record.cleanupSignal = undefined;
@@ -934,6 +1165,81 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       }).catch(() => {});
     };
 
+    const startHook = (inputId: number, token: Uint8Array, data: string | undefined, turn: V3TurnRecord) => {
+      let parsed: unknown;
+      try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+
+      const sendDenyNow = () => {
+        if (!closedFlag && !cancelledInputs.has(inputId)) {
+          try { handle.decide(inputId, token, false); } catch {}
+        }
+      };
+
+      if (!isPlainRecord(parsed) || closedFlag || turn.settled || cancelledInputs.has(inputId)) return;
+
+      let hookEvent: BeforeInputHookEvent | BeforeModelHookEvent | undefined;
+      let hookFn: BeforeInputHook | BeforeModelHook | undefined;
+      if (parsed.hook === 'before_input' &&
+          Number.isSafeInteger(parsed.text_blocks) && (parsed.text_blocks as number) >= 0 &&
+          Number.isSafeInteger(parsed.image_blocks) && (parsed.image_blocks as number) >= 0) {
+        hookEvent = Object.freeze({
+          hook: 'before_input', inputId,
+          textBlocks: parsed.text_blocks as number,
+          imageBlocks: parsed.image_blocks as number,
+        });
+        hookFn = beforeInputHook;
+      } else if (parsed.hook === 'before_model' &&
+                 Number.isSafeInteger(parsed.attempt) && (parsed.attempt as number) >= 1 &&
+                 Number.isSafeInteger(parsed.estimated_context) && (parsed.estimated_context as number) >= 0) {
+        hookEvent = Object.freeze({
+          hook: 'before_model', inputId,
+          attempt: parsed.attempt as number,
+          estimatedContext: parsed.estimated_context as number,
+        });
+        hookFn = beforeModelHook;
+      }
+
+      // Missing handler for the hook kind or malformed payload -> never permit (deny).
+      if (hookEvent === undefined || hookFn === undefined) {
+        sendDenyNow();
+        return;
+      }
+
+      const entry: PendingHookEntry = { inputId, state: 'pending', controller: new AbortController() };
+      pendingHooks.add(entry);
+      const context: LifecycleHookContext = Object.freeze({ inputId, signal: entry.controller.signal });
+      entry.timer = setTimeout(() => disposeHookEntry(entry), hookTimeoutMs);
+      (entry.timer as { unref?: () => void }).unref?.();
+
+      const runHookCallback = (): boolean | PromiseLike<boolean> =>
+        hookEvent!.hook === 'before_input'
+          ? (hookFn as BeforeInputHook)(hookEvent as BeforeInputHookEvent, context)
+          : (hookFn as BeforeModelHook)(hookEvent as BeforeModelHookEvent, context);
+
+      const decision = Promise.resolve()
+        .then(() => {
+          if (entry.state !== 'pending' || closedFlag || cancelledInputs.has(inputId)) return false;
+          return runHookCallback();
+        })
+        .then(value => value === true, () => false);
+
+      void decision.then(allow => {
+        if (entry.timer !== undefined) {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        }
+        pendingHooks.delete(entry);
+        if (entry.state !== 'pending' || closedFlag || cancelledInputs.has(inputId)) return;
+        entry.state = 'sent';
+        let rc = 5;
+        try { rc = handle.decide(inputId, token, allow); } catch { rc = 5; }
+        if (rc === 5) sessionPoisoned = true;
+      }, () => {
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        pendingHooks.delete(entry);
+      }).catch(() => {});
+    };
+
     const handleFrame = (frame: NativeV3Frame) => {
       try {
         const turn = turns.get(frame.inputId);
@@ -955,6 +1261,12 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
             result = { id: frame.inputId, status: 'invalid_output' };
           } else if (st === 7) {
             result = { id: frame.inputId, status: 'invalid_schema' };
+          } else if (st === 8) {
+            result = { id: frame.inputId, status: 'budget_exceeded' };
+          } else if (st === 9) {
+            result = { id: frame.inputId, status: 'hook_denied' };
+          } else if (st === 10) {
+            result = { id: frame.inputId, status: 'hook_timeout' };
           } else if (st === 3) {
             result = { id: frame.inputId, status: 'cancelled' };
           } else if (st === 2) {
@@ -966,14 +1278,15 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
             sessionPoisoned = true;
           }
           if (turn !== undefined) {
+            const finalResult = turn.budgetReport !== undefined ? { ...result, budget: turn.budgetReport } : result;
             // Each consumer gets its own deeply frozen result copy; never share `result` with observers.
-            const resultView = (): AgentTurnResult => deepFreeze('value' in result
-              ? { ...result, value: JSON.parse(JSON.stringify(result.value)) }
-              : { ...result });
+            const resultView = (): AgentTurnResult => deepFreeze('value' in finalResult
+              ? { ...finalResult, value: JSON.parse(JSON.stringify(finalResult.value)) }
+              : { ...finalResult });
             if (turn.streamPush !== undefined) turn.streamPush({ type: 'final', inputId: frame.inputId, result: resultView() });
             emitIsolated(sessionOnEvent, { type: 'final', inputId: frame.inputId, result: resultView() });
             emitIsolated(turn.onEvent, { type: 'final', inputId: frame.inputId, result: resultView() });
-            settleTurn(frame.inputId, result);
+            settleTurn(frame.inputId, finalResult);
           }
           return;
         }
@@ -1006,6 +1319,12 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
           if (update.update === 'persisted' && isPlainRecord(update.event) && typeof update.event.sequence === 'number') {
             turn.lastPersistedSeq = update.event.sequence;
           }
+          if (update.update === 'budget' && isPlainRecord(update.usage)) {
+            turn.budgetReport = Object.freeze({
+              usage: update.usage as unknown as TaskBudgetUsage,
+              exceeded: (typeof update.exceeded === 'string' ? update.exceeded : null) as BudgetExceededReason | null,
+            });
+          }
           const sizeHint = typeof frame.data === 'string' ? frame.data.length : 256;
           if (turn.streamPush !== undefined) turn.streamPush({ type: 'update', inputId: frame.inputId, update }, sizeHint);
           emitIsolated(sessionOnEvent, { type: 'update', inputId: frame.inputId, update });
@@ -1017,6 +1336,8 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
           startApproval(frame.inputId, frame.token ?? new Uint8Array(32), frame.data, turn);
         } else if (frame.kind === 'callback') {
           startCallback(frame.inputId, frame.token ?? new Uint8Array(32), frame.data, turn);
+        } else if (frame.kind === 'hook') {
+          startHook(frame.inputId, frame.token ?? new Uint8Array(32), frame.data, turn);
         }
       } catch {
         sessionPoisoned = true;
@@ -1025,7 +1346,8 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
     };
 
     const submit = (input: AgentInput, runOptions?: AgentRunOptions): AgentSubmission => {
-      const inputJson = buildInputJson(input, runOptions?.outputSchema);
+      const budgetSer = serializeTaskBudget(runOptions?.budget);
+      const inputJson = budgetSer.ok ? buildInputJson(input, runOptions?.outputSchema, budgetSer.value) : '';
       let signal: AbortSignal | undefined;
       if (runOptions !== undefined) {
         if (runOptions === null || typeof runOptions !== 'object') throw new TypeError('Expected run options');
@@ -1039,6 +1361,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       }
 
       if (closedFlag) return { status: 'invalid' };
+      if (!budgetSer.ok) return { status: 'invalid' };
       if (sessionPoisoned) return { status: 'unknown' };
       if (signal?.aborted) return { status: 'cancelled' };
 
@@ -1066,6 +1389,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         cleanupSignal: undefined,
         lastPersistedSeq: 0,
         structured: runOptions?.outputSchema !== undefined && runOptions.outputSchema !== null,
+        budgetReport: undefined,
       };
       turns.set(id, record);
 
@@ -1073,6 +1397,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         cancelledInputs.add(id);
         invalidateApprovalsFor(id);
         invalidateCallbacksFor(id);
+        invalidateHooksFor(id);
         try { handle.cancel(id); } catch {}
       };
 
@@ -1148,7 +1473,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       if (record !== undefined) {
         record.streamPush = (event, sizeHint = 256) => {
           if (finished) return;
-          if (event.type !== 'update') {
+          if (event.type !== 'update' || event.update.update === 'budget') {
             queue.push({ event, tag: 'control', bytes: sizeHint });
             notify();
             return;
@@ -1224,6 +1549,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         closedFlag = true;
         invalidateAllApprovals();
         invalidateAllCallbacks();
+        invalidateAllHooks();
         if (closeAttempt) {
           if (!closeDelivered) {
             const status = handle.closeStatus();
@@ -1273,10 +1599,10 @@ export async function startAgentTurn(options: AgentTurnOptions): Promise<AgentTu
   const signal = checkAgentSignal(options.signal);
 
   if (signal?.aborted) return { id: null, status: 'cancelled' };
-  const { input: _input, prompt: _prompt, signal: _signal, approve: _approve, onEvent: _onEvent, outputSchema: _os, ...sessionOptions } = options;
+  const { input: _input, prompt: _prompt, signal: _signal, approve: _approve, onEvent: _onEvent, outputSchema: _os, budget: _b, ...sessionOptions } = options;
   const session = await openAgentSession(sessionOptions);
   try {
-    const result = await session.run(input, { signal, approve: options.approve, onEvent: options.onEvent, outputSchema: options.outputSchema });
+    const result = await session.run(input, { signal, approve: options.approve, onEvent: options.onEvent, outputSchema: options.outputSchema, budget: options.budget });
     const closed = await session.close();
     if (result.status === 'completed' && closed.status !== 'closed') {
       return { id: result.id, status: 'close_failed' };

@@ -8,6 +8,7 @@
 #include <new>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #ifdef __linux__
 #include <pthread.h>
 #endif
@@ -803,6 +804,12 @@ const char* V3SubmitStatusName(int32_t status) {
     }
 }
 
+bool IsBudgetReportBytes(const uint8_t* bytes, size_t len) {
+    if (bytes == nullptr || len == 0) return false;
+    // Worker emits compact serde_json with "update":"budget"; budgets never drop reports.
+    return std::string_view(reinterpret_cast<const char*>(bytes), len).find("\"update\":\"budget\"") != std::string_view::npos;
+}
+
 V3StreamItem* MakeV3FrameItem(std::shared_ptr<V3Core>& core, const uat_v3_frame& frame) noexcept {
     V3StreamItem* item = nullptr;
     try {
@@ -811,13 +818,13 @@ V3StreamItem* MakeV3FrameItem(std::shared_ptr<V3Core>& core, const uat_v3_frame&
         item->input_id = frame.input_id;
         item->kind = frame.kind;
         item->status = frame.status;
-        if (frame.kind == UAT_V3_APPROVAL || frame.kind == UAT_V3_CALLBACK) {
+        if (frame.kind == UAT_V3_APPROVAL || frame.kind == UAT_V3_CALLBACK || frame.kind == UAT_V3_HOOK) {
             std::memcpy(item->token, frame.token, 32);
         }
         if (frame.bytes != nullptr && frame.len > 0) {
             item->payload.assign(reinterpret_cast<const char*>(frame.bytes), frame.len);
         }
-        if (frame.kind == UAT_V3_UPDATE) {
+        if (frame.kind == UAT_V3_UPDATE && !IsBudgetReportBytes(frame.bytes, frame.len)) {
             item->byte_size = item->payload.size();
             item->counted_update = true;
             core->queued_update_bytes.fetch_add(item->byte_size, std::memory_order_relaxed);
@@ -856,12 +863,13 @@ void V3StreamCallJs(napi_env env, napi_value, void*, void* data) {
         Napi::Object obj = Napi::Object::New(env);
         const char* kind = item->kind == UAT_V3_UPDATE ? "update"
                          : (item->kind == UAT_V3_APPROVAL ? "approval"
-                         : (item->kind == UAT_V3_CALLBACK ? "callback" : "final"));
+                         : (item->kind == UAT_V3_CALLBACK ? "callback"
+                         : (item->kind == UAT_V3_HOOK ? "hook" : "final")));
         obj.Set("kind", Napi::String::New(env, kind));
         obj.Set("inputId", Napi::Number::New(env, static_cast<double>(item->input_id)));
         if (item->kind == UAT_V3_UPDATE) {
             obj.Set("data", Napi::String::New(env, item->payload.data(), item->payload.size()));
-        } else if (item->kind == UAT_V3_APPROVAL || item->kind == UAT_V3_CALLBACK) {
+        } else if (item->kind == UAT_V3_APPROVAL || item->kind == UAT_V3_CALLBACK || item->kind == UAT_V3_HOOK) {
             Napi::Uint8Array token = Napi::Uint8Array::New(env, 32);
             std::memcpy(token.Data(), item->token, 32);
             obj.Set("token", token);
@@ -986,8 +994,9 @@ void RunV3Reader(V3ReaderArgs* raw_args) {
         }
 
         if (rc == UAT_V3_OK && !closing_now &&
-            (frame.kind == UAT_V3_UPDATE || frame.kind == UAT_V3_APPROVAL || frame.kind == UAT_V3_CALLBACK)) {
-            if (frame.kind == UAT_V3_UPDATE) {
+            (frame.kind == UAT_V3_UPDATE || frame.kind == UAT_V3_APPROVAL ||
+             frame.kind == UAT_V3_CALLBACK || frame.kind == UAT_V3_HOOK)) {
+            if (frame.kind == UAT_V3_UPDATE && !IsBudgetReportBytes(frame.bytes, frame.len)) {
                 const long queued = core->queued_updates.load(std::memory_order_relaxed);
                 const size_t bytes = core->queued_update_bytes.load(std::memory_order_relaxed);
                 if (queued >= V3_MAX_QUEUED_UPDATES || bytes + frame.len > V3_MAX_QUEUED_UPDATE_BYTES) {

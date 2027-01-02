@@ -98,7 +98,14 @@ updates coalesce into `gap`; approvals, callbacks and `final` are never dropped)
 `outputSchema` (omit or `null` for text) returns `{ status: 'completed', text, value }`
 on validated success, or `'invalid_schema'` (`FINAL.status` 7, no model call) /
 `'invalid_output'` (`FINAL.status` 6) as non-call, non-poisoning final statuses
-that are never auto-retried. Cancel via
+that are never auto-retried. Per-task `budget` (`maxModelCalls`/`maxTokens` safe integers >= 0,
+finite nonneg `maxCostUsd`/`pricing` rates, `'auto'|'unknown'` or explicit four rates;
+omit/`null` restores unlimited auto-pricing) exposes `result.budget` (plus `update:'budget'`
+event) and independent `budget_exceeded` (`FINAL.status` 8) status, all preserved under
+slow reads and never auto-retried. Opt-in `hooks: { beforeInput, beforeModel, timeoutMs }`
+registers independent async gates per open handle (explicit `true` only; never mixed with
+`approve`), yielding `hook_denied` (9) or `hook_timeout` (10) on `FINAL.status`, `cancelled` (3)
+on cancel, and requiring explicit `hooks` on reopen. Cancel via
 `submission.cancel()` or `AbortSignal` (scoped to that input ID); an `'unknown'`
 turn poisons the session — close and reconcile history, never auto-retry.
 `dist/index.d.ts` and the source `README.md` on GitHub describe all v3 types.
