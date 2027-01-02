@@ -1235,12 +1235,12 @@ impl ModelTool for ContextTool {
             ContextOperation::Status => {
                 let _: EmptyArguments = serde_json::from_value(arguments.clone())
                     .context("invalid context.status arguments")?;
-                context::status_tool(&self.state).await?
+                context::status_tool(&self.state).await?.to_string()
             }
             ContextOperation::Windows => {
                 let _: EmptyArguments = serde_json::from_value(arguments.clone())
                     .context("invalid context.windows arguments")?;
-                context::windows_tool(&self.state).await?
+                context::windows_tool(&self.state).await?.to_string()
             }
             ContextOperation::Users => {
                 let args: ContextUsersArguments = serde_json::from_value(arguments.clone())

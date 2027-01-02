@@ -622,6 +622,19 @@ impl AgentRuntime {
         self.measured_history(&system, &tools).await;
     }
 
+    /// Measure the next request without invoking the model or draining pending inputs.
+    pub async fn context_status(&self) -> Result<Value> {
+        let system = self.system_prompt().await?;
+        self.measured_history(&system, &self.model_tools.definitions())
+            .await;
+        crate::builtins::context::status_tool(&self.context_state).await
+    }
+
+    /// Return the durable record ranges of this session's context windows.
+    pub async fn context_windows(&self) -> Result<Value> {
+        crate::builtins::context::windows_tool(&self.context_state).await
+    }
+
     pub async fn set_rollover_settings(&self, settings: context_meter::RolloverSettings) {
         self.context_state.set_rollover_enabled(settings.enabled);
         *self.rollover_settings.write().await = settings;

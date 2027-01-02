@@ -838,7 +838,7 @@ fn search_arguments(
     Value::Object(arguments)
 }
 
-pub(crate) async fn status_tool(state: &ContextState) -> Result<String> {
+pub(crate) async fn status_tool(state: &ContextState) -> Result<Value> {
     let usage = *state
         .inner
         .usage
@@ -866,11 +866,10 @@ pub(crate) async fn status_tool(state: &ContextState) -> Result<String> {
             "warning_budget": budget.warning,
         },
         "next_call": context_call("windows", json!({})),
-    })
-    .to_string())
+    }))
 }
 
-pub(crate) async fn windows_tool(state: &ContextState) -> Result<String> {
+pub(crate) async fn windows_tool(state: &ContextState) -> Result<Value> {
     let events = state.events().await?;
     let records = conversation_records(&events, &RecordTypes::all());
     let current = state.inner.session.context_window_id().await;
@@ -891,7 +890,7 @@ pub(crate) async fn windows_tool(state: &ContextState) -> Result<String> {
             })
         })
         .collect::<Vec<_>>();
-    Ok(json!({"windows": windows, "current_window": current}).to_string())
+    Ok(json!({"windows": windows, "current_window": current}))
 }
 
 pub(crate) async fn users_tool(
@@ -1540,7 +1539,7 @@ mod tests {
             .await
             .unwrap();
 
-        let windows: Value = serde_json::from_str(&windows_tool(&state).await.unwrap()).unwrap();
+        let windows = windows_tool(&state).await.unwrap();
         assert_eq!(windows["windows"].as_array().unwrap().len(), 2);
         assert_eq!(windows["current_window"], 2);
 

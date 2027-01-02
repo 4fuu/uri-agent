@@ -128,6 +128,10 @@ Send these UTF-8 JSON objects to `uat_v3_command`. Waits never consume a task re
 | `{"op":"list","after_input_id":"41","limit":50}` | `{"tasks":[...],"next_after":"42","has_more":true}` in increasing input ID order. Cursor is exclusive. Omit it for the first page. Limit defaults to 50, range 1 through 100. Pages may shrink to fit the frame. `has_more:true` always advances `next_after`. If the first record cannot fit, `RESULT.status=FAILED` without bytes. |
 | `{"op":"cancel","op_id":"3"}` or `{"op":"cancel","input_id":"42"}` | `{"input_id":"42","absorbed_by":null}`. Before admission the input ID is null. An absorbed steer reports its main ID without cancelling it. Observe `FINAL` or query the ledger for the actual outcome. |
 | `{"op":"reconcile"}` | `{"reconciled":true}` on a reconciliation handle. Inspect the ledger again to see the affected tasks. |
+| `{"op":"context_status"}` | `window_id`, model capacity `context_window`, current `tokens`, `accuracy` (`estimated`, `api`, `hybrid` or `unknown`), `rollover_enabled`, `notes` with active count and token budgets, and `next_call`. Measures the next request from session history, prompt and tools, including before the first task and on resume. |
+| `{"op":"context_windows"}` | `current_window` and `windows` in chronological order. Each has `id`, `current`, `start` and `end_exclusive` as `r`-prefixed event sequence bounds, recoverable `records` count and `history_call`. |
+
+These host queries also work on reconciliation handles. They never run the model, replay pending inputs or grant tools to the model. Call hints describe core `context` functions. An encoded result over 4 MiB returns `FAILED` without bytes and leaves the queue usable.
 
 Cancel by submission operation ID even if `ACCEPTED` is still unread. The worker resolves the operation to the admitted task if persistence won the race. Cancellation never spills into the next task. Use the persistent input ID after consuming `FINAL` or reopening. A call returning `OK` confirms transmission only.
 
