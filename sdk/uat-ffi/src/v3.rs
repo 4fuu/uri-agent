@@ -5,6 +5,7 @@ use uat_core::types::{AgentPrompt, PromptContent, SystemPromptSelection};
 #[serde(deny_unknown_fields)]
 struct Input {
     content: Vec<PromptContent>,
+    output_schema: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[repr(C)]
@@ -112,9 +113,14 @@ pub unsafe extern "C" fn uat_v3_submit(
         }
         let prompt = AgentPrompt::from_content(input.content);
         prompt.validate().map_err(|_| INVALID)?;
-        id.write(session.submit(|id| Control::Input {
-            id,
-            content: prompt.content,
+        id.write(session.submit(|id| {
+            Control::Input {
+                id,
+                content: prompt.content,
+                output_schema: input
+                    .output_schema
+                    .map(|schema| serde_json::Value::Object(schema).to_string()),
+            }
         })?);
         Ok(())
     })
@@ -187,7 +193,11 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
                 json
             }
             Ok(Reply::Settled { id: target, result })
-                if target == id && matches!(result, Ok(_) | Err(FAILED | CANCELLED)) =>
+                if target == id
+                    && matches!(
+                        result,
+                        Ok(_) | Err(FAILED | CANCELLED | INVALID_OUTPUT | INVALID_SCHEMA)
+                    ) =>
             {
                 state.active = false;
                 state.pending = None;
