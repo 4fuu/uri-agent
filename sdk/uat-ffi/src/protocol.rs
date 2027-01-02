@@ -253,6 +253,8 @@ pub enum Command {
     Reconcile {},
     ContextStatus {},
     ContextWindows {},
+    #[serde(untagged)]
+    Context(uat_core::runtime::HostContextCommand),
 }
 
 #[derive(Serialize, Deserialize)]

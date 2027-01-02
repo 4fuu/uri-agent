@@ -298,6 +298,17 @@ impl Queue<'_> {
                 .map(|_| json!({"reconciled":true})),
             Command::ContextStatus {} => runtime.context_status().await,
             Command::ContextWindows {} => runtime.context_windows().await,
+            Command::Context(cmd)
+                if cmd.is_write() && (!self.active.is_empty() || !self.gates.is_empty()) =>
+            {
+                Err(anyhow::anyhow!("task or admission pending"))
+            }
+            Command::Context(cmd) => {
+                if cmd.is_write() {
+                    runtime.wait_until_idle().await;
+                }
+                runtime.task_context_command(cmd).await
+            }
         };
         self.outgoing.push_back(command_frame(id, result)?);
         Ok(())

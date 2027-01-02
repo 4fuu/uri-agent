@@ -128,8 +128,22 @@ Send these UTF-8 JSON objects to `uat_v3_command`. Waits never consume a task re
 | `{"op":"reconcile"}` | `{"reconciled":true}` on a reconciliation handle. Inspect the ledger again to see the affected tasks. |
 | `{"op":"context_status"}` | `window_id`, model capacity `context_window`, current `tokens`, `accuracy` (`estimated`, `api`, `hybrid` or `unknown`), `rollover_enabled`, `notes` with active count and token budgets, and `next_call`. Measures the next request from session history, prompt and tools, including before the first task and on resume. |
 | `{"op":"context_windows"}` | `current_window` and `windows` in chronological order. Each has `id`, `current`, `start` and `end_exclusive` as `r`-prefixed event sequence bounds, recoverable `records` count and `history_call`. |
+| `{"op":"context_history","window":1,"types":["user","assistant"],"before":"r42","limit":20}` | `window`, `records`, `next_before` and `next_call`. All filters are optional. Defaults to the current window. |
+| `{"op":"context_search","query":"migration"}` | Case-insensitive substring search across windows. Accepts the same optional filters as history. Returns `mode:"exact"`, `records`, `next_before` and `next_call`. |
+| `{"op":"context_users"}` | Original user statements across windows. Optional `before` and `limit`. Returns `records`, `next_before` and `next_call`. |
+| `{"op":"context_record","record_id":"r42"}` | One record with `text`, zero-based character `offset` and nullable `next_offset`. Optional `offset` and `limit` (default 6000, maximum 7000). |
+| `{"op":"context_around","record_id":"r42"}` | `anchor`, `records`, `previous_call`, `next_call`. Optional `types`, numeric `before` and `after` (default 10 each, sum at most 50). |
+| `{"op":"notes_list"}` | `notes` including deleted entries. Each has `id`, `title`, `revision`, `window_id`, `anchor` and `deleted`. |
+| `{"op":"notes_read","id":"n001"}` | Note metadata plus `content` (null when deleted) and nullable `next_offset`. Optional character `offset` and `limit` (default and maximum 7000). |
+| `{"op":"context_note_revisions","id":"n001"}` | `note` ID and `revisions` with durable anchors, including deleted revisions. |
+| `{"op":"context_note_context","id":"n001","revision":1}` | `note` and surrounding `context` as in `context_around`. Omit `revision` for the latest. Accepts `types`, `before` and `after`. |
+| `{"op":"notes_add","title":"Checkpoint","content":"Tests passed"}` | New note metadata. Use `notes_replace` with the same fields plus `id` to create a new revision. |
+| `{"op":"notes_delete","id":"n001"}` | Deleted note metadata. Repeating deletion preserves the revision. |
+| `{"op":"context_rollover","handoff":"Continue with tests"}` | `window_id` of the committed new window. Optional handoff is untrusted reference text, limited to 4096 estimated tokens after JSON and XML escaping. Requires history and enabled rollover. |
 
-These host queries also work on reconciliation handles. They never run the model, replay pending inputs or grant tools to the model. Call hints describe core `context` functions. An encoded result over 4 MiB returns `FAILED` without bytes and leaves the queue usable.
+History, search and user pages return up to 20 records by default, at most 50. Pass `next_before` as the exclusive `before` cursor until null. Each page is chronological. Records have stable `ref` values, `window_id`, `type`, `name`, `failed`, `text`, `text_truncated` and `next_offset`. Use `context_record` for the rest. Types are `user`, `assistant`, `tool_call`, `tool_result` and `error`. Call hints describe core `context` functions. An encoded result over 4 MiB returns `FAILED` without bytes and leaves the queue usable.
+
+Context and note commands never run the model, replay pending inputs or grant tools to the model. Reconciliation handles allow reads and reject writes with `INVALID`. Send note mutations and rollover only after all submissions have returned `FINAL`. Pending admissions or active tasks return `RESULT.status=FAILED`. Writes persist as session events outside task ranges. Note content over 512 KiB returns `INVALID` before sending to leave room for escaped events. The core note budget still applies.
 
 Cancel by submission operation ID even if `ACCEPTED` is still unread. The worker resolves the operation to the admitted task if persistence won the race. Cancellation never spills into the next task. Use the persistent input ID after consuming `FINAL` or reopening. A call returning `OK` confirms transmission only.
 

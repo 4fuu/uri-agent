@@ -1877,21 +1877,25 @@ impl Session {
             .await
     }
 
-    pub(crate) async fn last_non_archive_event(&self) -> Result<Option<SessionEvent>> {
+    pub(crate) async fn last_turn_event(
+        &self,
+        skip_host_context: bool,
+    ) -> Result<Option<SessionEvent>> {
         let session_id = self.id.clone();
         self.connection
             .call(move |db| {
                 db.query_row(
                     "SELECT sequence, at, payload_json FROM events
                      WHERE session_id = ?1 AND kind != 'session_archived'
+                       AND (NOT ?2 OR kind NOT IN ('context_note', 'context_note_deleted', 'context_rollover'))
                      ORDER BY sequence DESC LIMIT 1",
-                    [session_id],
+                    (session_id, skip_host_context),
                     stored_event_from_row,
                 )
                 .optional()
             })
             .await
-            .context("cannot read last non-archive event")
+            .context("cannot read session boundary")
     }
 
     pub async fn model_history(&self) -> Vec<Message> {

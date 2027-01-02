@@ -53,9 +53,9 @@ async fn has_task_session_marker(session: &Session) -> bool {
         == Some(&crate::runtime::tasks::task_session_marker_value())
 }
 
-async fn is_clean_session_tail(session: &Session, skip_archive: bool) -> Result<bool> {
-    let tail = if skip_archive {
-        session.last_non_archive_event().await?
+async fn is_clean_session_tail(session: &Session, marked: bool, task_open: bool) -> Result<bool> {
+    let tail = if !marked || task_open {
+        session.last_turn_event(marked).await?
     } else {
         session.tail_events(1).await?.pop()
     };
@@ -628,7 +628,8 @@ impl AgentHost {
                 let marked = has_task_session_marker(&session).await;
                 let clean = is_clean_session_tail(
                     &session,
-                    !marked || matches!(task_policy, TaskOpenPolicy::Clean),
+                    marked,
+                    matches!(task_policy, TaskOpenPolicy::Clean),
                 )
                 .await?;
                 let common_valid = !session.is_new()

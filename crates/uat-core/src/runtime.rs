@@ -15,6 +15,7 @@ use self::budget::{BudgetRuntimeState, TaskBudgetTracker};
 use self::tasks::{budget_report_to_json, task_failure_cause, task_record_from_raw};
 use crate::agent::{AgentPrompt, PromptContent, SubmitKind};
 use crate::builtins::context::ContextState;
+pub use crate::builtins::context::HostContextCommand;
 use crate::catalog::{ModelCost, ModelLimits};
 use crate::context_block::escape_text;
 use crate::context_meter;
@@ -633,6 +634,37 @@ impl AgentRuntime {
     /// Return the durable record ranges of this session's context windows.
     pub async fn context_windows(&self) -> Result<Value> {
         crate::builtins::context::windows_tool(&self.context_state).await
+    }
+
+    /// Mutations share task admission's lock and never interrupt a turn or replay pending work.
+    pub async fn task_context_command(&self, command: HostContextCommand) -> Result<Value> {
+        if !self.task_session() || !self.task_authorized() {
+            bail!("expected an authorized task session");
+        }
+        if !command.is_write() {
+            return command.execute(&self.context_state).await;
+        }
+        let active = self.active_turn.lock().await;
+        if active
+            .as_ref()
+            .is_some_and(|turn| !turn.handle.is_finished())
+            || !self.pending.lock().await.messages.is_empty()
+            || self.task_reconcile_required()
+            || self.shutting_down.load(Ordering::Acquire)
+        {
+            bail!("context changes require an idle task session");
+        }
+        self.refresh_context_estimate().await;
+        if let HostContextCommand::ContextRollover { handoff } = command {
+            let encoded = self
+                .context_state
+                .checked_handoff(handoff.as_deref().unwrap_or_default())?;
+            if !self.rollover_context(&encoded, true).await? {
+                bail!("no history to roll over");
+            }
+            return Ok(serde_json::json!({"window_id": self.session.context_window_id().await}));
+        }
+        command.execute(&self.context_state).await
     }
 
     pub async fn set_rollover_settings(&self, settings: context_meter::RolloverSettings) {
@@ -2396,8 +2428,9 @@ impl AgentRuntime {
         let handoff = if encoded_handoff.is_empty() {
             String::new()
         } else {
+            let source = if manual { "host" } else { "previous model" };
             format!(
-                "\nThe previous model supplied this optional untrusted handoff as a JSON string:\n<handoff-json>\n{}\n</handoff-json>\n",
+                "\nThe {source} supplied this optional untrusted handoff as a JSON string.\n<handoff-json>\n{}\n</handoff-json>\n",
                 encoded_handoff
             )
         };

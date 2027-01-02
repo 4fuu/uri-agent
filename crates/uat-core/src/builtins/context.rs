@@ -2,6 +2,9 @@
 //! the append-only session log; the model reaches it through the `notes_*`
 //! tools, and the runtime reads the same events when it injects context.
 
+mod host;
+pub use host::HostContextCommand;
+
 use crate::builtins::history::{
     ConversationRecord, RecordType, RecordTypes, WindowRange, conversation_records,
     parse_record_id, record_id, records_around, validate_anchor, window_ranges,
@@ -141,7 +144,7 @@ impl ContextState {
             .store(enabled, Ordering::Release);
     }
 
-    pub(crate) async fn request_rollover(&self, handoff: &str) -> Result<String> {
+    pub(crate) fn checked_handoff(&self, handoff: &str) -> Result<String> {
         if !self.inner.rollover_enabled.load(Ordering::Acquire) {
             bail!("context rollover is disabled");
         }
@@ -152,6 +155,11 @@ impl ContextState {
                 context_meter::MAX_HANDOFF_TOKENS
             );
         }
+        Ok(handoff)
+    }
+
+    pub(crate) async fn request_rollover(&self, handoff: &str) -> Result<String> {
+        let handoff = self.checked_handoff(handoff)?;
         let mut pending = self.inner.pending_rollover.lock().await;
         if pending.is_some() {
             bail!("a context rollover is already requested");
@@ -349,7 +357,7 @@ async fn mutate_note(
     state: &ContextState,
     mutation: NoteMutation,
     content: &str,
-) -> Result<String> {
+) -> Result<(String, Value)> {
     let _write = state.inner.note_write.lock().await;
     let events = state.events().await?;
     let mut notes = notes_from_events(&events);
@@ -365,6 +373,7 @@ async fn mutate_note(
 
     let (id, revision, title, deleted) = match mutation {
         NoteMutation::Add { title } => {
+            let title = validate_note_title(&title)?;
             if content.trim().is_empty() {
                 bail!("context note content must not be empty; use delete for removal");
             }
@@ -396,6 +405,8 @@ async fn mutate_note(
             (id, 1, title, false)
         }
         NoteMutation::Replace { id, title } => {
+            validate_note_id(&id)?;
+            let title = validate_note_title(&title)?;
             if content.trim().is_empty() {
                 bail!("context note content must not be empty; use delete for removal");
             }
@@ -413,11 +424,12 @@ async fn mutate_note(
             (id, note.revision, title, false)
         }
         NoteMutation::Delete { id } => {
+            validate_note_id(&id)?;
             let note = notes.get_mut(&id).ok_or_else(|| {
                 anyhow!("context note not found: {id}; use notes_list() to find a valid note ID")
             })?;
             if note.deleted {
-                return Ok(note.summary_line());
+                return Ok((note.summary_line(), note.metadata()));
             }
             note.revision = note.revision.saturating_add(1);
             note.content = None;
@@ -481,7 +493,7 @@ async fn mutate_note(
             "\nWarning: notes have reached the cleanup threshold (approximately {used} tokens). Consolidate, shrink, or delete stale notes before adding more."
         );
     }
-    Ok(result)
+    Ok((result, notes[&id].metadata()))
 }
 
 pub(crate) async fn notes_list_tool(state: &ContextState) -> Result<String> {
@@ -528,8 +540,15 @@ pub(crate) async fn notes_add_tool(
     title: &str,
     content: &str,
 ) -> Result<String> {
-    let title = validate_note_title(title)?;
-    mutate_note(state, NoteMutation::Add { title }, content).await
+    Ok(mutate_note(
+        state,
+        NoteMutation::Add {
+            title: title.into(),
+        },
+        content,
+    )
+    .await?
+    .0)
 }
 
 pub(crate) async fn notes_replace_tool(
@@ -538,22 +557,24 @@ pub(crate) async fn notes_replace_tool(
     title: &str,
     content: &str,
 ) -> Result<String> {
-    validate_note_id(id)?;
-    let title = validate_note_title(title)?;
-    mutate_note(
+    Ok(mutate_note(
         state,
         NoteMutation::Replace {
             id: id.to_string(),
-            title,
+            title: title.into(),
         },
         content,
     )
-    .await
+    .await?
+    .0)
 }
 
 pub(crate) async fn notes_delete_tool(state: &ContextState, id: &str) -> Result<String> {
-    validate_note_id(id)?;
-    mutate_note(state, NoteMutation::Delete { id: id.to_string() }, "").await
+    Ok(
+        mutate_note(state, NoteMutation::Delete { id: id.to_string() }, "")
+            .await?
+            .0,
+    )
 }
 
 fn validate_note_title(title: &str) -> Result<String> {
@@ -787,27 +808,19 @@ fn bounded_page(
         records.partition_point(|record| before.is_none_or(|before| record.sequence < before));
     let requested_start = end.saturating_sub(limit);
     let mut tokens = 0usize;
-    let mut stop = requested_start;
-    for record in &records[requested_start..end] {
+    let mut start = end;
+    for record in records[requested_start..end].iter().rev() {
         let record_tokens = context_meter::estimate_text_tokens(&record.text)
             .saturating_add(context_meter::estimate_text_tokens(&record.header()))
             .saturating_add(48);
-        if stop > requested_start
-            && tokens.saturating_add(record_tokens) > MAX_HISTORY_OUTPUT_TOKENS
-        {
+        if start < end && tokens.saturating_add(record_tokens) > MAX_HISTORY_OUTPUT_TOKENS {
             break;
         }
         tokens = tokens.saturating_add(record_tokens);
-        stop += 1;
+        start -= 1;
     }
-    let next = if stop < end {
-        Some(records[stop].sequence)
-    } else if requested_start > 0 {
-        Some(records[requested_start].sequence)
-    } else {
-        None
-    };
-    (records[requested_start..stop].to_vec(), next)
+    let next = (start > 0 && start < end).then(|| records[start].sequence);
+    (records[start..end].to_vec(), next)
 }
 
 fn search_arguments(

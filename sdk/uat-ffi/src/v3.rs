@@ -247,6 +247,13 @@ pub unsafe extern "C" fn uat_v3_command(
                 return Err(INVALID);
             }
             Command::Reconcile {} if !session.reconcile_only => return Err(INVALID),
+            Command::Context(cmd) if session.reconcile_only && cmd.is_write() => {
+                return Err(INVALID);
+            }
+            Command::Context(
+                uat_core::runtime::HostContextCommand::NotesAdd { content, .. }
+                | uat_core::runtime::HostContextCommand::NotesReplace { content, .. },
+            ) if content.len() > MAX_FRAME / 8 => return Err(INVALID),
             _ => {}
         }
         op_id.write(session.submit(|id| Control::Command { id, command })?);

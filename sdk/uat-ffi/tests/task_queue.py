@@ -20,6 +20,8 @@ class Provider(BaseHTTPRequestHandler):
         messages = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['messages']
         assert ('QueueSchema' in str(messages[0])) == structured
         assert question in str(messages[-1]), messages[-1]
+        if question == 'continue after rollover':
+            assert 'host &lt;checkpoint&gt;' in str(messages) and 'context probe' not in str(messages)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -166,6 +168,8 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         task = accepted(op)
         assert expect(op, 4, task)['hook'] == 'before_model'
         assert command('context_status')['tokens'] > initial['tokens']
+        assert expect(send('c', op='context_rollover', handoff='unsafe'), 6, status=2) is None
+        assert expect(send('c', op='notes_add', title='Busy', content='unsafe'), 6, status=2) is None
         decide(op, 0)
         server.handle_request()
         result = expect(op, 0, task)
@@ -179,9 +183,78 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         shutdown()
     with session(resume=context_sid, **context_opts):
         assert command('context_status') == measured and command('context_windows') == windows
+        page = command('context_history', limit=1)
+        assistant, = page['records']
+        user, = command('context_history', before=page['next_before'])['records']
+        assert assistant['text'] == answer and user['text'] == question
+        assert command('context_users')['records'] == [user]
+        assert command('context_search', query='PROBE', types=['user'])['records'] == [user]
+        assert command('context_around', record_id=user['ref'])['records'] == [user, assistant]
+        part = command('context_record', record_id=assistant['ref'], offset=2, limit=3)
+        assert part['text'] == answer[2:5] and part['next_offset'] == 5
+        assert expect(send('c', op='context_record', record_id='r99999'), 6, status=2) is None
+        assert command('notes_list') == {'notes': []}
+        assert call('c ' + json.dumps(dict(op='notes_add', title='large', content='a' * 524289))) == '1 0'
+        assert expect(send('c', op='notes_add', title='budget', content='x' * 30000), 6, status=2) is None
+        note = command('notes_add', title='State', content='a你好bc')
+        assert note['revision'] == 1 and note['anchor'] == f"r{result['end_sequence']}"
+        assert command('notes_list')['notes'] == [note]
+        assert command('context_status')['notes']['active'] == 1
+        shutdown()
+    with session(resume=context_sid, **context_opts):
+        nid = note['id']
+        part = command('notes_read', id=nid, offset=1, limit=2)
+        assert part['content'] == '你好' and part['next_offset'] == 3
+        assert command('notes_replace', id=nid, title='Next', content='retained')['revision'] == 2
+        assert expect(send('c', op='context_rollover', handoff='&' * 5000), 6, status=2) is None
+        assert command('context_rollover', handoff='host <checkpoint>') == {'window_id': 2}
+        fresh = command('context_status')
+        assert fresh['accuracy'] == 'estimated' and fresh['tokens'] > initial['tokens'], fresh
+        shutdown()
+    with session(resume=context_sid, **context_opts):
+        assert command('context_status') == fresh
+        old, new = command('context_windows')['windows']
+        assert not old['current'] and new['current'] and new['records'] == 0
+        assert command('context_history')['records'] == []
+        assert command('context_history', window=1)['records'] == [user, assistant]
+        assert command('context_search', query='probe')['records'] == [user]
+        assert command('notes_read', id=nid)['content'] == 'retained'
+        assert command('notes_delete', id=nid)['deleted']
+        revisions = command('context_note_revisions', id=nid)['revisions']
+        assert [r['revision'] for r in revisions] == [1, 2, 3]
+        assert command('context_note_context', id=nid, revision=1)['context']['records'] == [user, assistant]
+        shutdown()
+    with session(resume=context_sid, **context_opts):
+        assert command('notes_read', id=nid)['content'] is None
+        assert command('context_status')['notes']['active'] == 0
+        question, answer = 'continue after rollover', 'x' * 26000
+        op = submit(question)
+        task = accepted(op)
+        expect(op, 4, task)
+        decide(op, 0)
+        server.handle_request()
+        assert expect(op, 0, task)['text'] == answer
+        page = command('context_history')
+        newest, = page['records']
+        assert newest['type'] == 'assistant' and newest['next_offset'] == 6000, newest['type']
+        older = command('context_history', before=page['next_before'])
+        assert [r['text'] for r in older['records']] == [question] and older['next_before'] is None
         shutdown()
     assert not select.select([server], [], [], 0)[0]
     print('context before/after/resume:', initial['tokens'], measured['tokens'], measured['accuracy'], active)
+    db = sqlite3.connect(root / 'data/sessions.db')
+    with db:
+        head, at = db.execute('SELECT sequence, at FROM events WHERE session_id=? ORDER BY sequence DESC LIMIT 1',
+                              (context_sid,)).fetchone()
+        db.executemany('INSERT INTO events(session_id,sequence,at,kind,payload_json) VALUES(?,?,?,?,?)', (
+            (context_sid, head+i, at, 'context_note', json.dumps(dict(kind='context_note', id='n002', revision=i,
+             title='"' * 120, content='saved', window_id=2, context_sequence=head+i-1))) for i in range(1, 7001)))
+    db.close()
+    with session(resume=context_sid, **context_opts):
+        assert expect(send('c', op='context_note_revisions', id='n002'), 6, status=2) is None
+        assert command('notes_read', id='n002')['revision'] == 7000
+        shutdown()
+    print('history cursors, idle rollover, durable notes and oversized revision reply passed')
     with session() as pages:
         assert command('list') == dict(tasks=[], next_after=None, has_more=False)
         assert command('wait', input_id='21') is None
@@ -317,6 +390,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     with session(hooks=dict(before_input=True, before_model=True)):
         pending = submit('stop before admission')
         expect(pending, 4)
+        assert expect(send('c', op='notes_add', title='Busy', content='unsafe'), 6, status=2) is None
         cancel = send('c', op='cancel', op_id=pending)
         assert expect(pending, 0, status=3) is None and expect(cancel, 6)['input_id'] is None
         assert call(f'd {pending} 0 1') == '1'
@@ -420,6 +494,9 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         worker.kill()
     with session(resume=crash_sid, tools=['write'], explicit_mcp=explicit, reconcile_only=True):
         assert command('context_status')['window_id'] == command('context_windows')['current_window']
+        assert command('context_users')['records']
+        assert call('c ' + json.dumps(dict(op='context_rollover'))) == '1 0'
+        assert call('c ' + json.dumps(dict(op='notes_add', title='X', content='Y'))) == '1 0'
         for task in (running, absorbed, queued):
             assert command('wait', input_id=task)['orphaned']
             assert call('c ' + json.dumps(dict(op='cancel', input_id=task))) == '1 0'
