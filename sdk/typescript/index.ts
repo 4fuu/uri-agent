@@ -749,10 +749,21 @@ export interface AgentQueueSession {
   readonly reconcileOnly: boolean;
   submit(input: AgentInput, options?: AgentQueueRunOptions): AgentQueueSubmission;
   run(input: AgentInput, options?: AgentQueueRunOptions): Promise<AgentQueueTaskResult>;
+  /**
+   * Sends a typed ledger command. Cancel commands accepted for transmission also apply local host
+   * cancellation synchronously (void tokens, abort in-flight signals, block late decisions). Rejects
+   * with AgentCommandError on nonzero RESULT status or send failure. Throws TypeError synchronously on
+   * malformed command keys/IDs.
+   */
   command(command: AgentQueueCommand): Promise<unknown>;
   getTask(inputId: string): Promise<AgentTaskRecord | null>;
   waitTask(inputId: string): Promise<AgentTaskRecord | null>;
   listTasks(options?: AgentListTasksOptions): Promise<AgentTaskListPage>;
+  /**
+   * Cancels by exactly one of `opId` or `inputId`. Rejects with AgentCommandError on command error.
+   * Throws TypeError synchronously if `target` has extra keys (`op`, `input_id`, etc.) or invalid IDs;
+   * the target object is never spread into command JSON.
+   */
   cancelTask(target: { opId: string } | { inputId: string }): Promise<AgentCancelResult>;
   /** Reconciliation handles only (`reconcileOnly: true`). */
   reconcile(): Promise<{ reconciled: boolean }>;
@@ -1922,6 +1933,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     if (opened.status !== 'ok') throw new SessionOpenError(opened.status);
     const handle = opened.session;
     const turns = new Map<string, QueueTurnRecord>();
+    const inputIdToOps = new Map<string, Set<string>>();
     const commandWaiters = new Map<string, PromiseWithResolvers<{ status: number; data?: string }>>();
     const pendingApprovals = new Set<QueuePendingBase>();
     const pendingCallbacks = new Set<QueuePendingCallback>();
@@ -1989,6 +2001,43 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       for (const entry of [...pendingHooks]) disposeHookEntry(entry);
     };
 
+    const noteTurnInputId = (turn: QueueTurnRecord, inputId: string) => {
+      if (!isCanonicalDecimalId(inputId)) return;
+      if (turn.inputId !== inputId) {
+        if (turn.inputId !== null) {
+          const prev = inputIdToOps.get(turn.inputId);
+          if (prev !== undefined) {
+            prev.delete(turn.opId);
+            if (prev.size === 0) inputIdToOps.delete(turn.inputId);
+          }
+        }
+        turn.inputId = inputId;
+      }
+      let set = inputIdToOps.get(inputId);
+      if (set === undefined) {
+        set = new Set();
+        inputIdToOps.set(inputId, set);
+      }
+      set.add(turn.opId);
+    };
+
+    const markLocalCancelled = (opId: string) => {
+      invalidateApprovalsForOp(opId);
+      invalidateCallbacksForOp(opId);
+      invalidateHooksForOp(opId);
+      const turn = turns.get(opId);
+      if (turn !== undefined && !turn.settled) {
+        turn.cancelRequested = true;
+        cancelledOps.add(opId);
+      }
+    };
+
+    const markLocalCancelledByInputId = (inputId: string) => {
+      const ops = inputIdToOps.get(inputId);
+      if (ops === undefined) return;
+      for (const opId of [...ops]) markLocalCancelled(opId);
+    };
+
     const settleTurn = (turn: QueueTurnRecord, result: AgentQueueTaskResult) => {
       if (turn.settled) return;
       turn.settled = true;
@@ -2001,6 +2050,13 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
       turns.delete(turn.opId);
       cancelledOps.delete(turn.opId);
+      if (turn.inputId !== null) {
+        const set = inputIdToOps.get(turn.inputId);
+        if (set !== undefined) {
+          set.delete(turn.opId);
+          if (set.size === 0) inputIdToOps.delete(turn.inputId);
+        }
+      }
       turn.deferred.resolve(deepFreeze(result));
     };
 
@@ -2282,7 +2338,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
           }
           const kind = isPlainRecord(parsed) && typeof parsed.kind === 'string' ? parsed.kind : 'prompt';
           if (turn !== undefined) {
-            turn.inputId = durableId;
+            noteTurnInputId(turn, durableId);
             if (!turn.settled) emitQueueEvent(turn.onEvent, deepFreeze({ type: 'accepted', opId: frame.opId, inputId: durableId, kind }));
           }
           emitQueueEvent(sessionOnEvent, deepFreeze({ type: 'accepted', opId: frame.opId, inputId: durableId, kind }));
@@ -2320,6 +2376,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
         }
 
         const turn = frame.opId !== '0' ? turns.get(frame.opId) : undefined;
+        if (turn !== undefined && frame.inputId !== '0') noteTurnInputId(turn, frame.inputId);
         if (turn !== undefined && (turn.settled || closedFlag)) return;
 
         if (frame.kind === 'update') {
@@ -2375,6 +2432,10 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
         if (st === 5) sessionPoisoned = true;
         return Promise.resolve({ status: st });
       }
+      if (payload.op === 'cancel') {
+        if (typeof payload.op_id === 'string') markLocalCancelled(payload.op_id);
+        else if (typeof payload.input_id === 'string') markLocalCancelledByInputId(payload.input_id);
+      }
       const waiter = Promise.withResolvers<{ status: number; data?: string }>();
       commandWaiters.set(nativeRes.opId, waiter);
       return waiter.promise;
@@ -2412,6 +2473,11 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
           return out;
         }
         case 'cancel': {
+          for (const key of Object.getOwnPropertyNames(cmd)) {
+            if (key !== 'op' && key !== 'opId' && key !== 'inputId') {
+              throw new TypeError(`Unexpected key on cancel command: ${key}`);
+            }
+          }
           const target = cmd as { opId?: unknown; inputId?: unknown };
           const hasOp = target.opId !== undefined;
           const hasInput = target.inputId !== undefined;
@@ -2483,11 +2549,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
 
       const cancelTurn = () => {
         if (record.cancelRequested || record.settled) return;
-        record.cancelRequested = true;
-        cancelledOps.add(opId);
-        invalidateApprovalsForOp(opId);
-        invalidateCallbacksForOp(opId);
-        invalidateHooksForOp(opId);
+        markLocalCancelled(opId);
         // Cancel by handle-local op_id works even before ACCEPTED was read; RESULT is not awaited.
         try { handle.command(JSON.stringify({ op: 'cancel', op_id: opId })); } catch {}
       };
@@ -2548,7 +2610,21 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
         });
       },
       cancelTask(target: { opId: string } | { inputId: string }): Promise<AgentCancelResult> {
-        const payload = buildNativeCommand({ op: 'cancel', ...(target as unknown as Record<string, unknown>) } as unknown as AgentQueueCommand);
+        if (target === null || typeof target !== 'object' || Array.isArray(target)) {
+          throw new TypeError('cancel target must be { opId } or { inputId }');
+        }
+        for (const key of Object.getOwnPropertyNames(target)) {
+          if (key !== 'opId' && key !== 'inputId') {
+            throw new TypeError(`cancel target accepts only opId or inputId, got unexpected key: ${key}`);
+          }
+        }
+        const fields = target as { opId?: unknown; inputId?: unknown };
+        const hasOp = fields.opId !== undefined;
+        const hasInput = fields.inputId !== undefined;
+        if (hasOp === hasInput) throw new TypeError('cancel requires exactly one of opId or inputId');
+        const payload = hasOp
+          ? { op: 'cancel', op_id: checkQueueId(fields.opId, 'opId') }
+          : { op: 'cancel', input_id: checkQueueId(fields.inputId, 'inputId') };
         return runCommand(payload).then(raw => {
           if (!isPlainRecord(raw)) throw new AgentCommandError('unknown', 5, 'Unexpected cancel result shape');
           return Object.freeze({

@@ -153,6 +153,7 @@ static uint64_t submit_op_for(ShimQ* s, uint64_t idx) {
     if (strcmp(sc, "next-ex-unknown-active") == 0) return 41ULL + idx;
     if (strcmp(sc, "queue-slow-flood") == 0) return 51ULL + idx;
     if (strcmp(sc, "close-inside-callback") == 0) return 61ULL + idx;
+    if (strcmp(sc, "cancel-entries") == 0) return 61ULL + idx;
     return 41ULL + idx;
 }
 
@@ -492,6 +493,72 @@ static int produce_frame(ShimQ* s, uat_v3_frame* out, uint64_t* op_out) {
             *op_out = 52;
             return alloc_frame(out, UAT_V3_FINAL, UAT_V3_OK, 9007199254740998ULL,
                 "{\"input_id\":\"9007199254740998\",\"kind\":\"prompt\",\"state\":\"completed\",\"status\":0,\"text\":\"final-flood-52\"}") == UAT_V3_OK ? 1 : -1;
+        }
+        return 0;
+    }
+
+    if (strcmp(sc, "cancel-entries") == 0) {
+        const char* sub = getenv("UAT_QSHIM_SUB");
+        if (sub == NULL) sub = "cb-pre";
+        int st = s->step;
+        if (strcmp(sub, "cb-pre") == 0) {
+            if (s->submit_calls < 1 || st >= 2) return 0;
+            s->step++;
+            *op_out = 61;
+            if (st == 0) {
+                return alloc_frame(out, UAT_V3_ACCEPTED, UAT_V3_OK, 777, "{\"input_id\":\"777\",\"kind\":\"prompt\"}") == UAT_V3_OK ? 1 : -1;
+            }
+            add_token_locked(s, out, 61, UAT_V3_CALLBACK, 0x81);
+            return alloc_frame(out, UAT_V3_CALLBACK, UAT_V3_OK, 777,
+                "{\"name\":\"lookup_ticket\",\"arguments\":{\"id\":1}}") == UAT_V3_OK ? 1 : -1;
+        }
+        if (strcmp(sub, "cb-neighbor") == 0) {
+            if (s->submit_calls < 2 || st >= 4) return 0;
+            s->step++;
+            if (st == 0 || st == 1) {
+                uint64_t op = (st == 0) ? 61 : 62;
+                uint64_t iid = (st == 0) ? 777 : 778;
+                *op_out = op;
+                char buf[64];
+                snprintf(buf, sizeof(buf), "{\"input_id\":\"%llu\",\"kind\":\"prompt\"}", (unsigned long long)iid);
+                return alloc_frame(out, UAT_V3_ACCEPTED, UAT_V3_OK, iid, buf) == UAT_V3_OK ? 1 : -1;
+            }
+            uint64_t op = (st == 2) ? 61 : 62;
+            *op_out = op;
+            add_token_locked(s, out, op, UAT_V3_CALLBACK, st == 2 ? 0x81 : 0x82);
+            return alloc_frame(out, UAT_V3_CALLBACK, UAT_V3_OK, st == 2 ? 777 : 778,
+                st == 2 ? "{\"name\":\"lookup_ticket\",\"arguments\":{\"id\":1}}" : "{\"name\":\"lookup_ticket\",\"arguments\":{\"id\":2}}") == UAT_V3_OK ? 1 : -1;
+        }
+        if (strcmp(sub, "ap-pre") == 0) {
+            if (s->submit_calls < 1 || st >= 2) return 0;
+            s->step++;
+            *op_out = 61;
+            if (st == 0) {
+                return alloc_frame(out, UAT_V3_ACCEPTED, UAT_V3_OK, 777, "{\"input_id\":\"777\",\"kind\":\"prompt\"}") == UAT_V3_OK ? 1 : -1;
+            }
+            add_token_locked(s, out, 61, UAT_V3_APPROVAL, 0x91);
+            return alloc_frame(out, UAT_V3_APPROVAL, UAT_V3_OK, 777,
+                "{\"name\":\"write\",\"arguments\":{\"path\":\"x.txt\"}}") == UAT_V3_OK ? 1 : -1;
+        }
+        if (strcmp(sub, "hk-after-accept") == 0) {
+            if (s->submit_calls < 1 || st >= 2) return 0;
+            s->step++;
+            *op_out = 61;
+            if (st == 0) {
+                return alloc_frame(out, UAT_V3_ACCEPTED, UAT_V3_OK, 777, "{\"input_id\":\"777\",\"kind\":\"prompt\"}") == UAT_V3_OK ? 1 : -1;
+            }
+            add_token_locked(s, out, 61, UAT_V3_HOOK, 0xB1);
+            return alloc_frame(out, UAT_V3_HOOK, UAT_V3_OK, 777,
+                "{\"hook\":\"before_model\",\"attempt\":1,\"estimated_context\":10}") == UAT_V3_OK ? 1 : -1;
+        }
+        if (strcmp(sub, "hk-pre") == 0) {
+            if (s->submit_calls < 2 || st >= 2) return 0;
+            s->step++;
+            uint64_t op = (st == 0) ? 61 : 62;
+            *op_out = op;
+            add_token_locked(s, out, op, UAT_V3_HOOK, st == 0 ? 0xA1 : 0xA2);
+            return alloc_frame(out, UAT_V3_HOOK, UAT_V3_OK, 0,
+                "{\"hook\":\"before_input\",\"text_blocks\":1,\"image_blocks\":0}") == UAT_V3_OK ? 1 : -1;
         }
         return 0;
     }
