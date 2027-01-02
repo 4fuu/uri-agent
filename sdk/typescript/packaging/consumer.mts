@@ -78,3 +78,16 @@ export async function checkHostTools(options: AgentSessionOptions): Promise<Agen
     prompt: 'query',
   });
 }
+
+export async function checkStructured(options: AgentSessionOptions): Promise<unknown> {
+  const r = await startAgentTurn({
+    ...options,
+    prompt: 'structured',
+    outputSchema: { type: 'object', properties: { open: { type: 'boolean' } }, required: ['open'] },
+  });
+  if (r.status === 'completed' && 'value' in r) {
+    void r.text;
+    return r.value;
+  }
+  return r.status === 'invalid_output' || r.status === 'invalid_schema' ? null : r;
+}
