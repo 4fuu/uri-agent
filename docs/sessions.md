@@ -240,6 +240,65 @@ When a budget limit stops a turn:
   event pagination/SSE consumers, and reopening or `open_bound_root` see a
   settled turn with no unfinished boundary.
 
+## SDK task sessions and durable task ledger
+
+Opt-in SDK task sessions store one durable ledger row per managed input in the
+additive `task_records` table of `sessions-v7.db`. Existing tables, `EventKind`
+payloads, and non-task sessions do not change: turns started by ordinary
+`submit`, `run_turn`, or `settle_turn` on non-task sessions write no `task_records`
+rows.
+
+Open a task session with `AgentHost::open_task_root` (a new root with `None`, or a
+clean existing task root with `Some(id)`) or `open_task_root_for_reconcile` (an
+existing task root with explicit ID, even when `pending_inputs` or the transcript
+tail is unfinished). Both validate project directory, root `AgentSpec`, owner
+record, and current non-archived state, persist a private task-session marker,
+and never call `resume_pending` or start model requests on open. `open_task_root`
+additionally requires an empty durable pending queue, no unfinished rows in
+`task_records`, and a clean execution boundary beneath any trailing
+`SessionArchived` archive/unarchive events (`SessionContext`, `TurnFinished`, or
+an `Error` whose sequence matches the `CLEAN_CANCEL` private record). Merely
+unarchiving a dirty or unfinished turn does not make it clean. Legacy
+`open_bound_root` keeps its existing tail check unchanged.
+
+On a task-mode runtime (including a task session reopened through `open_root` or
+`open_bound_root`), non-task submission methods and `start_exclusive` reject new
+plain inputs so managed and plain queues never mix, `resume_pending` returns
+`Ok(false)`, and `open_root` skips automatic `resume_pending` for task sessions.
+`task_reconcile_required()` is `true` when leftover non-terminal task records or
+pending inputs require explicit reconciliation before new tasks are accepted.
+
+Durable task queries read committed SQLite rows rather than `broadcast` channels:
+
+- `AgentRuntime::task_result(input_id)` and `task_results(after_input_id, limit)`
+  (`limit` from 1 to `MAX_TASK_PAGE_SIZE` = 512; returns `TaskPage { tasks, next_after, has_more }`).
+  Each `TaskRecord` is self-contained: rows with `absorbed_by` resolve `text`,
+  `reason`, `budget`, and `cause` from their main task row in SQL, while those
+  fields are stored only on the main row so large answers and costs are never
+  duplicated. `TaskRecord` also carries the immutable per-task `output_schema`,
+  `start_sequence` / `end_sequence` sequence bounds, and `cause`
+  (`TaskFailureKind`). `orphaned` is computed at query time: `true` for a
+  non-terminal record that no live managed worker in this runtime currently owns.
+- `AgentRuntime::wait_for_task(input_id)` waits per ID using an internal payload-free
+  `Notify` wakeup hint and re-reads SQLite on each wake. It returns immediately
+  when the ID is unknown (`Ok(None)`), the record is already terminal, or the
+  record is orphaned (non-terminal with no live owner).
+- Terminal `task_records` writes are guarded so terminal rows are never
+  overwritten by later non-terminal updates, and `Session::append_batch_with_tasks`
+  commits event batches, `sessions.head_sequence` updates, `pending_inputs`
+  deletions, and `task_records` upserts in one `IMMEDIATE` SQLite transaction. If
+  any ledger write fails (including zero changed rows under an `RAISE(IGNORE)`
+  trigger), the event batch and terminal boundary roll back with it.
+
+Schema validation support uses a host-supplied synchronous validator
+(`TaskOutputValidator::validate(input_id, schema, text)`), installed once via
+`AgentRuntime::set_task_output_validator` before any tasks are active. Once set it
+cannot be replaced or cleared. Tasks carrying `output_schema` require a
+configured validator for admission. Structured failure causes
+use `TaskFailure` (`TaskFailureKind`) and typed `ModelFailure` downcasts, never
+string parsing; provider `ModelFailureKind::Timeout` maps to `ModelTimeout` and is
+distinct from hook-produced `ModelHookTimeout` and `ModelHookRejected`.
+
 ## Context
 
 The startup context is frozen in the session's `session_context` event before
