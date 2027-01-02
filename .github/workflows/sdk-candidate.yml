@@ -170,6 +170,11 @@ jobs:
         timeout-minutes: 5
         run: python -Bu sdk/uat-ffi/tests/mcp.py "$NATIVE_DIR"
 
+      - name: Check Unix MCP descendants after worker termination
+        if: runner.os != 'Windows'
+        timeout-minutes: 3
+        run: python -Bu sdk/uat-ffi/tests/mcp_tree.py "$NATIVE_DIR"
+
       - name: Verify queue delivery, cancellation and recovery with the C client
         timeout-minutes: 5
         run: python -Bu sdk/uat-ffi/tests/task_queue.py "$NATIVE_DIR"
@@ -199,7 +204,17 @@ jobs:
             cmake --version
             python -m pip freeze --all
           } > "$CANDIDATE_DIR/provenance/build.txt"
-          if [[ $RUNNER_OS != Linux ]]; then exit 0; fi
+          if [[ $RUNNER_OS == macOS ]]; then
+            for binary in libuat_ffi.dylib uat-worker; do
+              otool -L "$NATIVE_DIR/$binary" > "$CANDIDATE_DIR/provenance/$binary.dynamic.txt"
+            done
+            exit 0
+          elif [[ $RUNNER_OS == Windows ]]; then
+            for binary in uat_ffi.dll uat-worker.exe; do
+              MSYS2_ARG_CONV_EXCL='/dependents' dumpbin /dependents "$NATIVE_DIR/$binary" > "$CANDIDATE_DIR/provenance/$binary.dynamic.txt"
+            done
+            exit 0
+          fi
           sha256sum sdk/uat-ffi/Cargo.toml sdk/uat-ffi/Cargo.lock crates/uat-core/Cargo.toml \
             sdk/licenses/manifest.json sdk/licenses/generated/bundles.lock.json \
             sdk/python/requirements-build.txt sdk/python/pyproject.toml sdk/python/hatch_build.py \
