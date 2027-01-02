@@ -12,9 +12,7 @@ pub use tasks::{
 };
 
 use self::budget::{BudgetRuntimeState, TaskBudgetTracker};
-use self::tasks::{
-    TaskWriteGuard, budget_report_to_json, task_failure_cause, task_record_from_raw,
-};
+use self::tasks::{budget_report_to_json, task_failure_cause, task_record_from_raw};
 use crate::agent::{AgentPrompt, PromptContent, SubmitKind};
 use crate::builtins::context::ContextState;
 use crate::catalog::{ModelCost, ModelLimits};
@@ -42,7 +40,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock as SyncRwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -221,16 +219,24 @@ enum ToolLoopOutcome {
 #[derive(Clone, Copy, Debug)]
 enum TurnCancellation {
     User,
+    TaskUser,
     Shutdown,
 }
 
 impl std::fmt::Display for TurnCancellation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::User => TURN_INTERRUPTED_BY_USER,
+            Self::User | Self::TaskUser => TURN_INTERRUPTED_BY_USER,
             Self::Shutdown => TURN_INTERRUPTED_BY_SHUTDOWN,
         })
     }
+}
+
+fn is_cancel_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<TurnCancellation>(),
+        Some(TurnCancellation::User | TurnCancellation::TaskUser)
+    )
 }
 
 struct ActiveTurn {
@@ -304,6 +310,13 @@ struct InputDelivery {
     task: Option<ManagedDelivery>,
 }
 
+struct TurnLoopControl<'a> {
+    input_delivered: &'a mut bool,
+    cancel: &'a mut watch::Receiver<Option<TurnCancellation>>,
+    budget: &'a mut TaskBudgetTracker,
+    absorbed: &'a mut Vec<PendingMessageEntry>,
+}
+
 fn submit_kind_of(kind: PendingMessageKind) -> SubmitKind {
     match kind {
         PendingMessageKind::Queued => SubmitKind::Prompt,
@@ -360,7 +373,7 @@ pub struct AgentRuntime {
     task_notify: tokio::sync::Notify,
     task_validator: std::sync::Mutex<Option<Arc<dyn TaskOutputValidator>>>,
     task_authorized: AtomicBool,
-    task_epoch: AtomicU64,
+    task_ledger_lock: Mutex<()>,
 }
 
 #[async_trait]
@@ -420,7 +433,7 @@ impl AgentRuntime {
             task_notify: tokio::sync::Notify::new(),
             task_validator: std::sync::Mutex::new(None),
             task_authorized: AtomicBool::new(false),
-            task_epoch: AtomicU64::new(0),
+            task_ledger_lock: Mutex::new(()),
         }
     }
 
@@ -704,11 +717,6 @@ impl AgentRuntime {
         self.task_authorized.load(Ordering::Acquire)
     }
 
-    fn task_write_guard(&self) -> TaskWriteGuard<'_> {
-        self.task_epoch.fetch_add(1, Ordering::AcqRel);
-        TaskWriteGuard::from_epoch(&self.task_epoch)
-    }
-
     fn task_output_validator(&self) -> Option<Arc<dyn TaskOutputValidator>> {
         self.task_validator
             .lock()
@@ -743,28 +751,27 @@ impl AgentRuntime {
 
     pub async fn task_result(&self, input_id: u64) -> Result<Option<TaskRecord>> {
         let id = i64::try_from(input_id).map_err(|_| anyhow!("invalid task input_id"))?;
-        loop {
-            let start = self.task_epoch.load(Ordering::Acquire);
-            if start % 2 != 0 {
-                tokio::task::yield_now().await;
-                continue;
-            }
-            let raw = self.session.load_task_record(id).await?;
-            let absorbed_by = raw
-                .as_ref()
-                .and_then(|row| row.absorbed_by)
-                .and_then(|m| u64::try_from(m).ok());
-            let live = self.task_ids_are_live(input_id, absorbed_by);
-            if self.task_epoch.load(Ordering::Acquire) != start {
-                continue;
-            }
-            let Some(raw) = raw else {
+        let (raw, live) = {
+            let _guard = self.task_ledger_lock.lock().await;
+            let Some(raw) = self.session.load_task_record(id).await? else {
                 return Ok(None);
             };
-            let state = TaskState::from_sql(&raw.state)?;
-            let orphaned = !state.is_terminal() && !live;
-            return Ok(Some(task_record_from_raw(raw, orphaned)?));
-        }
+            let live = {
+                let set = self
+                    .task_live_ids
+                    .lock()
+                    .expect("task live ids lock poisoned");
+                set.contains(&input_id)
+                    || raw
+                        .absorbed_by
+                        .and_then(|m| u64::try_from(m).ok())
+                        .is_some_and(|main| set.contains(&main))
+            };
+            (raw, live)
+        };
+        let state = TaskState::from_sql(&raw.state)?;
+        let orphaned = !state.is_terminal() && !live;
+        Ok(Some(task_record_from_raw(raw, orphaned)?))
     }
 
     pub async fn task_results(
@@ -779,13 +786,9 @@ impl AgentRuntime {
             Some(value) => i64::try_from(value).map_err(|_| anyhow!("invalid after_input_id"))?,
             None => 0,
         };
-        loop {
-            let start = self.task_epoch.load(Ordering::Acquire);
-            if start % 2 != 0 {
-                tokio::task::yield_now().await;
-                continue;
-            }
-            let mut raws = self
+        let (raws, live_flags) = {
+            let _guard = self.task_ledger_lock.lock().await;
+            let raws = self
                 .session
                 .load_task_records_page(after, limit.saturating_add(1))
                 .await?;
@@ -806,38 +809,30 @@ impl AgentRuntime {
                     })
                     .collect::<Vec<_>>()
             };
-            if self.task_epoch.load(Ordering::Acquire) != start {
-                continue;
-            }
-            let has_more = raws.len() > limit;
-            if has_more {
-                raws.truncate(limit);
-            }
-            let mut tasks = Vec::with_capacity(raws.len());
-            for (raw, live) in raws.into_iter().zip(live_flags) {
-                let state = TaskState::from_sql(&raw.state)?;
-                let orphaned = !state.is_terminal() && !live;
-                tasks.push(task_record_from_raw(raw, orphaned)?);
-            }
-            let next_after = if has_more {
-                tasks.last().map(|task| task.input_id)
-            } else {
-                None
-            };
-            return Ok(TaskPage {
-                tasks,
-                next_after,
-                has_more,
-            });
+            (raws, live_flags)
+        };
+        let has_more = raws.len() > limit;
+        let mut raws_trimmed = raws;
+        raws_trimmed.truncate(limit);
+        let mut tasks = Vec::with_capacity(raws_trimmed.len());
+        for (raw, live) in raws_trimmed
+            .into_iter()
+            .zip(live_flags.into_iter().take(limit))
+        {
+            let state = TaskState::from_sql(&raw.state)?;
+            let orphaned = !state.is_terminal() && !live;
+            tasks.push(task_record_from_raw(raw, orphaned)?);
         }
-    }
-
-    fn task_ids_are_live(&self, id: u64, absorbed_by: Option<u64>) -> bool {
-        let set = self
-            .task_live_ids
-            .lock()
-            .expect("task live ids lock poisoned");
-        set.contains(&id) || absorbed_by.is_some_and(|main| set.contains(&main))
+        let next_after = if has_more {
+            tasks.last().map(|task| task.input_id)
+        } else {
+            None
+        };
+        Ok(TaskPage {
+            tasks,
+            next_after,
+            has_more,
+        })
     }
 
     pub async fn wait_for_task(&self, input_id: u64) -> Result<Option<TaskRecord>> {
@@ -1236,6 +1231,24 @@ impl AgentRuntime {
             }
         }
         let mut pending = self.pending.lock().await;
+        if self.task_session() && self.task_reconcile_required() {
+            pending.accepting = false;
+            let parked_ids = pending
+                .messages
+                .iter()
+                .filter(|entry| entry.managed)
+                .map(|entry| entry.message.id)
+                .collect::<Vec<_>>();
+            if !parked_ids.is_empty() {
+                let _ledger = self.task_ledger_lock.lock().await;
+                for id in parked_ids {
+                    self.mark_task_live(id, false);
+                }
+            }
+            self.publish_pending(&pending);
+            self.notify_task_change();
+            return Ok(false);
+        }
         if let Err(error) = self.merge_durable_pending_inputs(None, &mut pending).await {
             pending.accepting = false;
             return Err(error);
@@ -1327,6 +1340,13 @@ impl AgentRuntime {
                 kind: submit_kind_of(input.message.kind),
                 output_schema: input.output_schema.clone(),
             });
+            let mut absorbed_entries = Vec::new();
+            let mut control = TurnLoopControl {
+                input_delivered: &mut input_delivered,
+                cancel: &mut cancel,
+                budget: &mut budget_tracker,
+                absorbed: &mut absorbed_entries,
+            };
             let result = AssertUnwindSafe(self.run_turn_with_cancel(
                 input.message.text.clone(),
                 input.content.clone(),
@@ -1336,9 +1356,7 @@ impl AgentRuntime {
                     visible: input.visible,
                     task: task_delivery,
                 },
-                &mut input_delivered,
-                &mut cancel,
-                &mut budget_tracker,
+                &mut control,
             ))
             .catch_unwind()
             .await;
@@ -1364,15 +1382,45 @@ impl AgentRuntime {
                         );
                         update.reason = Some(error.to_string());
                         update.cause = Some(TaskFailureKind::Other.as_str().to_string());
-                        update.end_sequence = SeqSpec::BatchEnd;
-                        let consume = input.persistent_id.into_iter().collect::<Vec<_>>();
-                        {
-                            let _guard = self.task_write_guard();
-                            self.session
-                                .append_batch_with_tasks(events, consume, vec![update])
-                                .await
-                                .and(Err(error))
+                        if let Some(report) = budget_tracker.report(None) {
+                            update.budget_json =
+                                serde_json::to_string(&budget_report_to_json(&report)).ok();
                         }
+                        update.start_sequence = if input_delivered {
+                            SeqSpec::None
+                        } else {
+                            SeqSpec::FirstEvent
+                        };
+                        update.end_sequence = SeqSpec::BatchEnd;
+                        let mut absorbed_updates = Vec::new();
+                        for steer in absorbed_entries.drain(..) {
+                            if let Some(sid) = steer.persistent_id {
+                                let mut su = TaskLedgerUpsert::update(
+                                    sid,
+                                    submit_kind_of(steer.message.kind),
+                                    TaskState::Failed.as_str(),
+                                );
+                                su.end_sequence = SeqSpec::BatchEnd;
+                                absorbed_updates.push(su);
+                            }
+                        }
+                        let extra_consume = if input_delivered {
+                            Vec::new()
+                        } else {
+                            input.persistent_id.into_iter().collect()
+                        };
+                        self.commit_failure_stop_batch(
+                            events,
+                            vec![update],
+                            extra_consume,
+                            absorbed_updates,
+                            &format!(
+                                "not executed because earlier task {} panicked",
+                                input.message.id
+                            ),
+                        )
+                        .await
+                        .and(Err(error))
                     } else {
                         self.session.append_batch(events).await.and(Err(error))
                     }
@@ -1380,7 +1428,7 @@ impl AgentRuntime {
             };
             if input.managed {
                 {
-                    let _guard = self.task_write_guard();
+                    let _guard = self.task_ledger_lock.lock().await;
                     self.mark_task_live(input.message.id, false);
                 }
                 self.notify_task_change();
@@ -1402,12 +1450,12 @@ impl AgentRuntime {
                     let mut cleanup_error = None;
                     if !input_delivered && !input.managed && input.visible {
                         if let Some(index) = pending_index {
-                            self.restore_pending_entry(index, input).await;
+                            self.restore_pending_entry(index, input.clone()).await;
                         } else if let Some(persistent_id) = input.persistent_id
                             && let Err(remove_error) =
                                 self.session.remove_pending_input(persistent_id).await
                         {
-                            self.restore_pending_entry(0, input).await;
+                            self.restore_pending_entry(0, input.clone()).await;
                             cleanup_error = Some(format!(
                                 "cannot discard failed exclusive input: {remove_error:#}"
                             ));
@@ -1415,10 +1463,7 @@ impl AgentRuntime {
                     }
                     let outcome = if let Some(cleanup_error) = cleanup_error {
                         TurnOutcome::Failed(format!("{error:#}; {cleanup_error}"))
-                    } else if matches!(
-                        error.downcast_ref::<TurnCancellation>(),
-                        Some(TurnCancellation::User)
-                    ) {
+                    } else if is_cancel_error(&error) {
                         TurnOutcome::Cancelled
                     } else {
                         TurnOutcome::Failed(format!("{error:#}"))
@@ -1426,14 +1471,17 @@ impl AgentRuntime {
                     (outcome, None)
                 }
             };
-            if outcome != TurnOutcome::Completed {
+            let targeted_user_cancel = input.managed
+                && outcome == TurnOutcome::Cancelled
+                && matches!(*cancel.borrow(), Some(TurnCancellation::TaskUser));
+            let continue_queue = outcome == TurnOutcome::Completed || targeted_user_cancel;
+            if !continue_queue {
                 self.stop_accepting_pending().await;
             }
             let _ = self.turn_completions.send(TurnCompletion {
                 submission_id,
                 outcome: outcome.clone(),
             });
-            let completed = outcome == TurnOutcome::Completed;
             if let Some(reply) = reply.take() {
                 let result = TurnResult {
                     submission_id,
@@ -1444,17 +1492,26 @@ impl AgentRuntime {
                 };
                 let _ = reply.send((result, self.session.head_sequence().await));
             }
-            if !completed {
+            if !continue_queue {
+                if self.task_session() {
+                    self.park_managed_queue_after_stop().await;
+                }
                 return;
             }
             let next = match self.take_next_pending_or_stop(&mut cancel).await {
                 Ok(next) => next,
                 Err(_) => {
                     self.stop_accepting_pending().await;
+                    if self.task_session() {
+                        self.park_managed_queue_after_stop().await;
+                    }
                     return;
                 }
             };
             let Some((index, next)) = next else {
+                if self.task_session() {
+                    self.park_managed_queue_after_stop().await;
+                }
                 return;
             };
             input = next;
@@ -1512,10 +1569,12 @@ impl AgentRuntime {
         prompt: String,
         content: Vec<UserContent>,
         delivery: InputDelivery,
-        input_delivered: &mut bool,
-        cancel: &mut watch::Receiver<Option<TurnCancellation>>,
-        budget: &mut TaskBudgetTracker,
+        control: &mut TurnLoopControl<'_>,
     ) -> Result<ToolLoopOutcome> {
+        let input_delivered = &mut *control.input_delivered;
+        let cancel = &mut *control.cancel;
+        let budget = &mut *control.budget;
+        let absorbed = &mut *control.absorbed;
         let _turn = self.turn.lock().await;
         let prompt = prompt.trim();
         if prompt.is_empty() {
@@ -1580,7 +1639,7 @@ impl AgentRuntime {
                 )
                 .await?;
             } else {
-                let _guard = self.task_write_guard();
+                let _guard = self.task_ledger_lock.lock().await;
                 self.append_user_input(
                     prompt.to_string(),
                     content,
@@ -1598,10 +1657,7 @@ impl AgentRuntime {
             Err(error) => {
                 let text = format!("{error:#}");
                 if let Some(task) = &delivery.task {
-                    let is_cancel = matches!(
-                        error.downcast_ref::<TurnCancellation>(),
-                        Some(TurnCancellation::User)
-                    );
+                    let is_cancel = is_cancel_error(&error);
                     let mut update = TaskLedgerUpsert::update(
                         delivery.pending_id.unwrap_or_default(),
                         task.kind,
@@ -1620,18 +1676,24 @@ impl AgentRuntime {
                     };
                     update.end_sequence = SeqSpec::BatchEnd;
                     let consume = delivery.pending_id.into_iter().collect::<Vec<_>>();
-                    {
-                        let _guard = self.task_write_guard();
+                    let batch = vec![
+                        EventKind::Error { text: text.clone() },
+                        EventKind::TurnFinished,
+                    ];
+                    if is_cancel {
+                        let _guard = self.task_ledger_lock.lock().await;
                         self.session
-                            .append_batch_with_tasks(
-                                vec![
-                                    EventKind::Error { text: text.clone() },
-                                    EventKind::TurnFinished,
-                                ],
-                                consume,
-                                vec![update],
-                            )
+                            .append_batch_with_tasks(batch, consume, vec![update])
                             .await?;
+                    } else {
+                        self.commit_failure_stop_batch(
+                            batch,
+                            vec![update],
+                            consume,
+                            Vec::new(),
+                            &format!("not executed because earlier task {} failed", task.input_id),
+                        )
+                        .await?;
                     }
                     return Err(error);
                 }
@@ -1641,7 +1703,6 @@ impl AgentRuntime {
         };
         *input_delivered = true;
 
-        let mut absorbed = Vec::new();
         let main_task_id = delivery.task.as_ref().and(delivery.pending_id);
         let result = if let Some(task) = &delivery.task {
             let context = TaskExecutionContext {
@@ -1655,7 +1716,7 @@ impl AgentRuntime {
                     cancel,
                     budget,
                     main_task_id,
-                    &mut absorbed,
+                    absorbed,
                 ))
                 .await
         } else {
@@ -1665,7 +1726,7 @@ impl AgentRuntime {
                 cancel,
                 budget,
                 None,
-                &mut absorbed,
+                absorbed,
             )
             .await
         };
@@ -1693,7 +1754,7 @@ impl AgentRuntime {
         &self,
         task: &ManagedDelivery,
         result: Result<ToolLoopOutcome>,
-        absorbed: Vec<PendingMessageEntry>,
+        absorbed: &[PendingMessageEntry],
         budget: &TaskBudgetTracker,
     ) -> Result<ToolLoopOutcome> {
         let pending_id =
@@ -1746,10 +1807,7 @@ impl AgentRuntime {
             ),
             Err(error) => {
                 let text = format!("{error:#}");
-                let is_cancel = matches!(
-                    error.downcast_ref::<TurnCancellation>(),
-                    Some(TurnCancellation::User)
-                );
+                let is_cancel = is_cancel_error(&error);
                 let budget_exceeded = error.downcast_ref::<BudgetExceeded>().cloned();
                 let cause = if is_cancel {
                     None
@@ -1798,14 +1856,72 @@ impl AgentRuntime {
                 updates.push(steer);
             }
         }
-        {
-            let _guard = self.task_write_guard();
+        if ledger_state == TaskState::Failed.as_str() {
+            self.commit_failure_stop_batch(
+                events,
+                updates,
+                Vec::new(),
+                Vec::new(),
+                &format!("not executed because earlier task {} failed", task.input_id),
+            )
+            .await?;
+        } else {
+            let _guard = self.task_ledger_lock.lock().await;
             self.session
                 .append_batch_with_tasks(events, Vec::new(), updates)
                 .await
                 .context("cannot persist managed task terminal boundary")?;
         }
         ret
+    }
+
+    async fn commit_failure_stop_batch(
+        &self,
+        events: Vec<EventKind>,
+        mut updates: Vec<TaskLedgerUpsert>,
+        extra_consume: Vec<i64>,
+        extra_updates: Vec<TaskLedgerUpsert>,
+        skipped_reason: &str,
+    ) -> Result<()> {
+        updates.extend(extra_updates);
+        let mut consume = extra_consume;
+        let _active = self.active_turn.lock().await;
+        let mut pending = self.pending.lock().await;
+        let mut skipped_ids = Vec::new();
+        for entry in &pending.messages {
+            if entry.managed {
+                if let Some(sid) = entry.persistent_id {
+                    let mut u = TaskLedgerUpsert::update(
+                        sid,
+                        submit_kind_of(entry.message.kind),
+                        TaskState::Unexecuted.as_str(),
+                    );
+                    u.reason = Some(skipped_reason.to_string());
+                    u.start_sequence = SeqSpec::None;
+                    u.end_sequence = SeqSpec::None;
+                    updates.push(u);
+                    consume.push(sid);
+                }
+                skipped_ids.push(entry.message.id);
+            }
+        }
+        {
+            let _guard = self.task_ledger_lock.lock().await;
+            self.session
+                .append_batch_with_tasks(events, consume, updates)
+                .await
+                .context("cannot persist failure-stop task boundary")?;
+            let skip_set: HashSet<u64> = skipped_ids.iter().copied().collect();
+            for id in &skip_set {
+                self.mark_task_live(*id, false);
+            }
+        }
+        pending
+            .messages
+            .retain(|entry| !skipped_ids.contains(&entry.message.id));
+        pending.accepting = false;
+        self.publish_pending(&pending);
+        Ok(())
     }
 
     async fn append_user_input(
@@ -1881,7 +1997,16 @@ impl AgentRuntime {
             update.start_sequence = SeqSpec::FirstEvent;
             task_updates.push(update);
         }
-        let _guard = (!task_updates.is_empty()).then(|| self.task_write_guard());
+        let absorbed_own_id = if task_updates.is_empty() {
+            None
+        } else {
+            entry.persistent_id.and_then(|sid| u64::try_from(sid).ok())
+        };
+        let _guard = if task_updates.is_empty() {
+            None
+        } else {
+            Some(self.task_ledger_lock.lock().await)
+        };
         if let Err(error) = self
             .append_user_input(
                 entry.message.text.clone(),
@@ -1897,6 +2022,9 @@ impl AgentRuntime {
             pending.messages.insert(index, entry);
             self.publish_pending(&pending);
             return Err(error);
+        }
+        if let Some(own) = absorbed_own_id {
+            self.mark_task_live(own, false);
         }
         drop(_guard);
         self.notify_task_change();
@@ -1948,6 +2076,27 @@ impl AgentRuntime {
 
     async fn stop_accepting_pending(&self) {
         self.pending.lock().await.accepting = false;
+    }
+
+    async fn park_managed_queue_after_stop(&self) {
+        let mut pending = self.pending.lock().await;
+        pending.accepting = false;
+        let parked_ids = pending
+            .messages
+            .iter()
+            .filter(|entry| entry.managed)
+            .map(|entry| entry.message.id)
+            .collect::<Vec<_>>();
+        if !parked_ids.is_empty() {
+            let _ledger = self.task_ledger_lock.lock().await;
+            for id in parked_ids {
+                self.mark_task_live(id, false);
+            }
+            self.set_task_reconcile_required(true);
+        }
+        self.publish_pending(&pending);
+        drop(pending);
+        self.notify_task_change();
     }
 
     async fn run_tool_loop(

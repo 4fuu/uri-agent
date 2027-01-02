@@ -265,8 +265,16 @@ On a task-mode runtime (including a task session reopened through `open_root` or
 `open_bound_root`), non-task submission methods and `start_exclusive` reject new
 plain inputs so managed and plain queues never mix, `resume_pending` returns
 `Ok(false)`, and `open_root` skips automatic `resume_pending` for task sessions.
-`task_reconcile_required()` is `true` when leftover non-terminal task records or
-pending inputs require explicit reconciliation before new tasks are accepted.
+`task_reconcile_required()` is `true` on reconcile opens, when leftover non-terminal task
+records or pending inputs exist, or when a non-targeted stop leaves queued items unexecuted.
+While it is `true`, `submit_task` rejects inside its admission locks with zero writes and the
+runtime does not start a worker on queued items until `reconcile_tasks()` succeeds.
+
+On task-session open with leftover durable `pending_inputs` (such as
+`open_task_root_for_reconcile`), those rows are passively restored into an inactive in-memory
+queue (`accepting = false`, no live-owner marker, no worker started). They remain
+non-terminal with `orphaned = true` in queries, and `cancel_task` can cancel them by ID as
+`CancelledQueued` before `reconcile_tasks()`.
 
 Durable task queries read committed SQLite rows rather than `broadcast` channels:
 
@@ -279,6 +287,10 @@ Durable task queries read committed SQLite rows rather than `broadcast` channels
   `start_sequence` / `end_sequence` sequence bounds, and `cause`
   (`TaskFailureKind`). `orphaned` is computed at query time: `true` for a
   non-terminal record that no live managed worker in this runtime currently owns.
+  Queries and ledger writers read/update SQLite state and live-ownership markers under
+  the same internal async mutex (`task_ledger_lock`), so concurrent submissions and
+  terminal commits are never observed half-applied and readers suspend on the mutex
+  instead of spinning while a SQL transaction is in flight.
 - `AgentRuntime::wait_for_task(input_id)` waits per ID using an internal payload-free
   `Notify` wakeup hint and re-reads SQLite on each wake. It returns immediately
   when the ID is unknown (`Ok(None)`), the record is already terminal, or the
@@ -310,32 +322,41 @@ installed output validator when `output_schema` is `Some`; `input_id` and `outpu
 stored in one SQLite transaction with the `pending_inputs` row and the initial
 `task_records('queued')` row, and `output_schema` is immediately queryable via
 `task_result(input_id)` before the task starts. `submit_task` requires a task session opened
-through `open_task_root` (owner and binding verified by that open). Sessions with
-`task_reconcile_required() == true` reject `submit_task` before any write.
+through `open_task_root` or `open_task_root_for_reconcile` (owner and binding verified by that
+open). `task_reconcile_required()` is checked again inside the admission locks before any
+SQLite write, so a concurrent failure or non-targeted stop cannot be followed by a stale
+admission that restarts the stopped queue.
 
-`AgentRuntime::cancel_task(input_id)` returns `TaskCancelResult`:
+`AgentRuntime::cancel_task(input_id)` requires task authorization (`task_session` and opened
+via `open_task_root` or `open_task_root_for_reconcile`); otherwise it returns `NotFound` and
+touches nothing. It returns `TaskCancelResult`:
 
-- `CancelledQueued`: the input was still queued and unclaimed. `pending_inputs` deletion and
-  its terminal `Cancelled` ledger row commit in one SQLite transaction before removing it
+- `CancelledQueued`: the input was still queued and unclaimed (including an inactive parked
+  queue item after a non-targeted stop or passive restore on open). `pending_inputs` deletion
+  and its terminal `Cancelled` ledger row commit in one SQLite transaction before removing it
   from the in-memory queue; no `User` or `TurnFinished` events are written, and both
   `start_sequence` and `end_sequence` remain `None`. It never executes later, even on reopen.
-- `CancellationRequested`: the input owns the active/claimed turn, and a `TurnCancellation::User`
-  signal was sent only to that turn's watch channel. If it has not yet been delivered into the
-  transcript (for example while `backend.prepare()` is running), the worker consumes and
-  deletes its `pending_inputs` row in one transaction with `[Error, TurnFinished]` and its
-  `Cancelled` ledger row (never restoring it to the in-memory queue). Its `start_sequence` is
-  the `Error` sequence (`FirstEvent` of that batch) and `end_sequence` is the `TurnFinished`
-  sequence (`BatchEnd`), so replaying `[start_sequence, end_sequence]` yields exactly those two
-  events and never overlaps adjacent turns' intervals. Once delivered, cancellation keeps its
-  original `start_sequence` and pairs unexecuted tool calls as failed results before writing
-  `TurnFinished` and terminal ledger state in one transaction.
+- `CancellationRequested`: the input owns the active/claimed turn, and a targeted user
+  cancellation signal (`TaskUser`, distinct from global `User` and `Shutdown` and never
+  overwriting an already-pending stronger signal) was sent only to that turn's watch channel.
+  If it has not yet been delivered into the transcript (for example while `backend.prepare()`
+  is running), the worker consumes and deletes its `pending_inputs` row in one transaction with
+  `[Error, TurnFinished]` and its `Cancelled` ledger row (never restoring it to the in-memory
+  queue). Its `start_sequence` is the `Error` sequence (`FirstEvent` of that batch) and
+  `end_sequence` is the `TurnFinished` sequence (`BatchEnd`), so replaying
+  `[start_sequence, end_sequence]` yields exactly those two events and never overlaps adjacent
+  turns' intervals. Once delivered, cancellation keeps its original `start_sequence` and pairs
+  unexecuted tool calls as failed results before writing `TurnFinished` and terminal ledger
+  state in one transaction. Only this targeted user cancellation continues the managed queue.
 - `Absorbed { main_input_id }`: the input was absorbed by a main task (`absorbed_by` is set).
   Nothing is cancelled or interrupted; the caller gets the main task's ID.
 - `AlreadySettled`: the record is already terminal; its committed outcome is unchanged and a
   later cancel never affects the next task.
-- `NotFound`: no such `input_id` in this session (also returned on non-task sessions).
-- `Orphaned`: a non-terminal ledger row with no live owner in this runtime (for example after
-  process interruption, outside the live queue). No cancel signal is sent; reconcile explicitly.
+- `NotFound`: no such `input_id` in this session, a non-task session, or a task session not
+  opened through an authorized task open (`open_root` or `open_bound_root`).
+- `Orphaned`: a non-terminal ledger row that is neither in this runtime's in-memory queue nor
+  its active/claimed turn (for example a `Running` row left by process interruption). No cancel
+  signal and no ledger change is made; use `reconcile_tasks()`.
 
 Absorbed steers are marked `Absorbed` with `absorbed_by` in the same transaction that consumes
 their `pending_inputs` row and writes their transcript events, never reset the main turn's
@@ -366,10 +387,84 @@ provider `ModelFailure` `Timeout` to `ModelTimeout` and other model failures to 
 `Other`). `TaskFailure` is not a `ModelFailure`, so model-hook rejections and hook timeouts are
 not retried automatically.
 
-In the current slice a non-`Completed` managed turn stops its worker, and not-yet-run queue
-items remain durable and are never auto-run by `resume_pending` on task sessions. Explicit queue
-continuation on user-targeted cancellation and explicit `Unexecuted` terminal marking on
-failure are added together with `reconcile_tasks` next.
+### Queue continuation, failure stop, and explicit reconciliation
+
+A managed worker continues to the next pending managed input when its current turn finishes
+`Completed`, or when it ends `Cancelled` from targeted `cancel_task` (`TaskUser`). Every
+subsequent turn receives a fresh `watch` cancellation channel, so A's cancellation is never
+observed by B, and a late `cancel_task` on already-settled A returns `AlreadySettled` without
+touching B. A `Steer` still unabsorbed in the queue when its main turn is cancelled continues as
+its own independent managed turn with `absorbed_by = None`, its own `input_id` in
+`current_task_context()`, its own `output_schema`, and its own `TaskOptions.budget`.
+
+Global cancellation (`interrupt_turn` / `handle.cancel()`, `User`) and `shutdown` (`Shutdown`)
+do not start another round from a managed queue. After a non-targeted stop with remaining queue
+items, `task_reconcile_required()` becomes `true`, `pending.accepting` becomes `false`, and
+remaining `Queued` rows stay non-terminal in `pending_inputs` and the inactive in-memory queue
+but lose live ownership (`orphaned = true`, so `wait_for_task` returns immediately instead of
+blocking forever). They can be cancelled individually by ID (`CancelledQueued`) or settled by
+`reconcile_tasks()` before new `submit_task` calls are admitted again. The interrupted task's
+own ledger state follows existing cancellation semantics (`Cancelled` for `User`; existing
+`Shutdown` handling, which failure-stops queued items as `Unexecuted`).
+
+A managed failure (`Failed` from model failure, budget exceeded, `InvalidOutput`, pre-delivery
+failure, or panic) stops queue draining and commits in one `IMMEDIATE` SQLite transaction:
+
+- the failure batch (`Error` + `TurnFinished`), with the main task `Failed` (`reason`, typed
+  `cause`, `budget` report when budget tracking is enabled, `end_sequence = BatchEnd`);
+- absorbed steers' `Failed` rows (`end_sequence = BatchEnd`, `absorbed_by` unchanged; their
+  `text`, `reason`, `cause`, and `budget` stay `NULL` in storage and resolve from the main row);
+- every still-queued managed item as `Unexecuted` with `start_sequence = None`,
+  `end_sequence = None` (never a `BatchEnd` fallback to a previous turn's head), a `reason`
+  naming the failed `input_id`, and deletion of its `pending_inputs` row in that transaction.
+
+After commit, managed entries are removed from `pending.messages`, live-ownership markers for
+skipped items are cleared, and waiters are notified. Because no non-terminal leftovers remain,
+`task_reconcile_required()` stays `false`; `resume_pending` returns `Ok(false)` and plain
+`submit` is rejected on task sessions, so skipped items never run implicitly. A later explicit
+`submit_task` starts a fresh independent task with its own budget and schema.
+
+Sequence bounds and panic safety:
+
+- Failures, panics, and targeted cancellations before delivery write only
+  `[Error, TurnFinished]` with `start_sequence = FirstEvent` and `end_sequence = BatchEnd`
+  (an exact two-event interval with no `User` event that never overlaps adjacent turns), and
+  delete the task's `pending_inputs` row in that same transaction.
+- Failures, panics, and cancellations after delivery preserve the original `start_sequence`
+  and set `end_sequence = BatchEnd`. Post-delivery panic never re-consumes the main input's
+  already-deleted `pending_inputs` row; pre-delivery panic consumes it exactly once.
+- Panics from the output validator, `backend.prepare()`, or `backend.complete()` are caught
+  inside the worker and persisted as `Failed` with `cause = TaskFailureKind::Other` and
+  `reason = "turn worker panicked"` (queued items become `Unexecuted`), while absorbed steers
+  become terminal `Failed` and a subsequent explicit `submit_task` still runs.
+
+`AgentRuntime::reconcile_tasks(self: &Arc<Self>) -> Result<usize>` performs explicit crash or
+leftover-queue reconciliation and returns the number of non-terminal task rows it transitioned
+to terminal states. It never runs implicitly on open or query (there is no `start_next_task`):
+
+- It requires task authorization (`task_session` and an `open_task_root*` open) and no running
+  worker turn; otherwise it returns `Err` without writing. It holds `active_turn` and `pending`
+  locks across its single reconciliation transaction so `submit_task` and `cancel_task` cannot
+  interleave.
+- Already-terminal rows are never modified, so a task cancelled with `cancel_task(B)` before
+  reconcile remains `Cancelled`.
+- Non-terminal `Running` main tasks become `Interrupted` with `reason` stating that outcome is
+  unknown and tool side effects may already have occurred (original `start_sequence`
+  preserved, `end_sequence = BatchEnd` of the reconciliation batch). Non-terminal absorbed rows
+  become `Interrupted` with `end_sequence = BatchEnd`. Remaining non-terminal `Queued` tasks
+  become `Unexecuted` with `start_sequence = None` and `end_sequence = None`.
+- Only unpaired tool calls of managed tasks are repaired: assistant `ToolCall`s in model
+  history that have no `ToolResult` and correspond to `EventKind::ToolCall` events at or after
+  the earliest non-terminal running managed task's `start_sequence` receive `failed: true`
+  `ToolResult` and `ModelMessage` events in that same transaction. The repair text states
+  outcome is unknown and side effects may already have occurred (never claiming side effects
+  did not happen). Already-paired tool results and calls outside managed task intervals are
+  not duplicated or altered. A trailing `TurnFinished` is written when repair events or an
+  interrupted turn require a clean boundary.
+- Consumed `pending_inputs` rows are deleted in the same transaction. After commit, in-memory
+  managed queue entries and live-ownership markers are cleared, `task_reconcile_required` is
+  set to `false`, and waiters are notified. No worker is started and no old prompt is replayed;
+  subsequent `submit_task` requests see model `history` with paired tool calls and results.
 
 ## Context
 
