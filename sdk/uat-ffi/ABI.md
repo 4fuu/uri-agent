@@ -212,7 +212,10 @@ SQLite runs there, not in the host proxy. There is no in-process fallback.
   starts `WindowsPowerShell\v1.0\powershell.exe` under `GetSystemDirectoryW()`
   without searching `PATH` or the working directory. The worker assigns the
   shell to a kill-on-close Job Object after spawn and before sending the script.
-  This leaves a startup window before assignment. Private paths reject reparse points and linked or
+  This leaves a startup window before assignment. After approval the SDK loads
+  the Utility and Management modules from their manifests under `$PSHOME`
+  before sending the approved text. This avoids slow command discovery with
+  a cold module analysis cache. Private paths reject reparse points and linked or
   nonregular private files. Read protection compares local-volume identity
   (volume serial and file ID); network/UNC redirectors are not supported.
   `read` reads the checked regular-file handle directly.

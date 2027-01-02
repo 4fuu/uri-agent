@@ -1,4 +1,5 @@
 """Run after cargo build with psutil installed. Exercise the native library and worker."""
+import base64
 import ctypes as c
 import json
 import os
@@ -25,6 +26,9 @@ class Provider(BaseHTTPRequestHandler):
         last = body['messages'][-1]
         if last['role'] == 'tool':
             assert expected in str(last['content']), last
+            if windows and mode == 'exit':
+                assert last['content'].splitlines() == ['exit_code: 17', 'out'], last
+                print('verified exit 17 and out')
             delta, reason = dict(content='done'), 'stop'
         else:
             fn = dict(name='bash', arguments=json.dumps(arguments))
@@ -142,11 +146,15 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         if windows:
             if mode == 'timeout':
                 delay = 8
-            script = ("$ErrorActionPreference = 'Stop'; "
+            child_script = (r'Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1" -ErrorAction Stop; '
+                            r'Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1" -ErrorAction Stop; '
+                            'Set-Content child_pid $PID; Move-Item child_pid started; '
+                            f'Start-Sleep {delay}; Set-Content continued_child yes')
+            encoded = base64.b64encode(child_script.encode('utf-16le')).decode('ascii')
+            script = ("$ErrorActionPreference = 'Stop'; Set-Content invoked yes; "
                       "$p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
                       "-WorkingDirectory $PWD.Path -PassThru -ArgumentList '-NoProfile -NonInteractive "
-                      "-Command Set-Content child_pid $PID; Move-Item child_pid started; "
-                      f"Start-Sleep {delay}; Set-Content continued_child yes'; "
+                      f"-EncodedCommand {encoded}'; "
                       "while (!(Test-Path started)) { if ($p.HasExited) { exit 1 }; Start-Sleep -Milliseconds 10 }; "
                       "if ([int](Get-Content started) -ne $p.Id) { exit 2 }; "
                       "Move-Item started ready; ")
@@ -213,6 +221,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         assert rc == (5 if mode in ('kill', 'stopped') else 0), rc
         if mode in ('deny', 'unselected'):
             assert not (cwd / 'ready').exists()
+            assert not (cwd / 'invoked').exists()
         if mode in ('background', 'timeout', 'cancel', 'kill', 'stopped'):
             pid = int((cwd / 'ready').read_text().strip())
             assert pid > 0

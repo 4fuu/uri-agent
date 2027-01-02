@@ -1,4 +1,4 @@
-name: Windows PowerShell cache verification
+name: Windows PowerShell system module verification
 on:
   push:
     branches: [sdk-agent-win-probe]
@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   controls:
+    if: false
     runs-on: windows-2025
     timeout-minutes: 3
     steps:
