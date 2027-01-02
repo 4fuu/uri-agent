@@ -90,6 +90,10 @@ pub struct AgentOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub hooks: Option<Hooks>,
+    #[serde(default)]
+    pub queue: bool,
+    #[serde(default)]
+    pub reconcile_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,6 +175,49 @@ pub enum Open {
     Legacy(Request),
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Id(pub u64);
+
+impl TryFrom<String> for Id {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n != 0 && n.to_string() == value)
+            .map(Id)
+            .ok_or("invalid task ID")
+    }
+}
+
+impl From<Id> for String {
+    fn from(id: Id) -> String {
+        id.0.to_string()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Get {
+        input_id: Id,
+    },
+    Wait {
+        input_id: Id,
+    },
+    List {
+        after_input_id: Option<Id>,
+        limit: Option<usize>,
+    },
+    Cancel {
+        op_id: Option<Id>,
+        input_id: Option<Id>,
+    },
+    Reconcile {},
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Control {
     Submit {
@@ -179,10 +226,16 @@ pub enum Control {
     },
     Input {
         id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<uat_core::types::SubmitKind>,
         content: Vec<PromptContent>,
         output_schema: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         budget: Option<Budget>,
+    },
+    Command {
+        id: u64,
+        command: Command,
     },
     Cancel(u64),
     Answer {
@@ -197,6 +250,20 @@ pub enum Control {
 pub enum Reply {
     Ready(String),
     ReadyV3(String),
+    Accepted {
+        id: u64,
+        input_id: u64,
+        kind: uat_core::types::SubmitKind,
+    },
+    Task {
+        id: u64,
+        status: i32,
+        json: Option<String>,
+    },
+    Result {
+        id: u64,
+        result: Result<String, i32>,
+    },
     Update {
         id: u64,
         json: String,
