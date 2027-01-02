@@ -148,7 +148,11 @@ model request. A turn that produces its final assistant answer without needing
 another request within the limit finishes `Completed`; a turn that needs
 another model call after reaching the limit stops before dispatching that call.
 A budget-blocked retry stops immediately without sleeping or emitting a
-`ModelRetry` event for the blocked attempt.
+`ModelRetry` event for the blocked attempt. Budget is only checked when a model
+request will actually be made: cancellation (already signalled or delivered to
+the request), non-retryable failures, and failures whose retry policy is
+exhausted keep their real outcome rather than being reported as budget
+exceeded.
 
 `max_tokens` and `max_cost_usd` bound reported consumption from model usage
 reports, using the same accounting as `Usage` session events:
