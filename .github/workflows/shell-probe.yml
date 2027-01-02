@@ -22,19 +22,35 @@ jobs:
               minimal['PATH'] = cwd
               options = ['WINDIR','COMSPEC','PATHEXT','APPDATA','LOCALAPPDATA','PSMODULEPATH','PROGRAMFILES','PROGRAMDATA','HOMEDRIVE','HOMEPATH','PUBLIC','USERNAME','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','OS','SYSTEMDRIVE']
               options += ['PATH','PROGRAMFILES(X86)','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','COMMONPROGRAMW6432','PROGRAMW6432','COMPUTERNAME','USERDOMAIN','ALLUSERSPROFILE','LOGONSERVER','USERDOMAIN_ROAMINGPROFILE','PROCESSOR_IDENTIFIER','PROCESSOR_LEVEL','PROCESSOR_REVISION','PSExecutionPolicyPreference']
-              def check(pair):
-                  case, mode = pair
-                  env = minimal.copy()
-                  if case == 'normal': env = None
-                  elif case == 'standard': env.update({k:os.environ[k] for k in options if k in os.environ})
-                  elif case == 'case': env['SystemRoot'] = env.pop('SYSTEMROOT')
-                  elif case != 'original': env[case] = os.environ.get(case,'')
-                  args, data = {'direct':([*base,src.decode()],None),'stdin':([*base,'-'],src),'crlf':([*base,'-'],src+b'\r\n'),'version':([exe,'-NoProfile','-NonInteractive','-Command','exit 17'],None)}[mode]
+              def check(keys, label='subset', command=src):
+                  env = None if keys is None else minimal | {k:os.environ[k] for k in keys if k in os.environ}
                   t = time.monotonic()
                   try:
-                      p = sp.run(args,input=data,env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW,capture_output=True,timeout=8)
-                      print(case,mode,round(time.monotonic()-t,2),p.returncode,p.stdout[:60],len(p.stderr),flush=True)
+                      p = sp.run([*base,'-'],input=command,env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW,capture_output=True,timeout=5)
+                      print(label, len(env or {}),round(time.monotonic()-t,2),p.returncode,len(p.stdout),len(p.stderr),flush=True)
+                      return p.returncode == 17
                   except sp.TimeoutExpired:
-                      print(case,mode,'timeout',flush=True)
+                      print(label, len(env or {}),'timeout',flush=True)
+                      return False
+              check(None,'inherited')
+              keys = sorted(set(os.environ) - {'SYSTEMROOT','TEMP','TMP','USERPROFILE'})
+              print('system entries',sorted(set(options)&set(keys)))
+              check(keys,'copied')
+              check([], 'minimal')
+              check([], 'console', b'[Console]::WriteLine(123); exit 17')
+              check([], 'output', b'123; exit 17')
+              check([], 'sleep', b'Start-Sleep -Milliseconds 10; exit 17')
+              check([], 'autoload', b'$PSModuleAutoLoadingPreference="None"; Write-Output out; exit 17')
               with concurrent.futures.ThreadPoolExecutor(4) as pool:
-                  list(pool.map(check,[(case,mode) for case in ['normal','standard','original','case','PATH','PROGRAMFILES(X86)','PROGRAMW6432'] for mode in ['direct','stdin','crlf','version']]))
+                  for step in range(15):
+                      if len(keys)<=1: break
+                      groups=[keys[i::4] for i in range(4) if keys[i::4]]
+                      result=list(pool.map(check,groups))
+                      if any(result): keys=groups[result.index(True)]
+                      else:
+                          for group in groups:
+                              smaller = sorted(set(keys)-set(group))
+                              if check(smaller): keys=smaller
+                          if not any(len(set(keys)&set(g))==0 for g in groups): break
+              print('remaining names',keys)
+              check(keys,'narrowed')
