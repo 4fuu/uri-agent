@@ -215,11 +215,29 @@ pub trait ToolCatalogSource: Send + Sync {
     async fn catalog_entries(&self) -> Result<Vec<ToolCatalogEntry>>;
 }
 
+/// One registered tool invocation, before execution or remote routing.
+#[cfg(feature = "agent")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolAuthorization {
+    pub session_id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[cfg(feature = "agent")]
+pub(crate) type ToolAuthorizer = Arc<
+    dyn Fn(ToolAuthorization) -> futures_util::future::BoxFuture<'static, Result<bool>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 pub struct ModelToolRegistry {
     tools: BTreeMap<String, Arc<dyn ModelTool>>,
     catalog_sources: Vec<Arc<dyn ToolCatalogSource>>,
     allowed: RwLock<Option<HashSet<String>>>,
+    #[cfg(feature = "agent")]
+    pub(crate) authorization: Option<(String, ToolAuthorizer)>,
 }
 
 impl ModelToolRegistry {
@@ -447,6 +465,26 @@ impl ModelToolRegistry {
         let cancel = TOOL_CANCEL
             .try_with(Clone::clone)
             .unwrap_or_else(|_| CancellationToken::new());
+        #[cfg(feature = "agent")]
+        if let Some((session_id, authorize)) = &self.authorization {
+            let allowed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("tool authorization cancelled: {name}"),
+                decision = async {
+                    authorize(ToolAuthorization {
+                        session_id: session_id.clone(),
+                        name: name.to_owned(),
+                        arguments: arguments.clone(),
+                    }).await
+                } => decision.map_err(|_| anyhow!("tool authorization failed: {name}"))?,
+            };
+            if cancel.is_cancelled() {
+                bail!("tool authorization cancelled: {name}");
+            }
+            if !allowed {
+                bail!("tool authorization denied: {name}");
+            }
+        }
         tool.execute_cancellable(arguments, &cancel).await
     }
 }

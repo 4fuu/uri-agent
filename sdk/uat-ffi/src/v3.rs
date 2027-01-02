@@ -1,0 +1,261 @@
+use super::*;
+use uat_core::types::{AgentPrompt, PromptContent, SystemPromptSelection};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    content: Vec<PromptContent>,
+}
+
+#[repr(C)]
+pub struct Frame {
+    input_id: u64,
+    kind: u32,
+    status: i32,
+    token: [u8; 32],
+    bytes: *mut u8,
+    len: usize,
+}
+
+/// # Safety
+/// Requires readable UTF-8 JSON and disjoint writable output slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_open(
+    options: *const c_char,
+    out: *mut *mut Turn,
+    id: *mut *const c_char,
+) -> i32 {
+    boundary(|| unsafe {
+        if out.is_null() || id.is_null() {
+            return Err(INVALID);
+        }
+        out.write(ptr::null_mut());
+        id.write(ptr::null());
+        let opts: Box<AgentOptions> = serde_json::from_str(&text(options)?).map_err(|_| INVALID)?;
+        let mut seen = std::collections::HashSet::new();
+        if [
+            &opts.model,
+            &opts.endpoint,
+            &opts.key,
+            &opts.cwd,
+            &opts.data,
+        ]
+        .into_iter()
+        .chain(opts.provider.iter())
+        .chain(opts.resume.iter())
+        .any(|s| s.trim().is_empty() || s.contains('\0'))
+            || !Path::new(&opts.cwd).is_absolute()
+            || !Path::new(&opts.data).is_absolute()
+            || opts.context_window == Some(0)
+            || opts.max_output_tokens == Some(0)
+            || opts.api.as_deref().is_some_and(|api| {
+                !matches!(
+                    api,
+                    "openai-completions"
+                        | "openai-responses"
+                        | "anthropic-messages"
+                        | "google-generative-ai"
+                )
+            })
+            || matches!(&opts.system_prompt, SystemPromptSelection::Append(s) | SystemPromptSelection::Replace(s) if s.trim().is_empty())
+            || opts.tools.iter().any(|name| {
+                !matches!(
+                    name.as_str(),
+                    "read" | "write" | "edit" | "bash" | "grep" | "apply_patch"
+                ) || !seen.insert(name)
+            })
+        {
+            return Err(INVALID);
+        }
+        let req = Open::Agent { v3: opts };
+        let bytes = encode(&req).map_err(|_| INVALID)?;
+        let session = Box::new(Turn::start(req, bytes).map_err(|_| FAILED)?);
+        id.write(session.session_id.as_ptr());
+        out.write(Box::into_raw(session));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Requires a live session, readable JSON and disjoint writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_submit(
+    session: *const Turn,
+    input: *const c_char,
+    id: *mut u64,
+) -> i32 {
+    boundary(|| unsafe {
+        if id.is_null() {
+            return Err(INVALID);
+        }
+        id.write(0);
+        let session = session.as_ref().filter(|s| s.v3).ok_or(INVALID)?;
+        let input: Input = serde_json::from_str(&text(input)?).map_err(|_| INVALID)?;
+        if !session.image_input
+            && input
+                .content
+                .iter()
+                .any(|p| matches!(p, PromptContent::Image { .. }))
+        {
+            return Err(INVALID);
+        }
+        let prompt = AgentPrompt::from_content(input.content);
+        prompt.validate().map_err(|_| INVALID)?;
+        id.write(session.submit(|id| Control::Input {
+            id,
+            content: prompt.content,
+        })?);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Requires a live session and disjoint writable frame. Never overlap close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i32 {
+    boundary(|| unsafe {
+        if out.is_null() {
+            return Err(INVALID);
+        }
+        out.write(Frame {
+            input_id: 0,
+            kind: 0,
+            status: OK,
+            token: [0; 32],
+            bytes: ptr::null_mut(),
+            len: 0,
+        });
+        let session = session.as_ref().ok_or(INVALID)?;
+        let id = {
+            let mut state = session.state.lock().map_err(|_| FAILED)?;
+            if state.broken {
+                return Err(UNKNOWN);
+            }
+            if !session.v3 || !state.active || state.waiting {
+                return Err(INVALID);
+            }
+            state.waiting = true;
+            state.id
+        };
+        let mut reader = Reader {
+            session,
+            deadline: None,
+        };
+        let (reply, mut state) = loop {
+            let reply = decode(&mut reader);
+            let state = session.state.lock().map_err(|_| FAILED)?;
+            if session.cancelled.load(Ordering::Acquire)
+                && matches!(reply, Ok(Reply::Approval { id: target, .. }) if target == id)
+            {
+                continue;
+            }
+            break (reply, state);
+        };
+        state.waiting = false;
+        (*out).input_id = id;
+        let value = match reply {
+            Ok(Reply::Update { id: target, json }) if target == id => {
+                (*out).kind = 1;
+                json
+            }
+            Ok(Reply::Approval {
+                id: target,
+                request,
+                json,
+            }) if target == id && state.pending.is_none() => {
+                let mut token = [0; 32];
+                if getrandom::fill(&mut token).is_err() {
+                    state.broken = true;
+                    session.terminate();
+                    return Err(UNKNOWN);
+                }
+                state.pending = Some((request, token));
+                (*out).kind = 2;
+                (*out).token = token;
+                json
+            }
+            Ok(Reply::Settled { id: target, result })
+                if target == id && matches!(result, Ok(_) | Err(FAILED | CANCELLED)) =>
+            {
+                state.active = false;
+                state.pending = None;
+                match result {
+                    Ok(text) => text,
+                    Err(status) => {
+                        (*out).status = status;
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {
+                state.broken = true;
+                state.active = false;
+                state.pending = None;
+                session.terminate();
+                return Err(UNKNOWN);
+            }
+        };
+        let bytes = value.into_bytes().into_boxed_slice();
+        (*out).len = bytes.len();
+        (*out).bytes = Box::into_raw(bytes).cast();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Requires a live session and 32 readable token bytes. Never overlap close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_decide(
+    session: *const Turn,
+    id: u64,
+    token: *const [u8; 32],
+    allow: u32,
+) -> i32 {
+    boundary(|| unsafe {
+        let session = session.as_ref().ok_or(INVALID)?;
+        let token = token.as_ref().ok_or(INVALID)?;
+        let mut state = session.state.lock().map_err(|_| FAILED)?;
+        let (request, expected) = state.pending.ok_or(INVALID)?;
+        if state.id != id
+            || token != &expected
+            || allow > 1
+            || session.cancelled.load(Ordering::Acquire)
+        {
+            return Err(INVALID);
+        }
+        let frame = encode(&Control::Decide {
+            id,
+            request,
+            allow: allow == 1,
+        })
+        .map_err(|_| FAILED)?;
+        state.pending = None;
+        if session.socket.send(frame, Instant::now() + TICK).is_err() {
+            state.broken = true;
+            session.terminate();
+            return Err(UNKNOWN);
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Requires a live session. Never overlap close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_cancel(session: *const Turn, id: u64) -> i32 {
+    boundary(|| unsafe { session.as_ref().filter(|s| s.v3).ok_or(INVALID)?.cancel(id) })
+}
+
+/// # Safety
+/// Pass the exact pointer and length from a successful v3 read once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_free(bytes: *mut u8, len: usize) {
+    unsafe { uat_v2_free(bytes, len) }
+}
+
+/// # Safety
+/// Consumes the live session exclusively, invalidating its borrowed ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_close(session: *mut Turn) -> i32 {
+    unsafe { uat_v2_close(session) }
+}

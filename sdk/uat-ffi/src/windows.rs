@@ -228,7 +228,7 @@ fn worker() -> io::Result<PathBuf> {
     Ok(library.canonicalize()?.with_file_name("uat-worker.exe"))
 }
 
-pub fn spawn() -> io::Result<(Child, Socket)> {
+pub fn spawn(v3: bool) -> io::Result<(Child, Socket)> {
     let path = worker()?;
     let exe: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let cwd: Vec<_> = path
@@ -246,6 +246,7 @@ pub fn spawn() -> io::Result<(Child, Socket)> {
     let mut env = Vec::new();
     for key in [
         "HOME",
+        "PATH",
         "SSL_CERT_DIR",
         "SSL_CERT_FILE",
         "SystemRoot",
@@ -255,6 +256,8 @@ pub fn spawn() -> io::Result<(Child, Socket)> {
         "USERPROFILE",
     ] {
         let value = match key {
+            "PATH" if v3 => Some(path.parent().unwrap().as_os_str().to_owned()),
+            "PATH" => None,
             "UAT_WORKER_PIPE" => Some(OsString::from(&name)),
             _ => std::env::var_os(key),
         };

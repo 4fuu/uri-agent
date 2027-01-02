@@ -64,10 +64,10 @@ fn check(code: i32) -> io::Result<()> {
     Ok(())
 }
 
-pub fn launch(worker: &Path, peer: UnixStream) -> io::Result<Child> {
+pub fn launch(worker: &Path, peer: UnixStream, v3: bool) -> io::Result<Child> {
     let path = CString::new(worker.as_os_str().as_bytes())?;
     let argv = [path.as_ptr().cast_mut(), ptr::null_mut()];
-    let env = ENV
+    let mut env = ENV
         .into_iter()
         .filter_map(|key| {
             let mut entry = format!("{key}=").into_bytes();
@@ -75,6 +75,9 @@ pub fn launch(worker: &Path, peer: UnixStream) -> io::Result<Child> {
             Some(CString::new(entry))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if v3 {
+        env.push(CString::new(format!("PATH={}", super::AGENT_PATH))?);
+    }
     let mut envp: Vec<_> = env.iter().map(|v| v.as_ptr().cast_mut()).collect();
     envp.push(ptr::null_mut());
 

@@ -103,6 +103,25 @@ impl DirectModelBuilder {
         self
     }
 
+    /// Override only image input support. Without this call the catalog decides.
+    pub fn image_input(mut self, enabled: bool) -> Self {
+        let mut inputs = self
+            .model
+            .metadata
+            .get("input")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| vec![Value::from("text")]);
+        inputs.retain(|input| input != "image");
+        if enabled {
+            inputs.push(Value::from("image"));
+        }
+        self.model
+            .metadata
+            .insert("input".into(), Value::Array(inputs));
+        self
+    }
+
     /// Requests a thinking level. Non-off levels mark the model as reasoning
     /// and allow the requested level through request clamping.
     pub fn thinking(mut self, level: ThinkingLevel) -> Self {
@@ -610,6 +629,15 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn direct_image_input_requires_opt_in() {
+        let builder = DirectModelBuilder::new("mock-model", "https://example.test/v1", "test-key");
+        assert!(!builder.build().await.unwrap().accepts_image_input());
+        let enabled = builder.image_input(true);
+        assert!(enabled.build().await.unwrap().accepts_image_input());
+        assert!(enabled.catalog_model().accepts_input("text"));
+    }
+
     #[test]
     fn limits_reflect_configured_window_and_output_tokens() {
         let builder = DirectModelBuilder::new("mock-model", "https://example.test/v1", "test-key")
@@ -715,6 +743,7 @@ mod tests {
                     "models": [{
                         "id": "catalog-model",
                         "name": "Catalog Model",
+                        "input": ["text", "image", "audio"],
                         "contextWindow": 64_000,
                         "maxTokens": 8_192
                     }]
@@ -738,6 +767,11 @@ mod tests {
         assert_eq!(model.api, "openai-completions");
         assert_eq!(builder.limits().context_window, 64_000);
         assert_eq!(builder.limits().max_tokens, 8_192);
+        assert!(model.accepts_input("image"));
+        let without_images = builder.clone().image_input(false).catalog_model();
+        assert!(!without_images.accepts_input("image"));
+        assert!(without_images.accepts_input("audio"));
+        assert!(without_images.accepts_input("text"));
 
         let backend = builder.build().await.unwrap();
         let response = complete_text(&backend).await.unwrap();
