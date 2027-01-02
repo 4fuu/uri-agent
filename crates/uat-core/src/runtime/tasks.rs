@@ -5,9 +5,9 @@ use super::budget::{
 };
 use crate::catalog::{ModelCost, ModelCostTier};
 use crate::model::ModelFailureKind;
-use crate::session::{RawTaskRecord, SeqSpec, TaskLedgerUpsert};
+use crate::session::{EventKind, PendingInput, RawTaskRecord, SeqSpec, TaskLedgerUpsert};
 use crate::types::SubmitKind;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 pub(crate) const TASK_SESSION_MARKER: &str = "uat-core/task-session/v1";
@@ -15,22 +15,6 @@ pub const MAX_TASK_PAGE_SIZE: usize = 512;
 
 pub(crate) fn task_session_marker_value() -> Value {
     json!({"version": 1})
-}
-
-pub(crate) struct TaskWriteGuard<'a> {
-    epoch: &'a std::sync::atomic::AtomicU64,
-}
-
-impl<'a> TaskWriteGuard<'a> {
-    pub(crate) fn from_epoch(epoch: &'a std::sync::atomic::AtomicU64) -> Self {
-        Self { epoch }
-    }
-}
-
-impl Drop for TaskWriteGuard<'_> {
-    fn drop(&mut self) {
-        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
 }
 
 tokio::task_local! {
@@ -482,9 +466,7 @@ impl super::AgentRuntime {
         if !self.task_session() || !self.task_authorized() {
             bail!("submit_task requires a task session opened via open_task_root");
         }
-        if self.task_reconcile_required() {
-            bail!("task session requires reconcile_tasks before submitting new tasks");
-        }
+
         options.validate()?;
         if options.output_schema.is_some() && self.task_output_validator().is_none() {
             bail!("task output_schema requires a task output validator");
@@ -500,6 +482,9 @@ impl super::AgentRuntime {
         let (id, admitted_kind) = {
             let _active = self.active_turn.lock().await;
             let mut pending = self.pending.lock().await;
+            if self.task_reconcile_required() {
+                bail!("task session requires reconcile_tasks before submitting new tasks");
+            }
             if self
                 .shutting_down
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -511,7 +496,7 @@ impl super::AgentRuntime {
                 k => k,
             };
             task_row.kind = admitted_kind;
-            let _guard = self.task_write_guard();
+            let _guard = self.task_ledger_lock.lock().await;
             let persistent_id = self
                 .session
                 .add_pending_task_input(admitted_kind, &prompt, &content, true, task_row)
@@ -547,7 +532,7 @@ impl super::AgentRuntime {
     }
 
     pub async fn cancel_task(&self, input_id: u64) -> Result<TaskCancelResult> {
-        if !self.task_session() {
+        if !self.task_session() || !self.task_authorized() {
             return Ok(TaskCancelResult::NotFound);
         }
         let id_i64 = i64::try_from(input_id).map_err(|_| anyhow!("invalid task input_id"))?;
@@ -573,13 +558,13 @@ impl super::AgentRuntime {
                 update.reason = Some("cancelled before delivery".to_string());
                 update.end_sequence = SeqSpec::None;
                 {
-                    let _guard = self.task_write_guard();
+                    let _guard = self.task_ledger_lock.lock().await;
                     self.session
                         .append_batch_with_tasks(vec![], vec![id_i64], vec![update])
                         .await?;
                     self.mark_task_live(input_id, false);
+                    pending.messages.remove(index);
                 }
-                pending.messages.remove(index);
                 self.publish_pending(&pending);
                 true
             } else {
@@ -597,9 +582,13 @@ impl super::AgentRuntime {
                 && !turn.handle.is_finished()
                 && turn.submission_id == input_id
             {
-                turn.cancel
-                    .send(Some(super::TurnCancellation::User))
-                    .is_ok()
+                turn.cancel.send_if_modified(|reason| {
+                    if reason.is_none() {
+                        *reason = Some(super::TurnCancellation::TaskUser);
+                    }
+                    true
+                });
+                true
             } else {
                 false
             }
@@ -623,6 +612,240 @@ impl super::AgentRuntime {
             return Ok(TaskCancelResult::CancellationRequested);
         }
         Ok(TaskCancelResult::NotFound)
+    }
+}
+
+impl super::AgentRuntime {
+    pub(crate) async fn restore_passive_task_inputs(&self, stored: Vec<PendingInput>) {
+        if stored.is_empty() {
+            return;
+        }
+        let mut pending = self.pending.lock().await;
+        pending.accepting = false;
+        for input in stored {
+            if !pending
+                .messages
+                .iter()
+                .any(|entry| entry.persistent_id == Some(input.id))
+            {
+                pending
+                    .messages
+                    .push_back(self.restored_pending_entry(input));
+            }
+        }
+        pending
+            .messages
+            .make_contiguous()
+            .sort_by_key(|entry| entry.persistent_id.unwrap_or(i64::MAX));
+        self.publish_pending(&pending);
+    }
+
+    pub async fn reconcile_tasks(self: &std::sync::Arc<Self>) -> Result<usize> {
+        use rig::message::{
+            AssistantContent, Message, Text, ToolCall, ToolResultContent, UserContent,
+        };
+        if !self.task_session() || !self.task_authorized() {
+            bail!(
+                "reconcile_tasks requires a task session opened via open_task_root or open_task_root_for_reconcile"
+            );
+        }
+
+        // Lock order: active_turn -> pending -> task_ledger_lock -> session.state.
+        let active_guard = self.active_turn.lock().await;
+        if active_guard
+            .as_ref()
+            .is_some_and(|turn| !turn.handle.is_finished())
+        {
+            bail!("cannot reconcile tasks while a turn is running");
+        }
+        let mut pending = self.pending.lock().await;
+
+        let count = {
+            let _ledger_guard = self.task_ledger_lock.lock().await;
+            let mut nonterminal = Vec::new();
+            let mut after = 0_i64;
+            loop {
+                let raws = self.session.load_task_records_page(after, 512).await?;
+                if raws.is_empty() {
+                    break;
+                }
+                after = raws.last().map(|r| r.input_id).unwrap_or(after);
+                for raw in raws {
+                    let state = TaskState::from_sql(&raw.state)?;
+                    if !state.is_terminal() {
+                        nonterminal.push(task_record_from_raw(raw, false)?);
+                    }
+                }
+            }
+
+            let mut min_running_start = None::<u64>;
+            for record in &nonterminal {
+                if record.state == TaskState::Running
+                    && record.absorbed_by.is_none()
+                    && let Some(start) = record.start_sequence
+                {
+                    min_running_start =
+                        Some(min_running_start.map_or(start, |cur: u64| cur.min(start)));
+                }
+            }
+
+            let mut unmatched: Vec<ToolCall> = Vec::new();
+            if min_running_start.is_some() {
+                let history = self.session.model_history().await;
+                for message in &history {
+                    match message {
+                        Message::User { content } => {
+                            for part in content {
+                                if let UserContent::ToolResult(result) = part
+                                    && let Some(pos) = unmatched
+                                        .iter()
+                                        .position(|c| c.id.to_string() == result.call.to_string())
+                                {
+                                    unmatched.remove(pos);
+                                }
+                            }
+                        }
+                        Message::Assistant { content, .. } => {
+                            for part in content {
+                                if let AssistantContent::ToolCall(call) = part {
+                                    unmatched.push(call.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let managed_call_ids = match min_running_start {
+                Some(start) => {
+                    self.session
+                        .tool_call_ids_since(i64::try_from(start).unwrap_or(i64::MAX))
+                        .await?
+                }
+                None => std::collections::HashSet::new(),
+            };
+
+            let mut events = Vec::new();
+            for call in unmatched {
+                if !managed_call_ids.contains(&call.id.to_string()) {
+                    continue;
+                }
+                let output = "Error: outcome unknown; session interrupted before tool result was recorded and side effects may already have occurred".to_string();
+                let call_id = call.id.to_string();
+                let name = call.function.name.clone();
+                let content = vec![ToolResultContent::Text(Text::new(output.clone()))];
+                let tool_result =
+                    UserContent::tool_result_for(call.id, call.provider, name.clone(), content);
+                events.push(EventKind::ToolResult {
+                    call_id,
+                    name,
+                    output,
+                    failed: true,
+                });
+                events.push(EventKind::ModelMessage {
+                    message: Message::User {
+                        content: vec![tool_result],
+                    },
+                });
+            }
+
+            let has_interrupted = nonterminal
+                .iter()
+                .any(|r| matches!(r.state, TaskState::Running | TaskState::Absorbed));
+            let tail_finished = self
+                .session
+                .tail_events(1)
+                .await?
+                .last()
+                .is_some_and(|e| matches!(e.kind, EventKind::TurnFinished));
+            let need_boundary = has_interrupted || !events.is_empty() || !tail_finished;
+            if need_boundary {
+                events.push(EventKind::TurnFinished);
+            }
+
+            let mut updates = Vec::new();
+            for record in &nonterminal {
+                if record.state == TaskState::Queued && record.absorbed_by.is_none() {
+                    let mut u = TaskLedgerUpsert::update(
+                        i64::try_from(record.input_id)?,
+                        record.kind,
+                        TaskState::Unexecuted.as_str(),
+                    );
+                    u.reason = Some("not executed: reconciled before task delivery".to_string());
+                    u.start_sequence = SeqSpec::None;
+                    u.end_sequence = SeqSpec::None;
+                    updates.push(u);
+                }
+            }
+            for record in &nonterminal {
+                if record.state == TaskState::Running && record.absorbed_by.is_none() {
+                    let mut u = TaskLedgerUpsert::update(
+                        i64::try_from(record.input_id)?,
+                        record.kind,
+                        TaskState::Interrupted.as_str(),
+                    );
+                    u.reason = Some(
+                        "interrupted before completion; outcome unknown and tool side effects may already have occurred"
+                            .to_string(),
+                    );
+                    u.start_sequence = SeqSpec::None;
+                    u.end_sequence = if need_boundary {
+                        SeqSpec::BatchEnd
+                    } else {
+                        SeqSpec::None
+                    };
+                    if let Some(budget) = &record.budget {
+                        u.budget_json =
+                            Some(serde_json::to_string(&budget_report_to_json(budget))?);
+                    }
+                    updates.push(u);
+                }
+            }
+            for record in &nonterminal {
+                if record.absorbed_by.is_some() || record.state == TaskState::Absorbed {
+                    let mut u = TaskLedgerUpsert::update(
+                        i64::try_from(record.input_id)?,
+                        record.kind,
+                        TaskState::Interrupted.as_str(),
+                    );
+                    u.start_sequence = SeqSpec::None;
+                    u.end_sequence = if need_boundary {
+                        SeqSpec::BatchEnd
+                    } else {
+                        SeqSpec::None
+                    };
+                    updates.push(u);
+                }
+            }
+
+            let stored_pending = self.session.pending_inputs().await?;
+            let mut seen_consume = std::collections::HashSet::new();
+            let mut consume = Vec::new();
+            for input in &stored_pending {
+                if seen_consume.insert(input.id) {
+                    consume.push(input.id);
+                }
+            }
+
+            self.session
+                .append_batch_with_tasks(events, consume, updates)
+                .await
+                .context("cannot commit task reconciliation")?;
+            for record in &nonterminal {
+                self.mark_task_live(record.input_id, false);
+            }
+            nonterminal.len()
+        };
+
+        pending.messages.retain(|entry| !entry.managed);
+        pending.accepting = false;
+        self.publish_pending(&pending);
+        drop(pending);
+        drop(active_guard);
+        self.set_task_reconcile_required(false);
+        self.notify_task_change();
+        Ok(count)
     }
 }
 
@@ -1254,6 +1477,12 @@ mod tests {
         pause_second_request: std::sync::atomic::AtomicBool,
         second_request_started: tokio::sync::Notify,
         second_request_release: tokio::sync::Notify,
+        pause_at_request: AtomicUsize,
+        paused_request_started: tokio::sync::Notify,
+        paused_request_release: tokio::sync::Notify,
+        panic_at_request: AtomicUsize,
+        fail_prepare: std::sync::atomic::AtomicBool,
+        panic_prepare: std::sync::atomic::AtomicBool,
     }
 
     impl ControlledBackend {
@@ -1268,11 +1497,21 @@ mod tests {
                 pause_second_request: std::sync::atomic::AtomicBool::new(false),
                 second_request_started: tokio::sync::Notify::new(),
                 second_request_release: tokio::sync::Notify::new(),
+                pause_at_request: AtomicUsize::new(0),
+                paused_request_started: tokio::sync::Notify::new(),
+                paused_request_release: tokio::sync::Notify::new(),
+                panic_at_request: AtomicUsize::new(0),
+                fail_prepare: std::sync::atomic::AtomicBool::new(false),
+                panic_prepare: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
         fn request_count(&self) -> usize {
             self.requests.lock().unwrap().len()
+        }
+
+        fn push_response(&self, response: Result<ModelResponse>) {
+            self.responses.lock().unwrap().push_back(response);
         }
     }
 
@@ -1282,6 +1521,12 @@ mod tests {
             if self.pause_prepare.load(Ordering::SeqCst) {
                 self.prepare_started.notify_one();
                 self.prepare_release.notified().await;
+            }
+            if self.panic_prepare.load(Ordering::SeqCst) {
+                panic!("scripted prepare panic");
+            }
+            if self.fail_prepare.load(Ordering::SeqCst) {
+                anyhow::bail!("scripted prepare failure");
             }
             Ok(())
         }
@@ -1300,6 +1545,14 @@ mod tests {
                 self.second_request_started.notify_one();
                 self.second_request_release.notified().await;
             }
+            if self.pause_at_request.load(Ordering::SeqCst) == req_no {
+                self.context_log
+                    .lock()
+                    .unwrap()
+                    .push(current_task_context());
+                self.paused_request_started.notify_one();
+                self.paused_request_release.notified().await;
+            }
             self.context_log
                 .lock()
                 .unwrap()
@@ -1309,6 +1562,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(current_task_context());
+            if self.panic_at_request.load(Ordering::SeqCst) == req_no {
+                panic!("scripted backend panic at request {req_no}");
+            }
             self.responses
                 .lock()
                 .unwrap()
@@ -2398,6 +2654,1967 @@ mod tests {
             }
         }
         assert_eq!(fx.backend.request_count(), 80);
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    fn events_in_range(
+        events: &[crate::session::SessionEvent],
+        start: u64,
+        end: u64,
+    ) -> Vec<crate::session::SessionEvent> {
+        events
+            .iter()
+            .filter(|e| e.sequence >= start && e.sequence <= end)
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn targeted_cancel_continues_queue_with_fresh_watch_and_independent_budgets() -> Result<()>
+    {
+        let fx = ctx_host(
+            vec![
+                Ok(text_model_response("B answer")),
+                Ok(text_model_response("C answer")),
+            ],
+            Default::default(),
+        )
+        .await?;
+        let runtime = fx.handle.services().runtime.clone();
+        fx.backend.pause_at_request.store(1, Ordering::SeqCst);
+
+        let a = runtime
+            .submit_task(
+                prompt_text("task A"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(5),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: None,
+                },
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+        let a_mid = runtime.task_result(a.input_id).await?.unwrap();
+        assert_eq!(a_mid.state, TaskState::Running);
+        let a_start = a_mid.start_sequence.unwrap();
+
+        let b = runtime
+            .submit_task(
+                prompt_text("task B"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(2),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: None,
+                },
+            )
+            .await?;
+        let c = runtime
+            .submit_task(
+                prompt_text("task C"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+
+        assert_eq!(
+            runtime.cancel_task(a.input_id).await?,
+            TaskCancelResult::CancellationRequested
+        );
+        fx.backend.paused_request_release.notify_one();
+
+        let a_done = timeout(TIMEOUT, runtime.wait_for_task(a.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a_done.state, TaskState::Cancelled);
+        assert_eq!(a_done.cause, None);
+        assert_eq!(a_done.text, None);
+        assert_eq!(
+            a_done.start_sequence,
+            Some(a_start),
+            "delivered cancel keeps start"
+        );
+        let a_end = a_done.end_sequence.unwrap();
+        assert!(a_end > a_start);
+
+        let b_done = timeout(TIMEOUT, runtime.wait_for_task(b.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(b_done.state, TaskState::Completed);
+        assert_eq!(b_done.text.as_deref(), Some("B answer"));
+        assert_eq!(b_done.absorbed_by, None);
+        assert_eq!(b_done.budget.as_ref().map(|r| r.usage.model_calls), Some(1));
+        assert!(b_done.budget.as_ref().is_some_and(|r| r.exceeded.is_none()));
+
+        let c_done = timeout(TIMEOUT, runtime.wait_for_task(c.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(c_done.state, TaskState::Completed);
+        assert_eq!(c_done.text.as_deref(), Some("C answer"));
+        timeout(TIMEOUT, runtime.wait_until_idle()).await?;
+
+        assert_eq!(
+            fx.backend.request_count(),
+            3,
+            "only A's cancelled call plus B and C were dispatched"
+        );
+        assert_eq!(
+            runtime.cancel_task(a.input_id).await?,
+            TaskCancelResult::AlreadySettled
+        );
+        assert_eq!(
+            runtime.cancel_task(b.input_id).await?,
+            TaskCancelResult::AlreadySettled
+        );
+
+        let events = runtime.session().snapshot().await?;
+        let b_start = b_done.start_sequence.unwrap();
+        let b_end = b_done.end_sequence.unwrap();
+        let c_start = c_done.start_sequence.unwrap();
+        let c_end = c_done.end_sequence.unwrap();
+        assert!(a_end < b_start && b_start <= b_end && b_end < c_start && c_start <= c_end);
+        let a_slice = events_in_range(&events, a_start, a_end);
+        assert!(matches!(
+            a_slice.last().map(|e| &e.kind),
+            Some(EventKind::TurnFinished)
+        ));
+        assert_eq!(
+            a_slice.len(),
+            4,
+            "A slice is [User, ModelMessage, Error, TurnFinished]"
+        );
+        assert!(matches!(a_slice[1].kind, EventKind::ModelMessage { .. }));
+        assert!(matches!(a_slice[2].kind, EventKind::Error { .. }));
+        let b_slice = events_in_range(&events, b_start, b_end);
+        assert!(matches!(
+            b_slice.first().map(|e| &e.kind),
+            Some(EventKind::User { .. })
+        ));
+        assert!(matches!(
+            b_slice.last().map(|e| &e.kind),
+            Some(EventKind::TurnFinished)
+        ));
+
+        assert!(!runtime.task_reconcile_required());
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn targeted_cancel_runs_unabsorbed_steer_as_own_task_with_own_schema_and_budget()
+    -> Result<()> {
+        let schema_s = json!({"type": "object", "title": "SteerSchema"});
+        let schema_a = json!({"type": "object", "title": "MainSchema"});
+        let fx = ctx_host(
+            vec![
+                Ok(text_model_response("{\"s\":1}")),
+                Ok(text_model_response("B plain ok")),
+            ],
+            Default::default(),
+        )
+        .await?;
+        let runtime = fx.handle.services().runtime.clone();
+        runtime
+            .set_task_output_validator(Some(Arc::new(PrefixValidator)))
+            .await?;
+        fx.backend.pause_at_request.store(1, Ordering::SeqCst);
+
+        let a = runtime
+            .submit_task(
+                prompt_text("main A"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(7),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: Some(schema_a.clone()),
+                },
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+
+        let b = runtime
+            .submit_task(
+                prompt_text("queued B"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(3),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: None,
+                },
+            )
+            .await?;
+        let s = runtime
+            .submit_task(
+                prompt_text("late steer S"),
+                SubmitKind::Steer,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(1),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: Some(schema_s.clone()),
+                },
+            )
+            .await?;
+        assert_eq!(s.kind, SubmitKind::Steer);
+        let s_before = runtime.task_result(s.input_id).await?.unwrap();
+        assert_eq!(s_before.state, TaskState::Queued);
+        assert_eq!(s_before.absorbed_by, None);
+
+        assert_eq!(
+            runtime.cancel_task(a.input_id).await?,
+            TaskCancelResult::CancellationRequested
+        );
+
+        let s_done = timeout(TIMEOUT, runtime.wait_for_task(s.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(s_done.state, TaskState::Completed);
+        assert_eq!(s_done.text.as_deref(), Some("{\"s\":1}"));
+        assert_eq!(s_done.absorbed_by, None, "steer promoted to own main task");
+        assert_eq!(s_done.output_schema, Some(schema_s.clone()));
+        assert_eq!(s_done.budget.as_ref().map(|r| r.usage.model_calls), Some(1));
+        assert!(s_done.budget.as_ref().is_some_and(|r| r.exceeded.is_none()));
+
+        let b_done = timeout(TIMEOUT, runtime.wait_for_task(b.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(b_done.state, TaskState::Completed);
+        assert_eq!(b_done.text.as_deref(), Some("B plain ok"));
+        assert_eq!(b_done.absorbed_by, None);
+        let a_done = runtime.task_result(a.input_id).await?.unwrap();
+        assert_eq!(a_done.state, TaskState::Cancelled);
+        assert_eq!(a_done.output_schema, Some(schema_a.clone()));
+        assert_eq!(a_done.budget.as_ref().map(|r| r.usage.model_calls), Some(1));
+
+        assert_eq!(fx.backend.request_count(), 3);
+        let ctxs = fx.backend.context_log.lock().unwrap().clone();
+        assert!(
+            ctxs.iter().any(|c| c.as_ref().is_some_and(|c| {
+                c.input_id == s.input_id && c.output_schema == Some(schema_s.clone())
+            })),
+            "S model call saw S's own input_id and schema, not A's"
+        );
+        assert!(ctxs.iter().any(|c| c.as_ref().is_some_and(|c| {
+            c.input_id == a.input_id && c.output_schema == Some(schema_a.clone())
+        })));
+        assert!(ctxs.iter().any(|c| {
+            c.as_ref()
+                .is_some_and(|c| c.input_id == b.input_id && c.output_schema.is_none())
+        }));
+
+        let a_end = a_done.end_sequence.unwrap();
+        let s_start = s_done.start_sequence.unwrap();
+        let s_end = s_done.end_sequence.unwrap();
+        let b_start = b_done.start_sequence.unwrap();
+        assert!(
+            a_end < s_start && s_start <= s_end && s_end < b_start,
+            "non-overlapping main turn intervals: a_end={a_end}, s=[{s_start},{s_end}], b_start={b_start}"
+        );
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn global_interrupt_and_shutdown_do_not_continue_queue_and_park_leftovers() -> Result<()>
+    {
+        let fx = ctx_host(vec![], Default::default()).await?;
+        let runtime = fx.handle.services().runtime.clone();
+        fx.backend.pause_at_request.store(1, Ordering::SeqCst);
+
+        let a = runtime
+            .submit_task(
+                prompt_text("A global cancel"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+        let b = runtime
+            .submit_task(
+                prompt_text("UNIQUE_GLOBAL_B"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let c = runtime
+            .submit_task(
+                prompt_text("UNIQUE_GLOBAL_C"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+
+        assert!(runtime.interrupt_turn().await);
+        timeout(TIMEOUT, runtime.wait_until_idle()).await?;
+        assert_eq!(
+            fx.backend.request_count(),
+            1,
+            "global cancel starts no next round"
+        );
+
+        let a_done = runtime.task_result(a.input_id).await?.unwrap();
+        assert_eq!(a_done.state, TaskState::Cancelled);
+        for id in [b.input_id, c.input_id] {
+            let rec = runtime.task_result(id).await?.unwrap();
+            assert_eq!(rec.state, TaskState::Queued);
+            assert!(rec.orphaned, "parked leftover has no live worker owner");
+            assert_eq!(rec.start_sequence, None);
+            assert_eq!(rec.end_sequence, None);
+            let waited = timeout(Duration::from_millis(500), runtime.wait_for_task(id))
+                .await?
+                .unwrap()
+                .unwrap();
+            assert!(waited.orphaned);
+        }
+        assert!(runtime.task_reconcile_required());
+
+        let page_before = runtime.task_results(None, 512).await?.tasks.len();
+        assert!(
+            runtime
+                .submit_task(
+                    prompt_text("blocked D"),
+                    SubmitKind::Prompt,
+                    TaskOptions::default(),
+                )
+                .await
+                .is_err(),
+            "submit_task rejected while reconcile is required"
+        );
+        assert_eq!(
+            runtime.task_results(None, 512).await?.tasks.len(),
+            page_before
+        );
+        assert_eq!(runtime.session().pending_inputs().await?.len(), 2);
+
+        assert_eq!(
+            runtime.cancel_task(b.input_id).await?,
+            TaskCancelResult::CancelledQueued,
+            "parked in-memory queue item can still be cancelled by ID"
+        );
+        let b_after = runtime.task_result(b.input_id).await?.unwrap();
+        assert_eq!(b_after.state, TaskState::Cancelled);
+        assert_eq!(b_after.start_sequence, None);
+        assert_eq!(b_after.end_sequence, None);
+
+        let session_id = fx.handle.session_id().to_string();
+        let spec = fx.spec.clone();
+        fx.handle.close().await;
+
+        let reopened = fx
+            .host
+            .open_task_root_for_reconcile(
+                &session_id,
+                spec,
+                "task-owner",
+                json!({"owner": "task-owner"}),
+            )
+            .await?;
+        let r2 = reopened.services().runtime.clone();
+        assert_eq!(fx.backend.request_count(), 1, "reopen runs nothing");
+        assert!(r2.task_reconcile_required());
+        let c_open = r2.task_result(c.input_id).await?.unwrap();
+        assert_eq!(c_open.state, TaskState::Queued);
+        assert!(c_open.orphaned);
+        assert_eq!(
+            r2.cancel_task(b.input_id).await?,
+            TaskCancelResult::AlreadySettled
+        );
+
+        let reconciled = r2.reconcile_tasks().await?;
+        assert_eq!(reconciled, 1, "only C was still non-terminal");
+        assert_eq!(
+            r2.task_result(c.input_id).await?.unwrap().state,
+            TaskState::Unexecuted
+        );
+        let c_after = r2.task_result(c.input_id).await?.unwrap();
+        assert_eq!(c_after.start_sequence, None);
+        assert_eq!(c_after.end_sequence, None);
+        assert_eq!(
+            r2.task_result(b.input_id).await?.unwrap().state,
+            TaskState::Cancelled,
+            "previously cancelled B stays Cancelled after reconcile"
+        );
+        assert_eq!(
+            r2.task_result(a.input_id).await?.unwrap().state,
+            TaskState::Cancelled
+        );
+        assert!(!r2.task_reconcile_required());
+        assert!(r2.session().pending_inputs().await?.is_empty());
+        assert!(r2.pending_messages().await.is_empty());
+
+        fx.backend
+            .push_response(Ok(text_model_response("D after reconcile ok")));
+        let d = r2
+            .submit_task(
+                prompt_text("D fresh"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let d_done = timeout(TIMEOUT, r2.wait_for_task(d.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(d_done.state, TaskState::Completed);
+        assert_eq!(d_done.text.as_deref(), Some("D after reconcile ok"));
+        assert_eq!(fx.backend.request_count(), 2);
+        let events = r2.session().snapshot().await?;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::User { text } if text == "UNIQUE_GLOBAL_C"))
+        );
+        reopened.close().await;
+
+        // Shutdown must also not start the next managed round.
+        let fx2 = ctx_host(vec![], Default::default()).await?;
+        fx2.backend.pause_at_request.store(1, Ordering::SeqCst);
+        let r = fx2.handle.services().runtime.clone();
+        let a2 = r
+            .submit_task(
+                prompt_text("A shutdown"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        timeout(TIMEOUT, fx2.backend.paused_request_started.notified()).await?;
+        let b2 = r
+            .submit_task(
+                prompt_text("B shutdown leftover"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        timeout(TIMEOUT, r.shutdown()).await?;
+        assert_eq!(
+            fx2.backend.request_count(),
+            1,
+            "shutdown starts no next round"
+        );
+        let a2_done = r.task_result(a2.input_id).await?.unwrap();
+        assert!(a2_done.state.is_terminal() && a2_done.state != TaskState::Completed);
+        assert_eq!(
+            r.task_result(b2.input_id).await?.unwrap().state,
+            TaskState::Unexecuted,
+            "shutdown failure-stop marks queued leftovers Unexecuted"
+        );
+        let b2_rec = timeout(Duration::from_millis(500), r.wait_for_task(b2.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(b2_rec.state, TaskState::Unexecuted);
+        assert!(!b2_rec.orphaned);
+        assert_eq!(b2_rec.start_sequence, None);
+        assert_eq!(b2_rec.end_sequence, None);
+        assert!(r.session().pending_inputs().await?.is_empty());
+        assert!(
+            r.submit_task(
+                prompt_text("after shutdown"),
+                SubmitKind::Prompt,
+                TaskOptions::default()
+            )
+            .await
+            .is_err()
+        );
+        fx2.handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_failure_marks_queue_unexecuted_atomically_and_next_task_is_independent()
+    -> Result<()> {
+        let fx = ctx_host(vec![Ok(text_model_response("P0 ok"))], Default::default()).await?;
+        let runtime = fx.handle.services().runtime.clone();
+        let p = runtime
+            .submit_task(
+                prompt_text("P0"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let p_done = timeout(TIMEOUT, runtime.wait_for_task(p.input_id))
+            .await??
+            .unwrap();
+        let p_end = p_done.end_sequence.unwrap();
+
+        fx.backend.pause_at_request.store(2, Ordering::SeqCst);
+        let a = runtime
+            .submit_task(
+                prompt_text("task A fails auth"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(9),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: None,
+                },
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+        let a_mid = runtime.task_result(a.input_id).await?.unwrap();
+        assert_eq!(a_mid.state, TaskState::Running);
+        let a_start = a_mid.start_sequence.unwrap();
+
+        let b = runtime
+            .submit_task(
+                prompt_text("UNIQUE_FAIL_QUEUE_B"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(4),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: None,
+                },
+            )
+            .await?;
+        let s = runtime
+            .submit_task(
+                prompt_text("UNIQUE_FAIL_QUEUE_S"),
+                SubmitKind::Steer,
+                TaskOptions::default(),
+            )
+            .await?;
+
+        fx.backend
+            .push_response(Err(anyhow::Error::new(ModelFailure::new(
+                ModelFailureKind::Authentication,
+                "bad api key",
+            ))));
+        fx.backend.paused_request_release.notify_one();
+
+        let a_done = timeout(TIMEOUT, runtime.wait_for_task(a.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a_done.state, TaskState::Failed);
+        assert_eq!(a_done.cause, Some(TaskFailureKind::Model));
+        assert_eq!(a_done.text, None);
+        assert!(
+            a_done
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("bad api key"))
+        );
+        assert_eq!(
+            a_done.start_sequence,
+            Some(a_start),
+            "delivered failure keeps start"
+        );
+        let a_end = a_done.end_sequence.unwrap();
+        assert!(p_end < a_start && a_start < a_end);
+
+        for id in [b.input_id, s.input_id] {
+            let rec = timeout(TIMEOUT, runtime.wait_for_task(id)).await??.unwrap();
+            assert_eq!(
+                rec.state,
+                TaskState::Unexecuted,
+                "unexpected record: {rec:?}"
+            );
+            assert_eq!(
+                rec.start_sequence, None,
+                "Unexecuted must not fall back to BatchEnd"
+            );
+            assert_eq!(rec.end_sequence, None);
+            assert!(!rec.orphaned);
+            assert_eq!(rec.absorbed_by, None, "unexecuted task was never absorbed");
+            assert!(
+                rec.budget.is_none(),
+                "unexecuted task never ran or recorded budget"
+            );
+            assert!(
+                rec.reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains(&a.input_id.to_string())),
+                "reason points at failed input_id: {:?}",
+                rec.reason
+            );
+        }
+
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert!(runtime.pending_messages().await.is_empty());
+        assert!(!runtime.task_reconcile_required());
+        assert_eq!(a_done.budget.as_ref().map(|r| r.usage.model_calls), Some(1));
+        assert_eq!(fx.backend.request_count(), 2, "no model call for B or S");
+
+        let events = runtime.session().snapshot().await?;
+        assert!(!events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::User { text } if text == "UNIQUE_FAIL_QUEUE_B" || text == "UNIQUE_FAIL_QUEUE_S"
+        )));
+        let a_slice = events_in_range(&events, a_start, a_end);
+        assert!(matches!(
+            a_slice.first().map(|e| &e.kind),
+            Some(EventKind::User { .. })
+        ));
+        assert!(matches!(
+            a_slice[a_slice.len() - 2].kind,
+            EventKind::Error { .. }
+        ));
+        assert!(matches!(
+            a_slice.last().map(|e| &e.kind),
+            Some(EventKind::TurnFinished)
+        ));
+
+        assert!(!runtime.resume_pending().await?);
+        assert!(
+            runtime
+                .submit("plain".to_string(), SubmitKind::Prompt)
+                .await
+                .is_err()
+        );
+        assert_eq!(fx.backend.request_count(), 2);
+
+        // Failure stop does not require reconcile for a brand-new explicit task.
+        fx.backend
+            .push_response(Ok(text_model_response("D independent ok")));
+        let d = runtime
+            .submit_task(
+                prompt_text("D independent"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let d_done = timeout(TIMEOUT, runtime.wait_for_task(d.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(d_done.state, TaskState::Completed);
+        assert_eq!(d_done.text.as_deref(), Some("D independent ok"));
+        let d_start = d_done.start_sequence.unwrap();
+        let d_end = d_done.end_sequence.unwrap();
+        assert!(a_end < d_start && d_start <= d_end);
+        assert_eq!(fx.backend.request_count(), 3);
+        assert_eq!(
+            runtime.task_result(b.input_id).await?.unwrap().state,
+            TaskState::Unexecuted
+        );
+
+        let session_id = fx.handle.session_id().to_string();
+        let spec = fx.spec.clone();
+        fx.handle.close().await;
+        let reopened = fx
+            .host
+            .open_task_root(
+                Some(&session_id),
+                spec,
+                "task-owner",
+                json!({"owner": "task-owner"}),
+            )
+            .await?;
+        let rr = &reopened.services().runtime;
+        assert!(!rr.task_reconcile_required());
+        assert_eq!(fx.backend.request_count(), 3, "clean reopen runs nothing");
+        assert_eq!(
+            rr.task_result(b.input_id).await?.unwrap().state,
+            TaskState::Unexecuted
+        );
+        assert_eq!(
+            rr.task_result(s.input_id).await?.unwrap().state,
+            TaskState::Unexecuted
+        );
+        reopened.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn budget_exceeded_marks_queued_tasks_unexecuted_without_extra_model_calls() -> Result<()>
+    {
+        let fx = ctx_host(
+            vec![
+                Ok(tool_call_response("b-call-1", "gate_tool")),
+                Ok(text_model_response("must never be requested")),
+            ],
+            Default::default(),
+        )
+        .await?;
+        let runtime = fx.handle.services().runtime.clone();
+        fx.backend.pause_at_request.store(1, Ordering::SeqCst);
+
+        let a = runtime
+            .submit_task(
+                prompt_text("A budget 1"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(1),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: None,
+                },
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+        let b = runtime
+            .submit_task(
+                prompt_text("B queued behind budget"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        fx.tool_release.notify_one();
+        fx.backend.paused_request_release.notify_one();
+
+        let a_done = timeout(TIMEOUT, runtime.wait_for_task(a.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a_done.state, TaskState::Failed);
+        assert_eq!(a_done.cause, Some(TaskFailureKind::BudgetExceeded));
+        let report = a_done
+            .budget
+            .clone()
+            .expect("budget report on exceeded task");
+        assert_eq!(
+            report.exceeded.as_ref().map(|e| e.kind),
+            Some(BudgetLimitKind::ModelCalls)
+        );
+        assert_eq!(report.usage.model_calls, 1);
+
+        let b_done = timeout(TIMEOUT, runtime.wait_for_task(b.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(b_done.state, TaskState::Unexecuted);
+        assert_eq!(b_done.start_sequence, None);
+        assert_eq!(b_done.end_sequence, None);
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert_eq!(
+            fx.backend.request_count(),
+            1,
+            "next model request never sent"
+        );
+
+        let events = runtime.session().snapshot().await?;
+        assert!(!events.iter().any(
+            |e| matches!(&e.kind, EventKind::User { text } if text == "B queued behind budget")
+        ));
+        assert!(matches!(
+            events.last().map(|e| &e.kind),
+            Some(EventKind::TurnFinished)
+        ));
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_delivery_failure_keeps_intervals_and_marks_unexecuted() -> Result<()> {
+        let fx = ctx_host(vec![Ok(text_model_response("P0 ok"))], Default::default()).await?;
+        let runtime = fx.handle.services().runtime.clone();
+        let p = runtime
+            .submit_task(
+                prompt_text("P0"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let p_done = timeout(TIMEOUT, runtime.wait_for_task(p.input_id))
+            .await??
+            .unwrap();
+        let p_end = p_done.end_sequence.unwrap();
+
+        fx.backend.pause_prepare.store(true, Ordering::SeqCst);
+        fx.backend.fail_prepare.store(true, Ordering::SeqCst);
+        let a = runtime
+            .submit_task(
+                prompt_text("PRE_DELIV_FAIL_A_UNIQUE"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.prepare_started.notified()).await?;
+        let b = runtime
+            .submit_task(
+                prompt_text("PRE_DELIV_FAIL_B_UNIQUE"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        fx.backend.prepare_release.notify_one();
+
+        let a_done = timeout(TIMEOUT, runtime.wait_for_task(a.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a_done.state, TaskState::Failed);
+        assert_eq!(a_done.cause, Some(TaskFailureKind::Other));
+        assert!(
+            a_done
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("scripted prepare failure"))
+        );
+        let a_start = a_done.start_sequence.unwrap();
+        let a_end = a_done.end_sequence.unwrap();
+        assert_eq!(
+            a_start,
+            p_end + 1,
+            "Error immediately follows P0 TurnFinished"
+        );
+        assert_eq!(a_end, a_start + 1, "exact [Error, TurnFinished] pair");
+
+        let b_done = runtime.task_result(b.input_id).await?.unwrap();
+        assert_eq!(b_done.state, TaskState::Unexecuted);
+        assert_eq!(b_done.start_sequence, None);
+        assert_eq!(b_done.end_sequence, None);
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert_eq!(
+            fx.backend.request_count(),
+            1,
+            "A failed before any model request"
+        );
+
+        let events = runtime.session().snapshot().await?;
+        let a_slice = events_in_range(&events, a_start, a_end);
+        assert_eq!(a_slice.len(), 2);
+        assert!(matches!(a_slice[0].kind, EventKind::Error { .. }));
+        assert!(matches!(a_slice[1].kind, EventKind::TurnFinished));
+        assert!(!events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::User { text } if text == "PRE_DELIV_FAIL_A_UNIQUE" || text == "PRE_DELIV_FAIL_B_UNIQUE"
+        )));
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    struct PanicTokenValidator;
+
+    impl TaskOutputValidator for PanicTokenValidator {
+        fn validate(
+            &self,
+            _input_id: u64,
+            _schema: Option<&Value>,
+            text: Option<&str>,
+        ) -> std::result::Result<(), String> {
+            if text.is_some_and(|t| t.contains("PANIC_TOKEN")) {
+                panic!("validator panicked on PANIC_TOKEN");
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn post_delivery_validator_panic_settles_main_absorbed_and_unexecuted() -> Result<()> {
+        let fx = ctx_host(
+            vec![
+                Ok(tool_call_response("vp-tc-1", "gate_tool")),
+                Ok(text_model_response("PANIC_TOKEN answer")),
+                Ok(text_model_response("D clean answer")),
+            ],
+            Default::default(),
+        )
+        .await?;
+        let runtime = fx.handle.services().runtime.clone();
+        runtime
+            .set_task_output_validator(Some(Arc::new(PanicTokenValidator)))
+            .await?;
+
+        let a = runtime
+            .submit_task(
+                prompt_text("A validator panic"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(10),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: Some(json!({"type": "object"})),
+                },
+            )
+            .await?;
+        timeout(TIMEOUT, fx.tool_started.notified()).await?;
+        let s = runtime
+            .submit_task(
+                prompt_text("steer absorbed before validator panic"),
+                SubmitKind::Steer,
+                TaskOptions::default(),
+            )
+            .await?;
+        fx.backend.pause_at_request.store(2, Ordering::SeqCst);
+        fx.tool_release.notify_one();
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+
+        let s_mid = runtime.task_result(s.input_id).await?.unwrap();
+        assert_eq!(s_mid.state, TaskState::Absorbed);
+        assert_eq!(s_mid.absorbed_by, Some(a.input_id));
+        let s_start = s_mid.start_sequence.unwrap();
+        let a_start = runtime
+            .task_result(a.input_id)
+            .await?
+            .unwrap()
+            .start_sequence
+            .unwrap();
+
+        let b = runtime
+            .submit_task(
+                prompt_text("UNIQUE_VPANIC_B"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let c = runtime
+            .submit_task(
+                prompt_text("UNIQUE_VPANIC_C"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        fx.backend.paused_request_release.notify_one();
+
+        let a_done = timeout(TIMEOUT, runtime.wait_for_task(a.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a_done.state, TaskState::Failed);
+        assert_eq!(a_done.cause, Some(TaskFailureKind::Other));
+        assert_eq!(a_done.reason.as_deref(), Some("turn worker panicked"));
+        assert_eq!(a_done.text, None);
+        assert_eq!(
+            a_done.start_sequence,
+            Some(a_start),
+            "delivered panic keeps original start"
+        );
+        assert_eq!(a_done.budget.as_ref().map(|r| r.usage.model_calls), Some(2));
+        let a_end = a_done.end_sequence.unwrap();
+        assert!(a_end > a_start);
+
+        let s_done = runtime.task_result(s.input_id).await?.unwrap();
+        assert_eq!(s_done.state, TaskState::Failed);
+        assert_eq!(s_done.absorbed_by, Some(a.input_id));
+        assert_eq!(s_done.text, None);
+        assert_eq!(
+            s_done.end_sequence,
+            Some(a_end),
+            "absorbed shares main end_sequence"
+        );
+        assert_eq!(
+            s_done.start_sequence,
+            Some(s_start),
+            "absorbed keeps own start"
+        );
+        assert_eq!(s_done.cause, a_done.cause);
+        assert_eq!(s_done.reason, a_done.reason);
+        assert_eq!(s_done.budget, a_done.budget);
+
+        for id in [b.input_id, c.input_id] {
+            let rec = runtime.task_result(id).await?.unwrap();
+            assert_eq!(rec.state, TaskState::Unexecuted);
+            assert_eq!(rec.start_sequence, None);
+            assert_eq!(rec.end_sequence, None);
+            assert!(!rec.orphaned);
+        }
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert!(runtime.pending_messages().await.is_empty());
+        assert!(!runtime.task_reconcile_required());
+        assert_eq!(
+            fx.backend.request_count(),
+            2,
+            "queued B/C never dispatched a model call"
+        );
+
+        let events = runtime.session().snapshot().await?;
+        assert_eq!(events.last().map(|e| e.sequence), Some(a_end));
+        let a_slice = events_in_range(&events, a_start, a_end);
+        assert!(matches!(
+            a_slice.first().map(|e| &e.kind),
+            Some(EventKind::User { .. })
+        ));
+        assert!(matches!(
+            a_slice[a_slice.len() - 2].kind,
+            EventKind::Error { .. }
+        ));
+        assert!(matches!(
+            a_slice.last().map(|e| &e.kind),
+            Some(EventKind::TurnFinished)
+        ));
+        assert!(!events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::User { text } if text == "UNIQUE_VPANIC_B" || text == "UNIQUE_VPANIC_C"
+        )));
+
+        let d = runtime
+            .submit_task(
+                prompt_text("D after panic"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let d_done = timeout(TIMEOUT, runtime.wait_for_task(d.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(d_done.state, TaskState::Completed);
+        assert_eq!(d_done.text.as_deref(), Some("D clean answer"));
+        assert!(
+            d_done.start_sequence.unwrap() > a_end,
+            "D interval disjoint from panicked A"
+        );
+        assert_eq!(fx.backend.request_count(), 3);
+
+        let session_id = fx.handle.session_id().to_string();
+        let spec = fx.spec.clone();
+        fx.handle.close().await;
+        let reopened = fx
+            .host
+            .open_task_root(
+                Some(&session_id),
+                spec,
+                "task-owner",
+                json!({"owner": "task-owner"}),
+            )
+            .await?;
+        assert!(!reopened.services().runtime.task_reconcile_required());
+        assert_eq!(fx.backend.request_count(), 3);
+        reopened.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_delivery_backend_panic_settles_main_absorbed_and_unexecuted() -> Result<()> {
+        let fx = ctx_host(
+            vec![
+                Ok(tool_call_response("bp-tc-1", "gate_tool")),
+                Ok(text_model_response("D recovered")),
+            ],
+            Default::default(),
+        )
+        .await?;
+        let runtime = fx.handle.services().runtime.clone();
+
+        let a = runtime
+            .submit_task(
+                prompt_text("A backend panic"),
+                SubmitKind::Prompt,
+                TaskOptions {
+                    budget: Some(TaskBudget {
+                        max_model_calls: Some(10),
+                        ..TaskBudget::default()
+                    }),
+                    output_schema: None,
+                },
+            )
+            .await?;
+        timeout(TIMEOUT, fx.tool_started.notified()).await?;
+        let s = runtime
+            .submit_task(
+                prompt_text("steer for backend panic"),
+                SubmitKind::Steer,
+                TaskOptions::default(),
+            )
+            .await?;
+        fx.backend.pause_at_request.store(2, Ordering::SeqCst);
+        fx.backend.panic_at_request.store(2, Ordering::SeqCst);
+        fx.tool_release.notify_one();
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+
+        let b = runtime
+            .submit_task(
+                prompt_text("UNIQUE_BPANIC_B"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        fx.backend.paused_request_release.notify_one();
+
+        let a_done = timeout(TIMEOUT, runtime.wait_for_task(a.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a_done.state, TaskState::Failed);
+        assert_eq!(a_done.cause, Some(TaskFailureKind::Other));
+        assert_eq!(a_done.reason.as_deref(), Some("turn worker panicked"));
+        assert_eq!(a_done.budget.as_ref().map(|r| r.usage.model_calls), Some(2));
+        let a_end = a_done.end_sequence.unwrap();
+        assert!(a_done.start_sequence.unwrap() < a_end);
+
+        let s_done = runtime.task_result(s.input_id).await?.unwrap();
+        assert_eq!(s_done.state, TaskState::Failed);
+        assert_eq!(s_done.absorbed_by, Some(a.input_id));
+        assert_eq!(s_done.end_sequence, Some(a_end));
+
+        let b_done = runtime.task_result(b.input_id).await?.unwrap();
+        assert_eq!(b_done.state, TaskState::Unexecuted);
+        assert_eq!(b_done.start_sequence, None);
+        assert_eq!(b_done.end_sequence, None);
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert_eq!(fx.backend.request_count(), 2);
+
+        let d = runtime
+            .submit_task(
+                prompt_text("D after backend panic"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let d_done = timeout(TIMEOUT, runtime.wait_for_task(d.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(d_done.state, TaskState::Completed);
+        assert_eq!(d_done.text.as_deref(), Some("D recovered"));
+        assert_eq!(fx.backend.request_count(), 3);
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_delivery_panic_keeps_intervals_and_stops_without_model_requests() -> Result<()> {
+        let fx = ctx_host(
+            vec![
+                Ok(text_model_response("P0 ok")),
+                Ok(text_model_response("D ok")),
+            ],
+            Default::default(),
+        )
+        .await?;
+        let runtime = fx.handle.services().runtime.clone();
+        let p = runtime
+            .submit_task(
+                prompt_text("P0"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let p_done = timeout(TIMEOUT, runtime.wait_for_task(p.input_id))
+            .await??
+            .unwrap();
+        let p_start = p_done.start_sequence.unwrap();
+        let p_end = p_done.end_sequence.unwrap();
+
+        fx.backend.pause_prepare.store(true, Ordering::SeqCst);
+        fx.backend.panic_prepare.store(true, Ordering::SeqCst);
+        let a = runtime
+            .submit_task(
+                prompt_text("PRE_PANIC_A_UNIQUE"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.prepare_started.notified()).await?;
+        assert_eq!(
+            runtime.task_result(a.input_id).await?.unwrap().state,
+            TaskState::Queued
+        );
+        let b = runtime
+            .submit_task(
+                prompt_text("PRE_PANIC_B_UNIQUE"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        fx.backend.prepare_release.notify_one();
+
+        let a_done = timeout(TIMEOUT, runtime.wait_for_task(a.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a_done.state, TaskState::Failed);
+        assert_eq!(a_done.cause, Some(TaskFailureKind::Other));
+        assert_eq!(a_done.reason.as_deref(), Some("turn worker panicked"));
+        let a_start = a_done.start_sequence.unwrap();
+        let a_end = a_done.end_sequence.unwrap();
+        assert_eq!(
+            a_start,
+            p_end + 1,
+            "pre-delivery Error adjacent to P0 without overlap"
+        );
+        assert_eq!(
+            a_end,
+            a_start + 1,
+            "pre-delivery panic writes exact [Error, TurnFinished]"
+        );
+
+        let b_done = runtime.task_result(b.input_id).await?.unwrap();
+        assert_eq!(b_done.state, TaskState::Unexecuted);
+        assert_eq!(b_done.start_sequence, None);
+        assert_eq!(b_done.end_sequence, None);
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert_eq!(
+            fx.backend.request_count(),
+            1,
+            "neither panicked A nor B sent a model request"
+        );
+
+        let events = runtime.session().snapshot().await?;
+        let a_slice = events_in_range(&events, a_start, a_end);
+        assert_eq!(a_slice.len(), 2);
+        assert!(matches!(a_slice[0].kind, EventKind::Error { .. }));
+        assert!(matches!(a_slice[1].kind, EventKind::TurnFinished));
+        let p_slice = events_in_range(&events, p_start, p_end);
+        assert!(matches!(
+            p_slice.last().map(|e| &e.kind),
+            Some(EventKind::TurnFinished)
+        ));
+
+        fx.backend.panic_prepare.store(false, Ordering::SeqCst);
+        fx.backend.pause_prepare.store(false, Ordering::SeqCst);
+        let d = runtime
+            .submit_task(
+                prompt_text("D after pre panic"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let d_done = timeout(TIMEOUT, runtime.wait_for_task(d.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(d_done.text.as_deref(), Some("D ok"));
+        assert!(d_done.start_sequence.unwrap() > a_end);
+        assert_eq!(fx.backend.request_count(), 2);
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    fn assert_history_tool_calls_paired(history: &[rig::message::Message]) {
+        use rig::message::{AssistantContent, Message, UserContent};
+        let mut call_ids = Vec::new();
+        let mut result_ids = Vec::new();
+        for message in history {
+            match message {
+                Message::Assistant { content, .. } => {
+                    for part in content {
+                        if let AssistantContent::ToolCall(call) = part {
+                            call_ids.push(call.id.to_string());
+                        }
+                    }
+                }
+                Message::User { content } => {
+                    for part in content {
+                        if let UserContent::ToolResult(result) = part {
+                            result_ids.push(result.call.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let unique_calls: std::collections::HashSet<_> = call_ids.iter().collect();
+        let unique_results: std::collections::HashSet<_> = result_ids.iter().collect();
+        assert_eq!(
+            call_ids.len(),
+            unique_calls.len(),
+            "no duplicate tool calls"
+        );
+        assert_eq!(
+            call_ids.len(),
+            result_ids.len(),
+            "every tool call has exactly one tool result: calls={call_ids:?}, results={result_ids:?}"
+        );
+        assert_eq!(unique_calls, unique_results);
+    }
+
+    #[tokio::test]
+    async fn crash_reopen_reconcile_preserves_cancelled_b_and_pairs_managed_tools() -> Result<()> {
+        use rig::message::{AssistantContent, Message, ToolCall, ToolCallId, ToolFunction};
+
+        let fx = ctx_host(
+            vec![
+                Ok(tool_call_response("paired-tc-1", "gate_tool")),
+                Ok(text_model_response("old-answer")),
+                Ok(text_model_response("new-task answer")),
+            ],
+            Default::default(),
+        )
+        .await?;
+        fx.tool_release.notify_one();
+        let runtime = fx.handle.services().runtime.clone();
+        let a0 = runtime
+            .submit_task(
+                prompt_text("A0"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let a0_done = timeout(TIMEOUT, runtime.wait_for_task(a0.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(a0_done.text.as_deref(), Some("old-answer"));
+        assert_eq!(fx.backend.request_count(), 2);
+        assert_eq!(fx.tool_calls.load(Ordering::SeqCst), 1);
+
+        let session = runtime.session().clone();
+        let a1_pid = session
+            .add_pending_task_input(
+                SubmitKind::Prompt,
+                "A1 write side effect",
+                &[],
+                true,
+                TaskLedgerUpsert::insert(0, SubmitKind::Prompt, TaskState::Queued.as_str()),
+            )
+            .await?;
+        let a1_id = u64::try_from(a1_pid)?;
+        let mut running =
+            TaskLedgerUpsert::update(a1_pid, SubmitKind::Prompt, TaskState::Running.as_str());
+        running.start_sequence = SeqSpec::FirstEvent;
+        let delivered = session
+            .append_batch_with_tasks(
+                vec![
+                    EventKind::User {
+                        text: "A1 write side effect".to_string(),
+                    },
+                    EventKind::ModelMessage {
+                        message: Message::user("A1 write side effect"),
+                    },
+                ],
+                vec![a1_pid],
+                vec![running],
+            )
+            .await?;
+        let a1_start = delivered.first().unwrap().sequence;
+
+        let dangling = ToolCall::new(
+            ToolCallId::new("crash-call-1").unwrap(),
+            ToolFunction::new("gate_tool".to_string(), json!({})),
+        );
+        session
+            .append_batch(vec![
+                EventKind::ToolCall {
+                    call_id: "crash-call-1".to_string(),
+                    name: "gate_tool".to_string(),
+                    arguments: json!({}),
+                },
+                EventKind::ModelMessage {
+                    message: Message::Assistant {
+                        id: None,
+                        content: vec![AssistantContent::ToolCall(dangling)],
+                    },
+                },
+            ])
+            .await?;
+
+        // Tool side effect already happened on disk; ToolResult never committed (crash).
+        let side_path = fx._dir.path().join("side_effect.log");
+        std::fs::write(&side_path, b"side-effect-1\n")?;
+
+        let b_pid = session
+            .add_pending_task_input(
+                SubmitKind::Prompt,
+                "UNIQUE_CRASH_B_TEXT",
+                &[],
+                true,
+                TaskLedgerUpsert::insert(0, SubmitKind::Prompt, TaskState::Queued.as_str()),
+            )
+            .await?;
+        let c_pid = session
+            .add_pending_task_input(
+                SubmitKind::Prompt,
+                "UNIQUE_CRASH_C_TEXT",
+                &[],
+                true,
+                TaskLedgerUpsert::insert(0, SubmitKind::Prompt, TaskState::Queued.as_str()),
+            )
+            .await?;
+        let b_id = u64::try_from(b_pid)?;
+        let c_id = u64::try_from(c_pid)?;
+
+        let session_id = fx.handle.session_id().to_string();
+        let spec = fx.spec.clone();
+        fx.handle.close().await;
+
+        let reopened = fx
+            .host
+            .open_task_root_for_reconcile(
+                &session_id,
+                spec.clone(),
+                "task-owner",
+                json!({"owner": "task-owner"}),
+            )
+            .await?;
+        let r = reopened.services().runtime.clone();
+        assert_eq!(
+            fx.backend.request_count(),
+            2,
+            "reconcile open makes 0 model requests"
+        );
+        assert_eq!(fx.tool_calls.load(Ordering::SeqCst), 1, "open runs 0 tools");
+        assert!(r.task_reconcile_required());
+        assert!(!r.resume_pending().await?);
+        assert_eq!(fx.backend.request_count(), 2);
+
+        let a0_open = r.task_result(a0.input_id).await?.unwrap();
+        assert_eq!(a0_open.state, TaskState::Completed);
+        assert_eq!(a0_open.text.as_deref(), Some("old-answer"));
+
+        let a1_open = r.task_result(a1_id).await?.unwrap();
+        assert_eq!(a1_open.state, TaskState::Running);
+        assert!(a1_open.orphaned);
+        assert_ne!(a1_open.text.as_deref(), Some("old-answer"));
+        assert_eq!(a1_open.text, None);
+        assert_eq!(a1_open.start_sequence, Some(a1_start));
+
+        for id in [b_id, c_id] {
+            let rec = r.task_result(id).await?.unwrap();
+            assert_eq!(rec.state, TaskState::Queued);
+            assert!(rec.orphaned);
+            let waited = timeout(Duration::from_millis(500), r.wait_for_task(id))
+                .await??
+                .unwrap();
+            assert!(waited.orphaned);
+        }
+
+        assert_eq!(
+            r.cancel_task(a1_id).await?,
+            TaskCancelResult::Orphaned,
+            "running non-queued orphan is not reported as cancelled"
+        );
+        assert_eq!(
+            r.task_result(a1_id).await?.unwrap().state,
+            TaskState::Running
+        );
+
+        assert_eq!(
+            r.cancel_task(b_id).await?,
+            TaskCancelResult::CancelledQueued
+        );
+        assert_eq!(
+            r.task_result(b_id).await?.unwrap().state,
+            TaskState::Cancelled
+        );
+        assert_eq!(std::fs::read_to_string(&side_path)?.lines().count(), 1);
+
+        assert!(
+            r.submit_task(
+                prompt_text("too early"),
+                SubmitKind::Prompt,
+                TaskOptions::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fx.backend.request_count(), 2);
+
+        let count = r.reconcile_tasks().await?;
+        assert_eq!(count, 2, "reconciled non-terminal A1 and C only");
+        assert!(!r.task_reconcile_required());
+        assert!(r.session().pending_inputs().await?.is_empty());
+        assert!(r.pending_messages().await.is_empty());
+
+        let b_final = r.task_result(b_id).await?.unwrap();
+        assert_eq!(
+            b_final.state,
+            TaskState::Cancelled,
+            "B stays Cancelled after reconcile"
+        );
+        assert_eq!(b_final.start_sequence, None);
+        assert_eq!(b_final.end_sequence, None);
+
+        let c_final = r.task_result(c_id).await?.unwrap();
+        assert_eq!(c_final.state, TaskState::Unexecuted);
+        assert_eq!(c_final.start_sequence, None);
+        assert_eq!(c_final.end_sequence, None);
+
+        let a1_final = r.task_result(a1_id).await?.unwrap();
+        assert_eq!(a1_final.state, TaskState::Interrupted);
+        assert_eq!(a1_final.text, None);
+        assert_eq!(a1_final.start_sequence, Some(a1_start));
+        let a1_reason = a1_final.reason.as_deref().unwrap_or("");
+        assert!(a1_reason.contains("outcome unknown"), "reason: {a1_reason}");
+        assert!(
+            a1_reason.contains("side effects may already have occurred"),
+            "reason: {a1_reason}"
+        );
+
+        let events = r.session().snapshot().await?;
+        assert!(matches!(
+            events.last().map(|e| &e.kind),
+            Some(EventKind::TurnFinished)
+        ));
+        assert_eq!(a1_final.end_sequence, events.last().map(|e| e.sequence));
+        let crash_results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ToolResult {
+                    call_id,
+                    output,
+                    failed,
+                    ..
+                } if call_id == "crash-call-1" => Some((output, *failed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            crash_results.len(),
+            1,
+            "exactly one repair ToolResult for A1"
+        );
+        assert!(crash_results[0].1, "repair ToolResult marked failed");
+        assert!(crash_results[0].0.contains("outcome unknown"));
+        assert!(
+            crash_results[0]
+                .0
+                .contains("side effects may already have occurred")
+        );
+        let paired_results = events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::ToolResult { call_id, .. } if call_id == "paired-tc-1"))
+            .count();
+        assert_eq!(paired_results, 1, "already-paired tool result untouched");
+        assert_history_tool_calls_paired(&r.session().model_history().await);
+
+        assert_eq!(std::fs::read_to_string(&side_path)?.lines().count(), 1);
+        assert_eq!(fx.tool_calls.load(Ordering::SeqCst), 1);
+
+        let d = r
+            .submit_task(
+                prompt_text("new task D"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let d_done = timeout(TIMEOUT, r.wait_for_task(d.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(d_done.state, TaskState::Completed);
+        assert_eq!(d_done.text.as_deref(), Some("new-task answer"));
+        assert_eq!(
+            fx.backend.request_count(),
+            3,
+            "only new task D made a model request"
+        );
+        assert_eq!(
+            fx.tool_calls.load(Ordering::SeqCst),
+            1,
+            "no side effect re-executed"
+        );
+        assert_eq!(std::fs::read_to_string(&side_path)?.lines().count(), 1);
+        {
+            let reqs = fx.backend.requests.lock().unwrap();
+            assert_history_tool_calls_paired(&reqs.last().unwrap().history);
+            let wire = serde_json::to_string(&reqs.last().unwrap().history)?;
+            assert!(!wire.contains("UNIQUE_CRASH_C_TEXT"));
+        }
+
+        reopened.close().await;
+        let clean_reopen = fx
+            .host
+            .open_task_root(
+                Some(&session_id),
+                spec,
+                "task-owner",
+                json!({"owner": "task-owner"}),
+            )
+            .await?;
+        assert_eq!(
+            fx.backend.request_count(),
+            3,
+            "clean open after reconcile runs nothing"
+        );
+        clean_reopen.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unauthorized_task_session_open_rejects_cancel_task_and_reconcile() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (host, spec, backend) = task_host(dir.path(), vec![]).await?;
+        let t = host
+            .open_task_root(
+                None,
+                spec.clone(),
+                "task-owner",
+                json!({"owner": "task-owner"}),
+            )
+            .await?;
+        let session_id = t.session_id().to_string();
+        let session = t.services().runtime.session().clone();
+
+        let b_pid = session
+            .add_pending_task_input(
+                SubmitKind::Prompt,
+                "unauth queued B",
+                &[],
+                true,
+                TaskLedgerUpsert::insert(0, SubmitKind::Prompt, TaskState::Queued.as_str()),
+            )
+            .await?;
+        let b_id = u64::try_from(b_pid)?;
+        let mut running_row =
+            TaskLedgerUpsert::insert(888, SubmitKind::Prompt, TaskState::Running.as_str());
+        running_row.start_sequence = SeqSpec::Value(1);
+        session
+            .append_batch_with_tasks(vec![], vec![], vec![running_row])
+            .await?;
+        t.close().await;
+
+        let plain = host.open_root(Some(&session_id), spec.clone()).await?;
+        let pr = plain.services().runtime.clone();
+        assert!(pr.task_session());
+        assert!(!pr.task_authorized());
+        assert_eq!(pr.cancel_task(b_id).await?, TaskCancelResult::NotFound);
+        assert_eq!(pr.cancel_task(888).await?, TaskCancelResult::NotFound);
+        assert_eq!(
+            pr.task_result(b_id).await?.unwrap().state,
+            TaskState::Queued
+        );
+        assert_eq!(
+            pr.task_result(888).await?.unwrap().state,
+            TaskState::Running
+        );
+        assert_eq!(session.pending_inputs().await?.len(), 1);
+        assert!(pr.reconcile_tasks().await.is_err());
+        assert!(
+            pr.submit_task(
+                prompt_text("nope"),
+                SubmitKind::Prompt,
+                TaskOptions::default()
+            )
+            .await
+            .is_err()
+        );
+        assert!(!pr.resume_pending().await?);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        plain.close().await;
+
+        // open_bound_root also lacks task authorization even on a clean marked session.
+        let clean = host
+            .open_task_root(None, spec.clone(), "bound-owner", json!({"b": 1}))
+            .await?;
+        let clean_id = clean.session_id().to_string();
+        clean.close().await;
+        let bound = host
+            .open_bound_root(
+                Some(&clean_id),
+                spec.clone(),
+                "bound-owner",
+                json!({"b": 1}),
+            )
+            .await?;
+        let br = bound.services().runtime.clone();
+        assert!(br.task_session());
+        assert!(!br.task_authorized());
+        assert_eq!(br.cancel_task(123).await?, TaskCancelResult::NotFound);
+        assert!(br.reconcile_tasks().await.is_err());
+        bound.close().await;
+
+        // Authorized reconcile open still works and reconciles the seeded rows.
+        let rec = host
+            .open_task_root_for_reconcile(
+                &session_id,
+                spec,
+                "task-owner",
+                json!({"owner": "task-owner"}),
+            )
+            .await?;
+        let rr = rec.services().runtime.clone();
+        assert_eq!(
+            rr.cancel_task(b_id).await?,
+            TaskCancelResult::CancelledQueued
+        );
+        assert_eq!(rr.reconcile_tasks().await?, 1);
+        assert_eq!(
+            rr.task_result(888).await?.unwrap().state,
+            TaskState::Interrupted
+        );
+        assert_eq!(
+            rr.task_result(b_id).await?.unwrap().state,
+            TaskState::Cancelled
+        );
+        assert!(!rr.task_reconcile_required());
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        rec.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ledger_mutex_blocks_readers_and_multiwriter_concurrent_submits_stay_consistent()
+    -> Result<()> {
+        let script = (0..120)
+            .map(|i| Ok(text_model_response(&format!("answer-{i}"))))
+            .collect::<Vec<_>>();
+        let fx = ctx_host(script, Default::default()).await?;
+        let runtime = fx.handle.services().runtime.clone();
+
+        let t0 = runtime
+            .submit_task(
+                prompt_text("seed"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        timeout(TIMEOUT, runtime.wait_for_task(t0.input_id))
+            .await??
+            .unwrap();
+
+        // While a writer holds task_ledger_lock, readers suspend on the mutex rather than
+        // reading a half-applied state or spinning to completion.
+        {
+            let held = runtime.task_ledger_lock.lock().await;
+            let r1 = tokio::spawn({
+                let r = runtime.clone();
+                async move { r.task_result(t0.input_id).await }
+            });
+            let r2 = tokio::spawn({
+                let r = runtime.clone();
+                async move { r.task_results(None, 10).await }
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(
+                !r1.is_finished(),
+                "task_result must suspend behind writer lock"
+            );
+            assert!(
+                !r2.is_finished(),
+                "task_results must suspend behind writer lock"
+            );
+            drop(held);
+            let rec1 = timeout(TIMEOUT, r1).await???.unwrap();
+            assert_eq!(rec1.state, TaskState::Completed);
+            let page2 = timeout(TIMEOUT, r2).await???;
+            assert_eq!(page2.tasks[0].state, TaskState::Completed);
+        }
+
+        let seen_terminal = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            u64,
+            TaskState,
+        >::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let submitted_ids = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+
+        let mut submitters = Vec::new();
+        for s in 0..4 {
+            let r = runtime.clone();
+            let ids = submitted_ids.clone();
+            submitters.push(tokio::spawn(async move {
+                for j in 0..20 {
+                    let receipt = r
+                        .submit_task(
+                            prompt_text(&format!("concurrent {s}-{j}")),
+                            SubmitKind::Prompt,
+                            TaskOptions::default(),
+                        )
+                        .await
+                        .unwrap();
+                    ids.lock().unwrap().push(receipt.input_id);
+                }
+            }));
+        }
+
+        let canceller = tokio::spawn({
+            let r = runtime.clone();
+            let ids = submitted_ids.clone();
+            let stop = stop.clone();
+            async move {
+                let mut attempted = std::collections::HashSet::new();
+                while !stop.load(Ordering::SeqCst) {
+                    let snapshot = ids.lock().unwrap().clone();
+                    for (idx, id) in snapshot.into_iter().enumerate() {
+                        if idx % 5 == 2 && attempted.insert(id) {
+                            let outcome = r.cancel_task(id).await.unwrap();
+                            assert_ne!(outcome, TaskCancelResult::NotFound);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        let mut pollers = Vec::new();
+        for _ in 0..4 {
+            let r = runtime.clone();
+            let stop = stop.clone();
+            let seen = seen_terminal.clone();
+            pollers.push(tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    let page = r.task_results(None, 512).await.unwrap();
+                    assert!(page.tasks.len() <= 512);
+                    assert_eq!(page.has_more, page.next_after.is_some());
+                    assert!(page.tasks.windows(2).all(|w| w[0].input_id < w[1].input_id));
+                    for rec in &page.tasks {
+                        if rec.state.is_terminal() {
+                            assert!(!rec.orphaned, "terminal row orphaned: {rec:?}");
+                        } else {
+                            assert!(!rec.orphaned, "live task reported orphan: {rec:?}");
+                        }
+                        if rec.state == TaskState::Completed {
+                            assert!(rec.text.is_some());
+                        }
+                        let mut map = seen.lock().unwrap();
+                        if let Some(prev) = map.get(&rec.input_id) {
+                            assert_eq!(prev, &rec.state, "terminal state overwritten");
+                        } else if rec.state.is_terminal() {
+                            map.insert(rec.input_id, rec.state);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        for h in submitters {
+            timeout(TIMEOUT, h).await??;
+        }
+        stop.store(true, Ordering::SeqCst);
+        timeout(TIMEOUT, canceller).await??;
+        for p in pollers {
+            timeout(TIMEOUT, p).await??;
+        }
+
+        timeout(TIMEOUT, runtime.wait_until_idle()).await?;
+        assert!(!runtime.task_reconcile_required());
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert!(runtime.pending_messages().await.is_empty());
+
+        let ids = submitted_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 80);
+        let all = runtime.task_results(None, 512).await?.tasks;
+        assert_eq!(all.len(), 81, "80 concurrent + 1 seed task row");
+        for rec in all {
+            assert!(matches!(
+                rec.state,
+                TaskState::Completed | TaskState::Cancelled
+            ));
+            assert!(!rec.orphaned);
+        }
+        fx.handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn submit_reconcile_admission_race_never_restarts_stopped_queue() -> Result<()> {
+        let script = (0..64)
+            .map(|i| Ok(text_model_response(&format!("unexpected answer {i}"))))
+            .collect::<Vec<_>>();
+        let fx = ctx_host(script, Default::default()).await?;
+        let runtime = fx.handle.services().runtime.clone();
+        fx.backend.pause_at_request.store(1, Ordering::SeqCst);
+
+        let a = runtime
+            .submit_task(
+                prompt_text("A race anchor"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        timeout(TIMEOUT, fx.backend.paused_request_started.notified()).await?;
+        assert!(
+            runtime.reconcile_tasks().await.is_err(),
+            "cannot reconcile while a turn is running"
+        );
+        let b = runtime
+            .submit_task(
+                prompt_text("LEFTOVER_RACE_B"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+
+        let mut racers = Vec::new();
+        for t in 0..32 {
+            let r = runtime.clone();
+            racers.push(tokio::spawn(async move {
+                let mut receipts = Vec::new();
+                for k in 0..3 {
+                    if let Ok(receipt) = r
+                        .submit_task(
+                            prompt_text(&format!("race-{t}-{k}")),
+                            SubmitKind::Prompt,
+                            TaskOptions::default(),
+                        )
+                        .await
+                    {
+                        receipts.push(receipt.input_id);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                receipts
+            }));
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(runtime.interrupt_turn().await);
+
+        let mut admitted = vec![b.input_id];
+        for h in racers {
+            admitted.extend(timeout(TIMEOUT, h).await??);
+        }
+        timeout(TIMEOUT, runtime.wait_until_idle()).await?;
+
+        assert_eq!(
+            fx.backend.request_count(),
+            1,
+            "global interrupt must not start any queued or concurrently admitted task"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            fx.backend.request_count(),
+            1,
+            "stopped queue never restarts in background"
+        );
+        assert!(runtime.task_reconcile_required());
+
+        assert_eq!(
+            runtime.task_result(a.input_id).await?.unwrap().state,
+            TaskState::Cancelled
+        );
+        for id in &admitted {
+            let rec = runtime.task_result(*id).await?.unwrap();
+            assert_ne!(rec.state, TaskState::Completed);
+            assert_ne!(rec.state, TaskState::Running);
+            if !rec.state.is_terminal() {
+                assert_eq!(rec.state, TaskState::Queued);
+                assert!(rec.orphaned);
+                let waited = timeout(Duration::from_millis(500), runtime.wait_for_task(*id))
+                    .await??
+                    .unwrap();
+                assert!(waited.orphaned);
+            }
+        }
+
+        let rows_before = runtime.task_results(None, 512).await?.tasks.len();
+        assert!(
+            runtime
+                .submit_task(
+                    prompt_text("rejected after stop"),
+                    SubmitKind::Prompt,
+                    TaskOptions::default()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            runtime.task_results(None, 512).await?.tasks.len(),
+            rows_before
+        );
+
+        let expected_nonterminal = runtime
+            .task_results(None, 512)
+            .await?
+            .tasks
+            .into_iter()
+            .filter(|r| !r.state.is_terminal())
+            .count();
+        assert_eq!(runtime.reconcile_tasks().await?, expected_nonterminal);
+        assert!(!runtime.task_reconcile_required());
+        assert!(runtime.session().pending_inputs().await?.is_empty());
+        assert_eq!(
+            runtime.task_result(a.input_id).await?.unwrap().state,
+            TaskState::Cancelled,
+            "A stays Cancelled after reconcile"
+        );
+        assert_eq!(
+            runtime.task_result(b.input_id).await?.unwrap().state,
+            TaskState::Unexecuted,
+            "B becomes Unexecuted after reconcile"
+        );
+
+        let fresh = runtime
+            .submit_task(
+                prompt_text("fresh after reconcile"),
+                SubmitKind::Prompt,
+                TaskOptions::default(),
+            )
+            .await?;
+        let fresh_done = timeout(TIMEOUT, runtime.wait_for_task(fresh.input_id))
+            .await??
+            .unwrap();
+        assert_eq!(fresh_done.state, TaskState::Completed);
+        assert_eq!(
+            fx.backend.request_count(),
+            2,
+            "only fresh task dispatched after reconcile"
+        );
         fx.handle.close().await;
         Ok(())
     }

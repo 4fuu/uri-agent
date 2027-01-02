@@ -2,7 +2,7 @@ THIRD-PARTY LICENSES AND ATTRIBUTION INDEX (DRAFT)
 ========================================================================
 Bundle: node-native
 Purpose: Native library and private worker for Linux x86_64, macOS arm64 and Windows x86_64 MSVC. Includes uat.node and Node header attributions.
-Manifest SHA-256: 2f8565632db8a80f6c260b43d9c38760baa3a6ae95fe9332d08dc30113e9bfaa
+Manifest SHA-256: 73dedbba843df6991d16ac59565344242fb71ad0c13c2a86938449ee0d6690f2
 Notice: Technical draft third-party license and attribution materials generated from hash-pinned sources. This is NOT legal advice; items listed under professional judgment require review by qualified counsel before publication.
 
 1. PACKAGE LICENSE (UAT FIRST-PARTY)
@@ -391,10 +391,8 @@ Policy settings:
 - Target graphs exclude build-only dependencies, proc macros and their host-only
   dependencies. Each distribution bundle includes notices for the full union, including
   crates that apply only to other targets.
-- ring, zvec/zvec-rust/zvec-rust-sys, clap, boa_engine, rmcp, jsonschema, axum, agent-
-  client-protocol, openssl-sys/OpenSSL system libraries are absent from the Linux target
-  Cargo graph (0 matches verified with cargo tree). No zvec/Jieba/model2vec retrieval assets
-  are linked or shipped in SDKs (retrieval feature off).
+- The SDK disables the retrieval feature and ships no zvec, Jieba or model2vec retrieval
+  assets.
 - crossbeam-channel LICENSE-THIRD-PARTY excluded by default policy (see LR-06): upstream
   README scopes its CC-BY-3.0 / Go BSD texts to examples/ and tests/ only; crossbeam-
   channel's own library license (MIT chosen) IS included from its crate files.

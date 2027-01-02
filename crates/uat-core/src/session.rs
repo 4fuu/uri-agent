@@ -1,14 +1,18 @@
+pub mod management;
 use crate::agent::{AgentSpec, SubmitKind};
 use crate::catalog::ThinkingLevel;
 use crate::config::display_path;
 pub use crate::types::SessionChoice;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+pub use management::{
+    MANAGEMENT_PREVIEW_MAX_CHARS, ManagedEventPage, ManagedSessionSummary, OfflineSessionManager,
+};
 use rig::message::{AssistantContent, Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -2348,6 +2352,29 @@ impl Session {
             })
             .await
             .context("cannot read task record page")
+    }
+
+    pub(crate) async fn tool_call_ids_since(&self, min_sequence: i64) -> Result<HashSet<String>> {
+        let session_id = self.id.clone();
+        self.connection
+            .call(move |db| {
+                let mut statement = db.prepare(
+                    "SELECT payload_json FROM events
+                     WHERE session_id = ?1 AND sequence >= ?2 AND kind = 'tool_call'",
+                )?;
+                let mut rows = statement.query(params![session_id, min_sequence])?;
+                let mut ids = HashSet::new();
+                while let Some(row) = rows.next()? {
+                    let payload: String = row.get(0)?;
+                    let value: Value = decode_json_column(0, &payload)?;
+                    if let Some(call_id) = value.get("call_id").and_then(Value::as_str) {
+                        ids.insert(call_id.to_string());
+                    }
+                }
+                Ok::<_, SqliteError>(ids)
+            })
+            .await
+            .context("cannot read tool call ids")
     }
 
     pub(crate) async fn has_unfinished_task_records(&self) -> Result<bool> {

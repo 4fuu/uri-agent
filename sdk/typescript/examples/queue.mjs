@@ -1,6 +1,6 @@
 // Opt-in v3 task queue (queue: true): concurrent submissions, op_id routing, durable string IDs and commands.
 // Requires a native client exporting uat_v3_next_ex/uat_v3_command/uat_v3_shutdown AND a uat-worker with
-// task ledger support (bundled worker before the task ledger release rejects queue:true at open).
+// durable task ledger support (native revision 59851f0+; earlier workers reject queue:true at open).
 // Usage: MODEL=... OPENAI_BASE_URL=... OPENAI_API_KEY=... node examples/queue.mjs
 import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';

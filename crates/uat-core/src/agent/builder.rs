@@ -160,8 +160,8 @@ impl AgentHostBuilder {
 
     /// Open the host. Without custom storage, sessions use the CLI database and configuration
     /// defaults to the user config directory. Custom storage or a backend selects an in-memory
-    /// environment instead of loading `environment.json`. Injected backends use an offline
-    /// catalog by default and only load settings and credentials on factory fallback.
+    /// environment instead of loading `environment.json`. Injected backends only need a
+    /// disk catalog, settings and credentials on factory fallback.
     pub async fn build(self) -> Result<AgentHost> {
         let cwd = self.cwd.map_or_else(std::env::current_dir, Ok)?;
         let cwd = cwd
@@ -199,8 +199,10 @@ impl AgentHostBuilder {
             None => Arc::new(AgentEnvironment::load(&config_dir).await?),
         };
         let catalog = match self.catalog {
-            Some(catalog) => catalog,
-            None => Arc::new(ModelCatalog::load(&config_dir, self.factory.is_some()).await?),
+            None if self.factory.is_none() => {
+                Some(Arc::new(ModelCatalog::load(&config_dir, false).await?))
+            }
+            catalog => catalog,
         };
         let control = match self.control {
             Some(control) => control,
@@ -212,7 +214,7 @@ impl AgentHostBuilder {
                 manager: OnceCell::new_with(self.manager),
                 config_dir,
                 environment,
-                catalog,
+                catalog: OnceCell::new_with(catalog),
                 control,
                 cwd,
                 database_path,

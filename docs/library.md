@@ -367,8 +367,9 @@ Key builder and handle contracts:
     fallback `config/` to its sibling directory.
   - When a model backend (or backend factory returning `Some`) is supplied and
     `.environment(...)` is not set, plugins get `AgentEnvironment::in_memory()`
-    and no `environment.json` is written. Catalog loading in that mode is
-    offline and read-only.
+    and no `environment.json` is written. These sessions skip disk model catalogs.
+    If a factory falls back to configured models, the host uses the supplied
+    `.catalog(...)` or loads the offline catalog on first fallback.
   - For custom session discovery on a host, use `host.sessions()`,
     `host.session_database_path()`, and `host.persisted_session_spec(&id)`
     instead of the global-path associated functions `Session::list_for` and

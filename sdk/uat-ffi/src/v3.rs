@@ -1,6 +1,61 @@
 use super::*;
 use uat_core::types::{AgentPrompt, PromptContent, SystemPromptSelection};
 
+/// # Safety
+/// Requires a readable UTF-8 request and two disjoint writable output slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_manage(
+    request: *const c_char,
+    bytes: *mut *mut u8,
+    len: *mut usize,
+) -> i32 {
+    boundary(|| unsafe {
+        if bytes.is_null() || len.is_null() {
+            return Err(INVALID);
+        }
+        bytes.write(ptr::null_mut());
+        len.write(0);
+        let manage: Management = serde_json::from_str(&text(request)?).map_err(|_| INVALID)?;
+        if [&manage.cwd, &manage.data]
+            .iter()
+            .any(|path| !Path::new(path).is_absolute() || path.contains('\0'))
+        {
+            return Err(INVALID);
+        }
+        match &manage.command {
+            SessionCommand::List { limit, .. } | SessionCommand::History { limit, .. }
+                if !(1..=100).contains(&limit.unwrap_or(50)) =>
+            {
+                return Err(INVALID);
+            }
+            _ => {}
+        }
+        let frame = encode(&Open::Manage { manage }).map_err(|_| INVALID)?;
+        let (mut worker, deadline) = Turn::connect(true).map_err(|_| FAILED)?;
+        worker.socket.send(frame, deadline).map_err(|_| UNKNOWN)?;
+        let reply: Result<serde_json::Value, i32> = decode(Reader {
+            session: &worker,
+            deadline: Some(deadline),
+        })
+        .map_err(|_| UNKNOWN)?;
+        let child = worker
+            .child
+            .get_mut()
+            .map_err(|_| UNKNOWN)?
+            .as_mut()
+            .ok_or(UNKNOWN)?;
+        if !exited(child, deadline).map_err(|_| UNKNOWN)? {
+            return Err(UNKNOWN);
+        }
+        let result = serde_json::to_vec(&reply?)
+            .map_err(|_| UNKNOWN)?
+            .into_boxed_slice();
+        len.write(result.len());
+        bytes.write(Box::into_raw(result).cast());
+        Ok(())
+    })
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
