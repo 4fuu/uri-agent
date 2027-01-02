@@ -490,8 +490,16 @@ pub fn mcp_plugin(
 pub(crate) fn explicit_mcp_plugin(
     cwd: &Path,
     servers: &BTreeMap<String, Value>,
+    #[cfg(unix)] guard: Option<std::path::PathBuf>,
 ) -> impl Plugin + use<> {
-    McpPlugin::new(McpConfigStore::explicit(cwd, servers.clone()))
+    let store = McpConfigStore::explicit(cwd, servers.clone());
+    #[cfg(unix)]
+    let store = {
+        let mut store = store;
+        store.guard = guard;
+        store
+    };
+    McpPlugin::new(store)
 }
 
 fn discover(store: &McpConfigStore) -> Result<Vec<(String, String)>> {

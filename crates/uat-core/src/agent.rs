@@ -341,6 +341,8 @@ struct AgentHostInner {
     extra_mcp: BTreeMap<String, serde_json::Value>,
     #[cfg(feature = "mcp")]
     explicit_mcp: Option<BTreeMap<String, serde_json::Value>>,
+    #[cfg(all(unix, feature = "mcp"))]
+    mcp_guard: Option<PathBuf>,
     environment: Arc<AgentEnvironment>,
     catalog: tokio::sync::OnceCell<Arc<ModelCatalog>>,
     control: Arc<ControlPlane>,
@@ -984,6 +986,8 @@ impl AgentHost {
                 plugins.add(crate::builtins::mcp::explicit_mcp_plugin(
                     &self.inner.cwd,
                     explicit,
+                    #[cfg(unix)]
+                    self.inner.mcp_guard.clone(),
                 ));
                 return plugins;
             }

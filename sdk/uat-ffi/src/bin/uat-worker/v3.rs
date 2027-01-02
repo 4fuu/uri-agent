@@ -330,6 +330,10 @@ pub async fn serve(
         );
     if let Some(explicit) = explicit_mcp {
         host_builder = host_builder.explicit_mcp(explicit);
+        #[cfg(unix)]
+        {
+            host_builder = host_builder.mcp_guard(std::env::current_exe()?);
+        }
     }
     let host = host_builder
         .tool_authorizer(move |call| {

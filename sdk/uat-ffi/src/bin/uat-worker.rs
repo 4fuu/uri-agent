@@ -144,17 +144,56 @@ fn lock(data: &Path) -> Result<File> {
 }
 
 #[cfg(unix)]
-async fn guard_bash() -> Result<()> {
-    use std::os::unix::process::ExitStatusExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+fn guard_socket(fd: impl AsFd) -> Result<UnixStream> {
     let pid = std::process::id() as libc::pid_t;
     ensure!(
         pid > 1 && unsafe { libc::getsid(0) == pid && libc::getpgrp() == pid },
         "expected isolated command session"
     );
-    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let socket = UnixStream::from(fd.as_fd().try_clone_to_owned()?);
     socket.peer_addr()?;
+    Ok(socket)
+}
+
+#[cfg(unix)]
+fn stop_group() -> Result<()> {
+    unsafe {
+        libc::kill(0, libc::SIGKILL);
+    }
+    anyhow::bail!("cannot stop command group")
+}
+
+#[cfg(unix)]
+async fn guard_mcp() -> Result<()> {
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut socket = guard_socket(io::stderr())?;
+    let (program, args, environment): (String, Vec<String>, BTreeMap<String, String>) =
+        decode(&mut socket)?;
+    socket.set_nonblocking(true)?;
+    let mut control = tokio::net::UnixStream::from_std(socket)?;
+    let mut server = tokio::process::Command::new(program)
+        .args(args)
+        .envs(environment)
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    tokio::select! {
+        _ = server.wait() => {}
+        request = control.read_u8() => if let Ok(1) = request {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), server.kill()).await;
+            let _ = control.write_u8(1).await;
+        }
+    }
+    stop_group()
+}
+
+#[cfg(unix)]
+async fn guard_bash() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let socket = guard_socket(io::stdin())?;
     socket.set_nonblocking(true)?;
     let mut control = tokio::net::UnixStream::from_std(socket)?;
     let size = control.read_u64().await?;
@@ -185,21 +224,16 @@ async fn guard_bash() -> Result<()> {
             let _ = control.write_i32(status.into_raw()).await;
         }
     }
-    // The supervisor is still its own session and process-group leader, even if bash exited.
-    unsafe {
-        libc::kill(0, libc::SIGKILL);
-    }
-    anyhow::bail!("cannot stop command group")
+    stop_group()
 }
 
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<()> {
     #[cfg(unix)]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--guard-bash")
-    {
-        return guard_bash().await;
+    match std::env::args().nth(1).as_deref() {
+        Some("--guard-bash") => return guard_bash().await,
+        Some("--guard-mcp") => return guard_mcp().await,
+        _ => {}
     }
     let (mut input, mut socket) = transport()?;
     socket.write_all(HELLO)?;
