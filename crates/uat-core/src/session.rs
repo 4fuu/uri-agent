@@ -8,7 +8,7 @@ use rig::message::{AssistantContent, Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,6 +64,89 @@ pub(crate) struct PendingInput {
     pub(crate) text: String,
     pub(crate) content: Vec<UserContent>,
     pub(crate) visible: bool,
+}
+
+/// Raw single-row view from `task_records` with main-task outcome fields resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct RawTaskRecord {
+    pub(crate) input_id: i64,
+    pub(crate) kind: String,
+    pub(crate) state: String,
+    pub(crate) absorbed_by: Option<i64>,
+    pub(crate) result_text: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) budget_json: Option<String>,
+    pub(crate) output_schema_json: Option<String>,
+    pub(crate) cause: Option<String>,
+    pub(crate) start_sequence: Option<i64>,
+    pub(crate) end_sequence: Option<i64>,
+}
+
+/// Sequence selector resolved inside `append_batch_inner` while holding the session state lock.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SeqSpec {
+    None,
+    FirstEvent,
+    BatchEnd,
+    Value(i64),
+}
+
+impl SeqSpec {
+    fn resolve(self, first: Option<i64>, last: Option<i64>, head: i64) -> Option<i64> {
+        match self {
+            Self::None => None,
+            Self::FirstEvent => first,
+            Self::BatchEnd => Some(last.unwrap_or(head)),
+            Self::Value(value) => Some(value),
+        }
+    }
+}
+
+/// One row write to `task_records` committed in the same transaction as an event batch.
+#[derive(Clone, Debug)]
+pub(crate) struct TaskLedgerUpsert {
+    pub(crate) input_id: i64,
+    pub(crate) kind: SubmitKind,
+    pub(crate) state: String,
+    pub(crate) absorbed_by: Option<i64>,
+    pub(crate) budget_json: Option<String>,
+    pub(crate) result_text: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) cause: Option<String>,
+    pub(crate) output_schema_json: Option<String>,
+    pub(crate) start_sequence: SeqSpec,
+    pub(crate) end_sequence: SeqSpec,
+    pub(crate) insert: bool,
+    pub(crate) only_non_terminal: bool,
+}
+
+impl TaskLedgerUpsert {
+    pub(crate) fn insert(input_id: i64, kind: SubmitKind, state: &str) -> Self {
+        Self {
+            input_id,
+            kind,
+            state: state.to_string(),
+            absorbed_by: None,
+            budget_json: None,
+            result_text: None,
+            reason: None,
+            cause: None,
+            output_schema_json: None,
+            start_sequence: SeqSpec::None,
+            end_sequence: SeqSpec::None,
+            insert: true,
+            only_non_terminal: false,
+        }
+    }
+
+    pub(crate) fn update(input_id: i64, kind: SubmitKind, state: &str) -> Self {
+        Self {
+            insert: false,
+            only_non_terminal: true,
+            ..Self::insert(input_id, kind, state)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1177,6 +1260,102 @@ impl Session {
         Ok(pending_id)
     }
 
+    pub(crate) async fn add_pending_task_input(
+        &self,
+        kind: SubmitKind,
+        text: &str,
+        content: &[UserContent],
+        visible: bool,
+        mut task_row: TaskLedgerUpsert,
+    ) -> Result<i64> {
+        let session_id = self.id.clone();
+        let text = text.to_string();
+        let content = serde_json::to_string(content).context("cannot serialize pending input")?;
+        let created_at = Utc::now().to_rfc3339();
+        let mut state = self.state.lock().await;
+        if state.persisted {
+            return self
+                .connection
+                .call(move |db| {
+                    with_immediate_transaction(db, |transaction| {
+                        insert_pending_input_row(
+                            &transaction,
+                            &session_id,
+                            kind,
+                            &text,
+                            &content,
+                            visible,
+                            &created_at,
+                        )?;
+                        let pending_id = transaction.last_insert_rowid();
+                        task_row.input_id = pending_id;
+                        insert_task_record_row(
+                            &transaction,
+                            &session_id,
+                            &task_row,
+                            None,
+                            None,
+                            &created_at,
+                        )?;
+                        transaction.commit()?;
+                        Ok::<_, tokio_rusqlite::rusqlite::Error>(pending_id)
+                    })
+                })
+                .await
+                .context("cannot persist pending task input");
+        }
+        if state.context.is_none() {
+            bail!("cannot persist a session before its startup context is ready");
+        }
+        let project = self.project.clone();
+        let spec = state.spec.clone();
+        let head_sequence = state.head_sequence.map_or(-1, |sequence| sequence as i64);
+        let stored_events = stored_event_rows(&state.events)?;
+        let private_records = serialized_private_records(&state.private_records)?;
+        let pending_id = self
+            .connection
+            .call(move |db| {
+                with_immediate_transaction(db, |transaction| {
+                    insert_prepared_session(
+                        &transaction,
+                        &session_id,
+                        &created_at,
+                        &project,
+                        &spec,
+                        head_sequence,
+                        &stored_events,
+                        &private_records,
+                        true,
+                    )?;
+                    insert_pending_input_row(
+                        &transaction,
+                        &session_id,
+                        kind,
+                        &text,
+                        &content,
+                        visible,
+                        &created_at,
+                    )?;
+                    let pending_id = transaction.last_insert_rowid();
+                    task_row.input_id = pending_id;
+                    insert_task_record_row(
+                        &transaction,
+                        &session_id,
+                        &task_row,
+                        None,
+                        None,
+                        &created_at,
+                    )?;
+                    transaction.commit()?;
+                    Ok::<_, tokio_rusqlite::rusqlite::Error>(pending_id)
+                })
+            })
+            .await
+            .context("cannot persist pending task input")?;
+        state.persisted = true;
+        Ok(pending_id)
+    }
+
     pub(crate) async fn pending_inputs(&self) -> Result<Vec<PendingInput>> {
         if !self.is_persisted().await {
             return Ok(Vec::new());
@@ -1702,6 +1881,23 @@ impl Session {
             .await
     }
 
+    pub(crate) async fn last_non_archive_event(&self) -> Result<Option<SessionEvent>> {
+        let session_id = self.id.clone();
+        self.connection
+            .call(move |db| {
+                db.query_row(
+                    "SELECT sequence, at, payload_json FROM events
+                     WHERE session_id = ?1 AND kind != 'session_archived'
+                     ORDER BY sequence DESC LIMIT 1",
+                    [session_id],
+                    stored_event_from_row,
+                )
+                .optional()
+            })
+            .await
+            .context("cannot read last non-archive event")
+    }
+
     pub async fn model_history(&self) -> Vec<Message> {
         self.state.lock().await.replay.history.clone()
     }
@@ -1848,7 +2044,7 @@ impl Session {
     /// it only after commit. This keeps transcript, replay, usage, and terminal
     /// state from observing partially persisted boundaries after a crash.
     pub async fn append_batch(&self, kinds: Vec<EventKind>) -> Result<Vec<SessionEvent>> {
-        self.append_batch_inner(kinds, None).await
+        self.append_batch_inner(kinds, Vec::new(), Vec::new()).await
     }
 
     pub(crate) async fn append_batch_consuming_pending(
@@ -1856,15 +2052,30 @@ impl Session {
         pending_id: i64,
         kinds: Vec<EventKind>,
     ) -> Result<Vec<SessionEvent>> {
-        self.append_batch_inner(kinds, Some(pending_id)).await
+        self.append_batch_inner(kinds, vec![pending_id], Vec::new())
+            .await
+    }
+
+    pub(crate) async fn append_batch_with_tasks(
+        &self,
+        kinds: Vec<EventKind>,
+        consume_pending: Vec<i64>,
+        task_updates: Vec<TaskLedgerUpsert>,
+    ) -> Result<Vec<SessionEvent>> {
+        if kinds.is_empty() && consume_pending.is_empty() && task_updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.append_batch_inner(kinds, consume_pending, task_updates)
+            .await
     }
 
     async fn append_batch_inner(
         &self,
         kinds: Vec<EventKind>,
-        consume_pending: Option<i64>,
+        consume_pending: Vec<i64>,
+        task_updates: Vec<TaskLedgerUpsert>,
     ) -> Result<Vec<SessionEvent>> {
-        if kinds.is_empty() {
+        if kinds.is_empty() && consume_pending.is_empty() && task_updates.is_empty() {
             return Ok(Vec::new());
         }
         let mut state = self.state.lock().await;
@@ -1902,8 +2113,11 @@ impl Session {
         apply_agent_spec(&mut next_spec, events.iter().map(|event| &event.kind));
 
         if !state.persisted {
-            if consume_pending.is_some() {
+            if !consume_pending.is_empty() {
                 bail!("cannot consume a pending input from an unpersisted session");
+            }
+            if !task_updates.is_empty() {
+                bail!("task ledger requires a persisted session");
             }
             if !events.iter().any(|event| starts_session(&event.kind)) {
                 state.spec = next_spec;
@@ -1964,10 +2178,22 @@ impl Session {
             })
             .unwrap_or(state.archived);
         let expected_head = state.head_sequence.map_or(-1, |sequence| sequence as i64);
-        let head_sequence = events
-            .last()
-            .expect("nonempty batch has a final event")
-            .sequence as i64;
+        let first_sequence = events.first().map(|event| event.sequence as i64);
+        let last_sequence = events.last().map(|event| event.sequence as i64);
+        let has_events = !events.is_empty();
+        let resolved_updates = task_updates
+            .into_iter()
+            .map(|update| {
+                let start =
+                    update
+                        .start_sequence
+                        .resolve(first_sequence, last_sequence, expected_head);
+                let end = update
+                    .end_sequence
+                    .resolve(first_sequence, last_sequence, expected_head);
+                (update, start, end)
+            })
+            .collect::<Vec<_>>();
         self.connection
             .call(move |db| {
                 // Immediate: the SELECT below establishes a read snapshot, so
@@ -1982,37 +2208,94 @@ impl Session {
                     if head != expected_head {
                         return Err(tokio_rusqlite::rusqlite::Error::InvalidQuery);
                     }
-                    for (sequence, at, kind_name, payload) in stored_events {
+                    if has_events {
+                        for (sequence, at, kind_name, payload) in stored_events {
+                            execute_one(
+                                &transaction,
+                                "INSERT INTO events (session_id, sequence, at, kind, payload_json)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![id, sequence, at, kind_name, payload],
+                            )?;
+                        }
+                        let head_sequence = last_sequence.expect("nonempty batch has a last event");
                         execute_one(
                             &transaction,
-                            "INSERT INTO events (session_id, sequence, at, kind, payload_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![id, sequence, at, kind_name, payload],
+                            "UPDATE sessions
+                             SET updated_at = ?2, head_sequence = ?3,
+                                 provider = ?4, model = ?5, thinking = ?6,
+                                 archived = ?7
+                             WHERE id = ?1",
+                            params![
+                                id,
+                                at_text,
+                                head_sequence,
+                                provider,
+                                model,
+                                thinking,
+                                archived
+                            ],
                         )?;
                     }
-                    execute_one(
-                        &transaction,
-                        "UPDATE sessions
-                         SET updated_at = ?2, head_sequence = ?3,
-                             provider = ?4, model = ?5, thinking = ?6,
-                             archived = ?7
-                         WHERE id = ?1",
-                        params![
-                            id,
-                            at_text,
-                            head_sequence,
-                            provider,
-                            model,
-                            thinking,
-                            archived
-                        ],
-                    )?;
-                    if let Some(pending_id) = consume_pending {
+                    for pending_id in consume_pending {
                         execute_one(
                             &transaction,
                             "DELETE FROM pending_inputs WHERE session_id = ?1 AND id = ?2",
                             params![id, pending_id],
                         )?;
+                    }
+                    for (update, start, end) in resolved_updates {
+                        if update.insert {
+                            insert_task_record_row(
+                                &transaction,
+                                &id,
+                                &update,
+                                start,
+                                end,
+                                &at_text,
+                            )?;
+                        } else {
+                            let sql = if update.only_non_terminal {
+                                "UPDATE task_records
+                                 SET state = ?3, absorbed_by = COALESCE(?4, absorbed_by),
+                                     budget_json = COALESCE(?5, budget_json),
+                                     result_text = COALESCE(?6, result_text),
+                                     reason = COALESCE(?7, reason),
+                                     cause = COALESCE(?8, cause),
+                                     start_sequence = COALESCE(?9, start_sequence),
+                                     end_sequence = COALESCE(?10, end_sequence),
+                                     updated_at = ?11
+                                 WHERE session_id = ?1 AND input_id = ?2
+                                   AND state IN ('queued', 'running', 'absorbed')"
+                            } else {
+                                "UPDATE task_records
+                                 SET state = ?3, absorbed_by = COALESCE(?4, absorbed_by),
+                                     budget_json = COALESCE(?5, budget_json),
+                                     result_text = COALESCE(?6, result_text),
+                                     reason = COALESCE(?7, reason),
+                                     cause = COALESCE(?8, cause),
+                                     start_sequence = COALESCE(?9, start_sequence),
+                                     end_sequence = COALESCE(?10, end_sequence),
+                                     updated_at = ?11
+                                 WHERE session_id = ?1 AND input_id = ?2"
+                            };
+                            execute_one(
+                                &transaction,
+                                sql,
+                                params![
+                                    id,
+                                    update.input_id,
+                                    update.state,
+                                    update.absorbed_by,
+                                    update.budget_json,
+                                    update.result_text,
+                                    update.reason,
+                                    update.cause,
+                                    start,
+                                    end,
+                                    at_text
+                                ],
+                            )?;
+                        }
                     }
                     transaction.commit()?;
                     Ok::<_, tokio_rusqlite::rusqlite::Error>(())
@@ -2020,7 +2303,92 @@ impl Session {
             })
             .await
             .context("cannot append session event batch")?;
+        if !has_events {
+            drop(state);
+            return Ok(Vec::new());
+        }
         Ok(self.commit_durable_batch(state, next_spec, events).await)
+    }
+
+    pub(crate) async fn load_task_record(&self, input_id: i64) -> Result<Option<RawTaskRecord>> {
+        let session_id = self.id.clone();
+        let sql = task_record_select("WHERE r.session_id = ?1 AND r.input_id = ?2");
+        self.connection
+            .call(move |db| {
+                db.query_row(
+                    &sql,
+                    params![session_id, input_id],
+                    raw_task_record_from_row,
+                )
+                .optional()
+            })
+            .await
+            .context("cannot read task record")
+    }
+
+    pub(crate) async fn load_task_records_page(
+        &self,
+        after_input_id: i64,
+        limit: usize,
+    ) -> Result<Vec<RawTaskRecord>> {
+        let session_id = self.id.clone();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = task_record_select(
+            "WHERE r.session_id = ?1 AND r.input_id > ?2 ORDER BY r.input_id ASC LIMIT ?3",
+        );
+        self.connection
+            .call(move |db| {
+                let mut statement = db.prepare(&sql)?;
+                statement
+                    .query_map(
+                        params![session_id, after_input_id, limit],
+                        raw_task_record_from_row,
+                    )?
+                    .collect::<tokio_rusqlite::rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .context("cannot read task record page")
+    }
+
+    pub(crate) async fn tool_call_ids_since(&self, min_sequence: i64) -> Result<HashSet<String>> {
+        let session_id = self.id.clone();
+        self.connection
+            .call(move |db| {
+                let mut statement = db.prepare(
+                    "SELECT payload_json FROM events
+                     WHERE session_id = ?1 AND sequence >= ?2 AND kind = 'tool_call'",
+                )?;
+                let mut rows = statement.query(params![session_id, min_sequence])?;
+                let mut ids = HashSet::new();
+                while let Some(row) = rows.next()? {
+                    let payload: String = row.get(0)?;
+                    let value: Value = decode_json_column(0, &payload)?;
+                    if let Some(call_id) = value.get("call_id").and_then(Value::as_str) {
+                        ids.insert(call_id.to_string());
+                    }
+                }
+                Ok::<_, SqliteError>(ids)
+            })
+            .await
+            .context("cannot read tool call ids")
+    }
+
+    pub(crate) async fn has_unfinished_task_records(&self) -> Result<bool> {
+        let session_id = self.id.clone();
+        self.connection
+            .call(move |db| {
+                db.query_row(
+                    "SELECT 1 FROM task_records
+                     WHERE session_id = ?1 AND state IN ('queued', 'running', 'absorbed')
+                     LIMIT 1",
+                    [session_id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map(|row| row.is_some())
+            })
+            .await
+            .context("cannot check unfinished task records")
     }
 
     /// Fold a durably committed batch into in-memory state and publish it:
@@ -2408,6 +2776,39 @@ fn serialized_private_records(records: &HashMap<String, Value>) -> Result<Vec<(S
         .collect()
 }
 
+const TASK_RECORD_SELECT_COLUMNS: &str = "SELECT r.input_id, r.kind, r.state, r.absorbed_by,
+            COALESCE(r.result_text, m.result_text),
+            COALESCE(r.reason, m.reason),
+            COALESCE(r.budget_json, m.budget_json),
+            r.output_schema_json,
+            COALESCE(r.cause, m.cause),
+            r.start_sequence, r.end_sequence
+     FROM task_records r
+     LEFT JOIN task_records m
+       ON m.session_id = r.session_id AND m.input_id = r.absorbed_by";
+
+fn task_record_select(suffix: &str) -> String {
+    format!("{TASK_RECORD_SELECT_COLUMNS} {suffix}")
+}
+
+fn raw_task_record_from_row(
+    row: &tokio_rusqlite::rusqlite::Row<'_>,
+) -> tokio_rusqlite::rusqlite::Result<RawTaskRecord> {
+    Ok(RawTaskRecord {
+        input_id: row.get(0)?,
+        kind: row.get(1)?,
+        state: row.get(2)?,
+        absorbed_by: row.get(3)?,
+        result_text: row.get(4)?,
+        reason: row.get(5)?,
+        budget_json: row.get(6)?,
+        output_schema_json: row.get(7)?,
+        cause: row.get(8)?,
+        start_sequence: row.get(9)?,
+        end_sequence: row.get(10)?,
+    })
+}
+
 fn execute_one(
     db: &SqliteConnection,
     sql: &str,
@@ -2490,6 +2891,43 @@ fn insert_prepared_session(
         transaction.execute("DELETE FROM pending_drafts WHERE cwd = ?1", [project])?;
     }
     Ok(())
+}
+
+fn insert_task_record_row(
+    db: &SqliteConnection,
+    session_id: &str,
+    update: &TaskLedgerUpsert,
+    start: Option<i64>,
+    end: Option<i64>,
+    at_text: &str,
+) -> tokio_rusqlite::rusqlite::Result<()> {
+    let kind = match update.kind {
+        SubmitKind::Prompt => "prompt",
+        SubmitKind::Steer => "steer",
+    };
+    execute_one(
+        db,
+        "INSERT INTO task_records
+         (session_id, input_id, kind, state, absorbed_by, budget_json,
+          result_text, reason, cause, output_schema_json,
+          start_sequence, end_sequence, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            session_id,
+            update.input_id,
+            kind,
+            update.state,
+            update.absorbed_by,
+            update.budget_json,
+            update.result_text,
+            update.reason,
+            update.cause,
+            update.output_schema_json,
+            start,
+            end,
+            at_text
+        ],
+    )
 }
 
 fn insert_pending_input_row(
@@ -2596,7 +3034,26 @@ fn initialize_database(db: &mut SqliteConnection) -> tokio_rusqlite::rusqlite::R
          );
          CREATE TABLE IF NOT EXISTS pending_drafts (
            cwd TEXT PRIMARY KEY, draft TEXT NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS task_records (
+           session_id TEXT NOT NULL,
+           input_id INTEGER NOT NULL,
+           kind TEXT NOT NULL CHECK (kind IN ('prompt', 'steer')),
+           state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'absorbed', 'completed', 'failed', 'cancelled', 'unexecuted', 'interrupted')),
+           absorbed_by INTEGER,
+           budget_json TEXT,
+           result_text TEXT,
+           reason TEXT,
+           cause TEXT,
+           output_schema_json TEXT,
+           start_sequence INTEGER,
+           end_sequence INTEGER,
+           updated_at TEXT NOT NULL,
+           PRIMARY KEY (session_id, input_id),
+           FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS task_records_session_state
+           ON task_records(session_id, state, input_id);",
     )?;
     let has_checksum = {
         let mut statement = transaction.prepare("PRAGMA table_info(session_resume_index)")?;
@@ -5448,5 +5905,177 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(counts, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn task_ledger_and_terminal_batch_commit_or_roll_back_together() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let s = session(&root.path().join("sessions.db"), Some("task-atomic")).await;
+        s.append_batch(vec![EventKind::User {
+            text: "seed".to_string(),
+        }])
+        .await?;
+        let before_head = s.head_sequence().await;
+        let pending_id = s
+            .add_pending_input(SubmitKind::Prompt, "queued", &[], true)
+            .await?;
+
+        s.append_batch_with_tasks(
+            vec![],
+            vec![],
+            vec![TaskLedgerUpsert::insert(
+                pending_id,
+                SubmitKind::Prompt,
+                "running",
+            )],
+        )
+        .await?;
+        assert_eq!(s.head_sequence().await, before_head);
+        assert!(s.has_unfinished_task_records().await?);
+
+        for (mode, label) in [
+            ("RAISE(ABORT, 'ledger denied')", "abort"),
+            ("RAISE(IGNORE)", "ignore"),
+        ] {
+            let ddl = format!(
+                "CREATE TRIGGER deny_task_{label} BEFORE UPDATE ON task_records BEGIN SELECT {mode}; END"
+            );
+            s.connection
+                .call(move |db| {
+                    db.execute_batch(&ddl)?;
+                    Ok::<_, SqliteError>(())
+                })
+                .await?;
+
+            let mut update = TaskLedgerUpsert::update(pending_id, SubmitKind::Prompt, "completed");
+            update.result_text = Some("answer".to_string());
+            update.end_sequence = SeqSpec::BatchEnd;
+            let result = s
+                .append_batch_with_tasks(
+                    vec![EventKind::TurnFinished],
+                    vec![pending_id],
+                    vec![update],
+                )
+                .await;
+            assert!(result.is_err(), "{label} trigger must fail the batch");
+
+            assert_eq!(
+                s.head_sequence().await,
+                before_head,
+                "{label}: head unchanged"
+            );
+            let tail = s.tail_events(1).await?;
+            assert!(matches!(
+                tail.last().map(|e| &e.kind),
+                Some(EventKind::User { .. })
+            ));
+            assert_eq!(
+                s.pending_inputs().await?.len(),
+                1,
+                "{label}: pending row kept"
+            );
+            let row = s.load_task_record(pending_id).await?.unwrap();
+            assert_eq!(row.state, "running", "{label}: ledger update rolled back");
+            assert_eq!(row.result_text, None);
+
+            let drop_sql = format!("DROP TRIGGER deny_task_{label}");
+            s.connection
+                .call(move |db| {
+                    db.execute_batch(&drop_sql)?;
+                    Ok::<_, SqliteError>(())
+                })
+                .await?;
+        }
+
+        let mut update = TaskLedgerUpsert::update(pending_id, SubmitKind::Prompt, "completed");
+        update.result_text = Some("answer".to_string());
+        update.end_sequence = SeqSpec::BatchEnd;
+        let committed = s
+            .append_batch_with_tasks(
+                vec![EventKind::TurnFinished],
+                vec![pending_id],
+                vec![update],
+            )
+            .await?;
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            s.head_sequence().await,
+            before_head.and_then(|h| h.checked_add(1))
+        );
+        assert!(s.pending_inputs().await?.is_empty());
+        assert!(!s.has_unfinished_task_records().await?);
+        let row = s.load_task_record(pending_id).await?.unwrap();
+        assert_eq!(row.state, "completed");
+        assert_eq!(
+            row.end_sequence,
+            committed.last().map(|e| e.sequence as i64)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_records_store_shared_fields_once_and_resolve_via_join() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let s = session(&root.path().join("sessions.db"), Some("task-join")).await;
+        s.append_batch(vec![EventKind::User {
+            text: "main".to_string(),
+        }])
+        .await?;
+
+        let main = TaskLedgerUpsert::insert(10, SubmitKind::Prompt, "running");
+        let mut steer = TaskLedgerUpsert::insert(11, SubmitKind::Steer, "absorbed");
+        steer.absorbed_by = Some(10);
+        s.append_batch_with_tasks(vec![], vec![], vec![main, steer])
+            .await?;
+
+        let raw_flags: (bool, bool, bool, bool) = s
+            .connection
+            .call(|db| {
+                db.query_row(
+                    "SELECT result_text IS NULL, budget_json IS NULL, cause IS NULL, reason IS NULL
+                     FROM task_records WHERE input_id = 11",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+            })
+            .await?;
+        assert_eq!(raw_flags, (true, true, true, true));
+
+        let mut main_done = TaskLedgerUpsert::update(10, SubmitKind::Prompt, "completed");
+        main_done.result_text = Some("large shared answer".to_string());
+        main_done.budget_json = Some("{\"cost_usd\":0.5}".to_string());
+        s.append_batch_with_tasks(vec![], vec![], vec![main_done])
+            .await?;
+
+        let steer_view = s.load_task_record(11).await?.unwrap();
+        assert_eq!(steer_view.absorbed_by, Some(10));
+        assert_eq!(
+            steer_view.result_text.as_deref(),
+            Some("large shared answer")
+        );
+        assert_eq!(
+            steer_view.budget_json.as_deref(),
+            Some("{\"cost_usd\":0.5}")
+        );
+
+        let mut overwrite = TaskLedgerUpsert::update(10, SubmitKind::Prompt, "failed");
+        overwrite.reason = Some("must not overwrite".to_string());
+        assert!(
+            s.append_batch_with_tasks(vec![], vec![], vec![overwrite])
+                .await
+                .is_err()
+        );
+        let main_after = s.load_task_record(10).await?.unwrap();
+        assert_eq!(main_after.state, "completed");
+        assert_eq!(
+            main_after.result_text.as_deref(),
+            Some("large shared answer")
+        );
+        let steer_after = s.load_task_record(11).await?.unwrap();
+        assert_eq!(
+            steer_after.result_text.as_deref(),
+            Some("large shared answer")
+        );
+        Ok(())
     }
 }

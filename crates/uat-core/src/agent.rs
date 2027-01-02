@@ -38,6 +38,53 @@ pub struct AgentOpenOptions {
     pub extra_mcp: BTreeMap<String, serde_json::Value>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TaskOpenPolicy {
+    None,
+    Clean,
+    Reconcile,
+}
+
+async fn has_task_session_marker(session: &Session) -> bool {
+    session
+        .private_record(crate::runtime::tasks::TASK_SESSION_MARKER)
+        .await
+        .as_ref()
+        == Some(&crate::runtime::tasks::task_session_marker_value())
+}
+
+async fn is_clean_session_tail(session: &Session) -> Result<bool> {
+    let tail = session.tail_events(1).await?;
+    Ok(match tail.last() {
+        Some(event) => match event.kind {
+            EventKind::SessionContext { .. } | EventKind::TurnFinished => true,
+            EventKind::Error { .. } => {
+                session.private_record(CLEAN_CANCEL).await == Some(event.sequence.into())
+            }
+            _ => false,
+        },
+        None => false,
+    })
+}
+
+/// Task-session clean check: skip trailing archive/unarchive events, then require a
+/// genuinely clean execution boundary beneath them and current non-archived state.
+async fn is_clean_task_session_tail(session: &Session) -> Result<bool> {
+    if session.is_archived().await {
+        return Ok(false);
+    }
+    let Some(event) = session.last_non_archive_event().await? else {
+        return Ok(false);
+    };
+    Ok(match event.kind {
+        EventKind::SessionContext { .. } | EventKind::TurnFinished => true,
+        EventKind::Error { .. } => {
+            session.private_record(CLEAN_CANCEL).await == Some(event.sequence.into())
+        }
+        _ => false,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -451,8 +498,15 @@ impl AgentHost {
         if spec.parent_session_id.is_some() || spec.depth() != ROOT_AGENT_DEPTH {
             anyhow::bail!("root Agent spec must have depth 1 and no parent");
         }
-        self.open_inner(requested, spec, options, resume_pending, None)
-            .await
+        self.open_inner(
+            requested,
+            spec,
+            options,
+            resume_pending,
+            None,
+            TaskOpenPolicy::None,
+        )
+        .await
     }
 
     /// Persist a new bound root, or resume an exact idle root with identical spec and binding.
@@ -466,7 +520,10 @@ impl AgentHost {
     ) -> Result<AgentHandle> {
         validate_spec(&spec)?;
         anyhow::ensure!(
-            requested != Some("latest") && !owner.trim().is_empty() && owner.trim() != CLEAN_CANCEL,
+            requested != Some("latest")
+                && !owner.trim().is_empty()
+                && owner.trim() != CLEAN_CANCEL
+                && owner.trim() != crate::runtime::tasks::TASK_SESSION_MARKER,
             "invalid session binding"
         );
         anyhow::ensure!(
@@ -480,8 +537,73 @@ impl AgentHost {
             AgentOpenOptions::default(),
             false,
             Some((owner.trim(), binding)),
+            TaskOpenPolicy::None,
         )
         .await
+    }
+
+    /// Open a new bound task session or reopen an idle, clean task session without
+    /// starting or replaying any task. Plain session APIs stay disabled on it.
+    pub async fn open_task_root(
+        &self,
+        requested: Option<&str>,
+        mut spec: AgentSpec,
+        owner: &str,
+        binding: serde_json::Value,
+    ) -> Result<AgentHandle> {
+        self.prepare_task_open_spec(&mut spec, requested, owner)?;
+        self.open_inner(
+            requested,
+            spec,
+            AgentOpenOptions::default(),
+            false,
+            Some((owner.trim(), binding)),
+            TaskOpenPolicy::Clean,
+        )
+        .await
+    }
+
+    /// Open an existing bound task session for explicit reconciliation. Never resumes
+    /// or executes pending tasks; `submit_task` stays rejected until `reconcile_tasks`.
+    pub async fn open_task_root_for_reconcile(
+        &self,
+        id: &str,
+        mut spec: AgentSpec,
+        owner: &str,
+        binding: serde_json::Value,
+    ) -> Result<AgentHandle> {
+        self.prepare_task_open_spec(&mut spec, Some(id), owner)?;
+        self.open_inner(
+            Some(id),
+            spec,
+            AgentOpenOptions::default(),
+            false,
+            Some((owner.trim(), binding)),
+            TaskOpenPolicy::Reconcile,
+        )
+        .await
+    }
+
+    fn prepare_task_open_spec(
+        &self,
+        spec: &mut AgentSpec,
+        requested: Option<&str>,
+        owner: &str,
+    ) -> Result<()> {
+        validate_spec(spec)?;
+        anyhow::ensure!(
+            requested != Some("latest")
+                && !owner.trim().is_empty()
+                && owner.trim() != CLEAN_CANCEL
+                && owner.trim() != crate::runtime::tasks::TASK_SESSION_MARKER,
+            "invalid session binding"
+        );
+        anyhow::ensure!(
+            spec.parent_session_id.is_none() && spec.depth() == ROOT_AGENT_DEPTH,
+            "expected root spec"
+        );
+        spec.working_directory.clone_from(&self.inner.cwd);
+        Ok(())
     }
 
     async fn open_inner(
@@ -491,6 +613,7 @@ impl AgentHost {
         options: AgentOpenOptions,
         resume_pending: bool,
         binding: Option<(&str, serde_json::Value)>,
+        task_policy: TaskOpenPolicy,
     ) -> Result<AgentHandle> {
         let _open = self.inner.open_lock.lock().await;
         let expected = binding.as_ref().map(|_| spec.clone());
@@ -512,36 +635,77 @@ impl AgentHost {
         }
         if let Some((owner, value)) = binding {
             if requested.is_some() {
-                let tail = session.tail_events(1).await?;
-                let clean = match tail.last() {
-                    Some(event) => match event.kind {
-                        EventKind::SessionContext { .. } | EventKind::TurnFinished => true,
-                        EventKind::Error { .. } => {
-                            session.private_record(CLEAN_CANCEL).await
-                                == Some(event.sequence.into())
-                        }
-                        _ => false,
-                    },
-                    None => false,
+                let clean = match task_policy {
+                    TaskOpenPolicy::Clean => is_clean_task_session_tail(&session).await?,
+                    _ => is_clean_session_tail(&session).await?,
                 };
-                anyhow::ensure!(
-                    !session.is_new()
-                        && !session.is_archived().await
-                        && expected.as_ref() == Some(&restored)
-                        && session.private_record(owner).await.as_ref() == Some(&value)
-                        && session.pending_inputs().await?.is_empty()
-                        && clean,
-                    "session unavailable or incompatible"
-                );
+                let common_valid = !session.is_new()
+                    && !session.is_archived().await
+                    && expected.as_ref() == Some(&restored)
+                    && session.private_record(owner).await.as_ref() == Some(&value);
+                match task_policy {
+                    TaskOpenPolicy::None => {
+                        anyhow::ensure!(
+                            common_valid && session.pending_inputs().await?.is_empty() && clean,
+                            "session unavailable or incompatible"
+                        );
+                    }
+                    TaskOpenPolicy::Clean => {
+                        anyhow::ensure!(
+                            common_valid
+                                && has_task_session_marker(&session).await
+                                && session.pending_inputs().await?.is_empty()
+                                && clean
+                                && !session.has_unfinished_task_records().await?,
+                            "task session unavailable or requires reconcile"
+                        );
+                    }
+                    TaskOpenPolicy::Reconcile => {
+                        anyhow::ensure!(
+                            common_valid && has_task_session_marker(&session).await,
+                            "session unavailable or incompatible"
+                        );
+                    }
+                }
             } else {
-                anyhow::ensure!(session.is_new(), "session already exists");
+                anyhow::ensure!(
+                    !matches!(task_policy, TaskOpenPolicy::Reconcile) && session.is_new(),
+                    "session already exists"
+                );
                 session.stage_private_record(owner, value).await?;
+                if matches!(task_policy, TaskOpenPolicy::Clean) {
+                    session
+                        .stage_private_record(
+                            crate::runtime::tasks::TASK_SESSION_MARKER,
+                            crate::runtime::tasks::task_session_marker_value(),
+                        )
+                        .await?;
+                }
             }
         }
+        let session_is_task = has_task_session_marker(&session).await;
         let resume_pending = resume_pending
+            && !session_is_task
             && !session.is_archived().await
             && !session.pending_inputs().await?.is_empty();
         let services = self.build_services(session.clone(), &options).await?;
+        services
+            .runtime
+            .set_task_authorized(!matches!(task_policy, TaskOpenPolicy::None));
+        if session_is_task {
+            services.runtime.set_task_session(true);
+            let stored_pending = session.pending_inputs().await?;
+            let reconcile_required = matches!(task_policy, TaskOpenPolicy::Reconcile)
+                || !stored_pending.is_empty()
+                || session.has_unfinished_task_records().await?;
+            services
+                .runtime
+                .set_task_reconcile_required(reconcile_required);
+            services
+                .runtime
+                .restore_passive_task_inputs(stored_pending)
+                .await;
+        }
         if let Err(error) = services.runtime.prepare_context().await {
             services.runtime.shutdown().await;
             let _ = services.plugins.shutdown().await;

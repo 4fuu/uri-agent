@@ -8,8 +8,12 @@ use uat_core::prelude::{
     ModelTool, ModelToolDescriptor, ModelToolImage, ModelToolOutput, Plugin, PluginHost,
     estimate_text_tokens,
 };
+use uat_core::runtime::current_task_context;
 use uat_core::session::SessionUpdate;
 use uat_core::types::PromptContent;
+
+#[path = "queue.rs"]
+mod queue;
 
 struct SessionModel {
     backend: DirectModelBackend,
@@ -29,11 +33,15 @@ impl ModelBackend for SessionModel {
         deltas: mpsc::UnboundedSender<ModelDelta>,
     ) -> Result<ModelResponse> {
         {
-            let instruction = self.instruction.borrow();
-            request.system.push_str(&instruction);
+            let default = self.instruction.borrow();
+            let scoped = current_task_context()
+                .and_then(|task| task.output_schema)
+                .map(|schema| schema_instruction(&schema.to_string()));
+            let instruction = scoped.as_deref().unwrap_or(&default);
+            request.system.push_str(instruction);
             request.estimated_context = request
                 .estimated_context
-                .saturating_add(estimate_text_tokens(&instruction));
+                .saturating_add(estimate_text_tokens(instruction));
         }
         if let Some(requests) = &self.before_model {
             ensure!(
@@ -91,17 +99,22 @@ impl HostAction {
 }
 
 struct HostRequest {
+    task: Option<u64>,
     action: HostAction,
-    reply: oneshot::Sender<Answer>,
+    reply: oneshot::Sender<Result<Answer>>,
 }
 
 async fn ask(requests: &mpsc::Sender<HostRequest>, action: HostAction) -> Result<Answer> {
     let (reply, response) = oneshot::channel();
     requests
-        .send(HostRequest { action, reply })
+        .send(HostRequest {
+            task: current_task_context().map(|task| task.input_id),
+            action,
+            reply,
+        })
         .await
         .map_err(|_| anyhow::anyhow!("session closed"))?;
-    Ok(response.await?)
+    response.await?
 }
 
 struct HostTool {
@@ -228,7 +241,6 @@ pub async fn serve(
     mut socket: impl Write + Send + 'static,
     commands: mpsc::Receiver<Control>,
 ) -> Result<()> {
-    ensure!(!opts.queue, "worker does not support task queues yet");
     let provider = opts.provider.as_deref().unwrap_or("custom");
     let api = opts.api.as_deref().unwrap_or("openai-completions");
     let mut binding = json!({"endpoint_sha256":Sha256::digest(opts.endpoint.as_bytes()).as_slice(),
@@ -298,9 +310,28 @@ pub async fn serve(
         AgentSpec::root(provider, opts.model, opts.thinking, &opts.cwd).with_tools(opts.tools);
     spec.system_prompt = opts.system_prompt;
     spec.max_output_tokens = opts.max_output_tokens;
-    let agent = host
-        .open_bound_root(opts.resume.as_deref(), spec, "uat-ffi/3", binding)
-        .await?;
+    let agent = if opts.reconcile_only {
+        host.open_task_root_for_reconcile(
+            opts.resume.as_deref().context("missing resume")?,
+            spec,
+            "uat-ffi/3/queue",
+            binding,
+        )
+        .await?
+    } else if opts.queue {
+        host.open_task_root(opts.resume.as_deref(), spec, "uat-ffi/3/queue", binding)
+            .await?
+    } else {
+        host.open_bound_root(opts.resume.as_deref(), spec, "uat-ffi/3", binding)
+            .await?
+    };
+    if opts.queue && !opts.reconcile_only {
+        agent
+            .services()
+            .runtime
+            .set_task_output_validator(Some(Arc::new(queue::Validator)))
+            .await?;
+    }
     let (output, mut frames) = mpsc::channel::<Vec<u8>>(8);
     let writer = std::thread::spawn(move || -> io::Result<()> {
         while let Some(frame) = frames.blocking_recv() {
@@ -312,16 +343,20 @@ pub async fn serve(
         .send(encode(&Reply::ReadyV3(agent.session_id().into()))?)
         .await?;
     let timeout = Duration::from_millis(hooks.timeout_ms);
-    let result = run(
-        &agent,
-        &output,
-        commands,
-        incoming,
-        format,
-        before_input,
-        timeout,
-    )
-    .await;
+    let result = if opts.queue {
+        queue::run(&agent, &output, commands, incoming, hooks).await
+    } else {
+        run(
+            &agent,
+            &output,
+            commands,
+            incoming,
+            format,
+            before_input,
+            timeout,
+        )
+        .await
+    };
     agent.close().await;
     result?;
     output.send(encode(&Reply::Closed)?).await?;
@@ -420,7 +455,7 @@ async fn run(
             agent.settle_turn(prompt, cancel.clone()).await.map(Some)
         };
         tokio::pin!(turn);
-        let mut pending: Option<oneshot::Sender<Answer>> = None;
+        let mut pending: Option<oneshot::Sender<Result<Answer>>> = None;
         let mut attempt = 0_u64;
         let mut deadline: Option<Instant> = None;
         let mut blocked = None;
@@ -447,7 +482,7 @@ async fn run(
                                     blocked = Some(HOOK_DENIED);
                                 }
                             }
-                            let _ = reply.send(answer);
+                            let _ = reply.send(Ok(answer));
                         }
                     }
                     _ => anyhow::bail!("unexpected command during submission"),
@@ -456,7 +491,7 @@ async fn run(
                     deadline = None;
                     blocked = Some(HOOK_TIMEOUT);
                     if let Some(reply) = pending.take() {
-                        let _ = reply.send(Answer::Decision(false));
+                        let _ = reply.send(Ok(Answer::Decision(false)));
                     }
                 }
                 slot = output.reserve(), if outgoing.is_some() => slot?.send(outgoing.take().unwrap()),
@@ -492,7 +527,7 @@ async fn run(
                     }
                     Err(error) => return Err(error.into()),
                 },
-                Some(HostRequest {action, reply}) = incoming.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
+                Some(HostRequest {action, reply, ..}) = incoming.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
                     if reply.is_closed() {
                         continue;
                     }
