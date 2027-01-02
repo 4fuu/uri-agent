@@ -2534,6 +2534,18 @@ async fn run_command(
         .take()
         .ok_or_else(|| anyhow::anyhow!("failed to open shell stdin"))?;
     let write = async {
+        #[cfg(windows)]
+        if tool.sdk_executable.is_some() {
+            for name in [
+                "Microsoft.PowerShell.Utility",
+                "Microsoft.PowerShell.Management",
+            ] {
+                let import = format!(
+                    "Import-Module \"$PSHOME\\Modules\\{name}\\{name}.psd1\" -ErrorAction Stop\r\n"
+                );
+                stdin.write_all(import.as_bytes()).await?;
+            }
+        }
         stdin.write_all(script.as_bytes()).await?;
         stdin.shutdown().await
     };
