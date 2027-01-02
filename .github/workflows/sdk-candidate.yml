@@ -162,6 +162,10 @@ jobs:
             codesign --force --sign - "$NATIVE_DIR/libuat_ffi.dylib"
           fi
 
+      - name: Check shell cleanup after cancellation and worker termination
+        timeout-minutes: 5
+        run: python -Bu sdk/uat-ffi/tests/command_tree.py "$NATIVE_DIR"
+
       - name: Record provenance and inspect both native binaries
         env:
           SOURCE_REVISION: ${{ github.sha }}
