@@ -52,12 +52,16 @@ static void turn(uat_v3_session *session, const char *mode) {
     }
 }
 
-static void structured(uat_v3_session *session) {
+static void submissions(uat_v3_session *session, int log_updates) {
     char input[4096];
     uint64_t id;
     assert(uat_v3_submit(session, "{\"content\":[{\"type\":\"text\",\"text\":\"bad\"}],\"output_schema\":[]}", &id) == UAT_V3_INVALID);
     while (fgets(input, sizeof input, stdin)) {
         int expected = input[0] - '0';
+        if (expected == UAT_V3_INVALID) {
+            assert(uat_v3_submit(session, input + 2, &id) == UAT_V3_INVALID && !id);
+            continue;
+        }
         assert(uat_v3_submit(session, input + 2, &id) == UAT_V3_OK);
         int calls = 0;
         for (;;) {
@@ -73,6 +77,10 @@ static void structured(uat_v3_session *session) {
                 break;
             }
             assert(expected != UAT_V3_INVALID_SCHEMA);
+            if (log_updates) {
+                assert(f.kind == UAT_V3_UPDATE);
+                printf("%.*s\n", (int)f.len, f.bytes);
+            }
             if (f.kind == UAT_V3_APPROVAL) {
                 assert(uat_v3_decide(session, id, f.token, 1) == UAT_V3_OK);
             } else if (f.kind == UAT_V3_CALLBACK) {
@@ -98,7 +106,8 @@ int main(int argc, char **argv) {
     }
     assert(status == UAT_V3_OK);
     printf("session %s\n", sid);
-    if (!strcmp(argv[1], "structured")) structured(session);
+    if (!strcmp(argv[1], "structured")) submissions(session, 0);
+    if (!strcmp(argv[1], "budget")) submissions(session, 1);
     if (!strcmp(argv[1], "run")) {
         turn(session, "cancel");
         char resume[17000];

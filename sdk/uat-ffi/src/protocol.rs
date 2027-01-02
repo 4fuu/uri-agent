@@ -1,6 +1,63 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
+use uat_core::catalog::ModelCost;
+use uat_core::runtime::{ModelPricing, TaskBudget};
 use uat_core::types::{PromptContent, SystemPromptSelection, ThinkingLevel};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    max_model_calls: Option<u64>,
+    max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pricing: Pricing,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Pricing {
+    Mode(String),
+    Rates(std::collections::BTreeMap<String, f64>),
+}
+
+impl Default for Pricing {
+    fn default() -> Self {
+        Self::Mode("auto".into())
+    }
+}
+
+impl Budget {
+    pub fn task(&self) -> anyhow::Result<TaskBudget> {
+        let budget = TaskBudget {
+            max_model_calls: self.max_model_calls,
+            max_tokens: self.max_tokens,
+            max_cost_usd: self.max_cost_usd,
+            pricing: match &self.pricing {
+                Pricing::Mode(mode) if mode == "auto" => ModelPricing::Auto,
+                Pricing::Mode(mode) if mode == "unknown" => ModelPricing::Unknown,
+                Pricing::Rates(rates) if rates.len() == 4 => {
+                    let rate = |key: &str| {
+                        rates
+                            .get(key)
+                            .copied()
+                            .ok_or_else(|| anyhow::anyhow!("missing rate {key}"))
+                    };
+                    ModelPricing::Known(ModelCost {
+                        input: rate("input")?,
+                        output: rate("output")?,
+                        cache_read: rate("cache_read")?,
+                        cache_write: rate("cache_write")?,
+                        ..Default::default()
+                    })
+                }
+                _ => anyhow::bail!("invalid budget pricing"),
+            },
+        };
+        budget.validate()?;
+        Ok(budget)
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +144,8 @@ pub enum Control {
         id: u64,
         content: Vec<PromptContent>,
         output_schema: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        budget: Option<Budget>,
     },
     Cancel(u64),
     Answer {
@@ -123,6 +182,7 @@ pub const FAILED: i32 = 2;
 pub const CANCELLED: i32 = 3;
 pub const INVALID_OUTPUT: i32 = 6;
 pub const INVALID_SCHEMA: i32 = 7;
+pub const BUDGET_EXCEEDED: i32 = 8;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 pub fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {

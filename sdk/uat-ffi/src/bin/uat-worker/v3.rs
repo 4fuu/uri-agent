@@ -268,14 +268,20 @@ async fn run(
         .context("missing initial event")?
         .sequence;
     while let Some(command) = commands.recv().await {
-        let (id, prompt, output_schema) = match command {
+        let (id, prompt, output_schema, budget) = match command {
             Control::Close => break,
             Control::Cancel(id) | Control::Answer { id, .. } if id <= last => continue,
             Control::Input {
                 id,
                 content,
                 output_schema,
-            } if id > last => (id, AgentPrompt::from_content(content), output_schema),
+                budget,
+            } if id > last => (
+                id,
+                AgentPrompt::from_content(content),
+                output_schema,
+                budget,
+            ),
             _ => anyhow::bail!("unexpected command"),
         };
         last = id;
@@ -306,6 +312,14 @@ async fn run(
             })
         };
         let cancel = CancellationToken::new();
+        let runtime = &agent.services().runtime;
+        runtime.set_task_budget(
+            budget
+                .as_ref()
+                .map(Budget::task)
+                .transpose()?
+                .unwrap_or_default(),
+        )?;
         let turn = agent.settle_turn(prompt, cancel.clone());
         tokio::pin!(turn);
         let mut pending: Option<oneshot::Sender<Answer>> = None;
@@ -373,8 +387,32 @@ async fn run(
             }
         }
         let settled = settled.unwrap();
+        runtime.set_task_budget(Default::default())?;
         format.send_replace(String::new());
+        if let Some(report) = &settled.budget {
+            let usage = &report.usage;
+            let json = json!({
+                "update": "budget",
+                "exceeded": report.exceeded.as_ref().map(|e| e.kind.as_str()),
+                "usage": {
+                    "model_calls": usage.model_calls,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "reasoning_tokens": usage.reasoning_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens,
+                    "total_tokens": usage.total_tokens(),
+                    "cost_usd": usage.cost_usd,
+                    "usage_reports": usage.usage_reports,
+                    "unpriced_reports": usage.unpriced_reports,
+                    "unreported_calls": usage.unreported_calls(),
+                }
+            })
+            .to_string();
+            output.send(encode(&Reply::Update { id, json })?).await?;
+        }
         let result = match (settled.outcome, validator) {
+            _ if settled.budget.is_some_and(|report| report.is_exceeded()) => Err(BUDGET_EXCEEDED),
             (TurnOutcome::Completed, Some(validator)) => settled
                 .text
                 .filter(|text| {
