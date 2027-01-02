@@ -76,12 +76,24 @@ const result = await startAgentTurn({
 });
 ```
 
-`tools` is an array of distinct names from `read`, `write`, `edit`, `bash`,
-`grep`, `apply_patch` (default `[]`). **Every selected tool call needs a
+`tools` is an array of distinct names from built-ins `read`, `write`, `edit`,
+`bash`, `grep`, `apply_patch` or names declared in `customTools` (default `[]`).
+`customTools` entries `{ name, description, parameters, execute }` register async
+host functions (or use `defineCustomTool`): after `approve` permits the call and
+the worker validates schema arguments, `execute(args, { inputId, signal })` runs
+only on a `CALLBACK` frame and returns `{ ok: true, content, images? }` or
+`{ ok: false, message }`. Handler exceptions return a fixed generic error to the
+model (never raw exception text); late replies after cancel/close are ignored;
+`signal` aborts on cancel/close. See `examples/ask-user.mjs` on GitHub.
+
+**Every selected tool call needs a
 decision:** only a resolved literal `true` from `approve` permits execution;
 a missing approver, exceptions, rejections and any non-`true` value deny.
 Set `imageInput: true` and pass `[{ type: 'text', text }, { type: 'image', mimeType, data }]`
-to send images. `onEvent` or `session.stream()` deliver real-time `update`
+to send images. Approval arguments are deeply frozen and independently cloned
+per recipient; `stream()` and native TSFN update queues are bounded (excess
+updates coalesce into `gap`; approvals, callbacks and `final` are never dropped).
+`onEvent` or `session.stream()` deliver real-time `update`
 (`persisted`, `transient` or `gap`), `approval` and `final` events. Cancel via
 `submission.cancel()` or `AbortSignal` (scoped to that input ID); an `'unknown'`
 turn poisons the session — close and reconcile history, never auto-retry.

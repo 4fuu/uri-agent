@@ -1,5 +1,5 @@
 // Test-only LD_PRELOAD interposer for uat_v3_* symbols. Never shipped or linked into dist/uat.node.
-// Compiled into a temporary directory by test/agent-protocol-shim.mjs on Linux.
+// Compiled into a temporary directory by tests on Linux.
 #include <uat.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -13,7 +13,12 @@ typedef struct {
     uint64_t next_input_id;
     uint64_t submit_calls;
     uint64_t decide_calls;
-    uint64_t next_calls;
+    uint64_t respond_calls;
+    uint64_t respond_deny_calls;
+    uint64_t decide_allow0_calls;
+    uint64_t decide_allow1_calls;
+    uint64_t cross_kind_calls;
+    uint64_t invalid_attempts;
     int step;
     int active;
     int in_next;
@@ -21,6 +26,7 @@ typedef struct {
     int broken;
     int closed;
     int pending_token;
+    int pending_is_callback;
     int last_allow;
     uint8_t token[32];
     double last_next_end_ms;
@@ -28,6 +34,7 @@ typedef struct {
 
 static volatile long g_allocs = 0;
 static volatile long g_frees = 0;
+static volatile long g_submit_total = 0;
 static volatile long g_max_in_next = 0;
 static volatile long g_close_overlap_next = 0;
 
@@ -70,6 +77,65 @@ static int send_final_text(uat_v3_frame* out, ShimSession* s, const char* text) 
     return rc;
 }
 
+static void make_token(ShimSession* s, ShimSession* locked_unused) {
+    (void)locked_unused;
+    for (int i = 0; i < 32; i++) {
+        s->token[i] = (uint8_t)(0x40 + ((i + (int)s->submit_calls + s->step) % 60));
+    }
+}
+
+static int emit_approval(uat_v3_frame* out, ShimSession* s, const char* json_text, int is_callback) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 5;
+    pthread_mutex_lock(&s->m);
+    while (s->pending_token && !s->cancelled) {
+        if (pthread_cond_timedwait(&s->cv, &s->m, &deadline) != 0) break;
+    }
+    if (s->cancelled) {
+        s->pending_token = 0;
+        pthread_mutex_unlock(&s->m);
+        return send_final_text(out, s, NULL);
+    }
+    if (s->pending_token) {
+        s->broken = 1;
+        s->active = 0;
+        pthread_mutex_unlock(&s->m);
+        return UAT_V3_UNKNOWN;
+    }
+    make_token(s, NULL);
+    memcpy(out->token, s->token, 32);
+    s->pending_token = 1;
+    s->pending_is_callback = is_callback;
+    pthread_mutex_unlock(&s->m);
+    return send_json(out, is_callback ? UAT_V3_CALLBACK : UAT_V3_APPROVAL, json_text);
+}
+
+static int wait_for_decision_or_cancel(uat_v3_frame* out, ShimSession* s, const char* ok_text, int timeout_sec) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_sec;
+    pthread_mutex_lock(&s->m);
+    while (s->pending_token && !s->cancelled) {
+        if (pthread_cond_timedwait(&s->cv, &s->m, &deadline) != 0) break;
+    }
+    int cancelled = s->cancelled;
+    int resolved = !s->pending_token;
+    s->pending_token = 0;
+    pthread_mutex_unlock(&s->m);
+    if (cancelled || !resolved) {
+        if (!cancelled) {
+            pthread_mutex_lock(&s->m);
+            s->broken = 1;
+            s->active = 0;
+            pthread_mutex_unlock(&s->m);
+            return UAT_V3_UNKNOWN;
+        }
+        return send_final_text(out, s, NULL);
+    }
+    return send_final_text(out, s, ok_text);
+}
+
 int uat_v3_open(const char* options_json, uat_v3_session** out, const char** session_id) {
     if (options_json == NULL || out == NULL || session_id == NULL) return UAT_V3_INVALID;
     *out = NULL;
@@ -98,7 +164,8 @@ int uat_v3_submit(const uat_v3_session* session, const char* input_json, uint64_
         return UAT_V3_BUSY;
     }
     s->submit_calls++;
-    s->next_input_id = s->submit_calls; // 1, 2, ... (also matches handle-local IDs)
+    __sync_add_and_fetch(&g_submit_total, 1);
+    s->next_input_id = s->submit_calls;
     s->step = 0;
     s->cancelled = 0;
     s->pending_token = 0;
@@ -106,12 +173,6 @@ int uat_v3_submit(const uat_v3_session* session, const char* input_json, uint64_
     *input_id = s->next_input_id;
     pthread_mutex_unlock(&s->m);
     return UAT_V3_OK;
-}
-
-static void make_token(ShimSession* s) {
-    for (int i = 0; i < 32; i++) {
-        s->token[i] = (uint8_t)(0x40 + ((i + (int)s->submit_calls + s->step) % 60));
-    }
 }
 
 int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
@@ -132,14 +193,10 @@ int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
     out->input_id = s->next_input_id;
     long cur = s->in_next;
     if (cur > g_max_in_next) g_max_in_next = cur;
+    int step = s->step++;
     pthread_mutex_unlock(&s->m);
 
     int rc = UAT_V3_OK;
-    int step = 0;
-    pthread_mutex_lock(&s->m);
-    step = s->step++;
-    pthread_mutex_unlock(&s->m);
-
     const char* sc = scenario();
     if (strcmp(sc, "burst") == 0) {
         if (step < 60) {
@@ -149,6 +206,33 @@ int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
         } else {
             rc = send_final_text(out, s, "burst-done");
         }
+    } else if (strcmp(sc, "flood") == 0) {
+        // 4000 rapid UPDATEs followed by APPROVAL then FINAL: only APPROVAL and FINAL may not be dropped.
+        if (step < 4000) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"update\":\"persisted\",\"event\":{\"sequence\":%d,\"kind\":\"assistant_text\",\"text\":\"flood-payload-%04d-pad\"}}", step + 1, step);
+            rc = send_json(out, UAT_V3_UPDATE, buf);
+        } else if (step == 4000) {
+            rc = emit_approval(out, s, "{\"name\":\"write\",\"arguments\":{\"path\":\"flood.txt\",\"content\":\"ok\"}}", 0);
+        } else {
+            rc = wait_for_decision_or_cancel(out, s, "flood-done", 5);
+        }
+    } else if (strcmp(sc, "malformed-requests") == 0) {
+        if (step == 0) {
+            rc = emit_approval(out, s, "not-json{{{", 0);
+        } else if (step == 1) {
+            rc = emit_approval(out, s, "{\"name\":\"write\",\"arguments\":\"not-object\"}", 0);
+        } else if (step == 2) {
+            rc = emit_approval(out, s, "{\"name\":\"\",\"arguments\":{}}", 0);
+        } else if (step == 3) {
+            rc = emit_approval(out, s, "{\"name\":\"write\",\"arguments\":{\"path\":\"valid.txt\"}}", 0);
+        } else if (step == 4) {
+            rc = emit_approval(out, s, "{\"name\":\"unregistered_host_tool\",\"arguments\":{\"x\":1}}", 1);
+        } else if (step == 5) {
+            rc = emit_approval(out, s, "{\"arguments\":123}", 1);
+        } else {
+            rc = wait_for_decision_or_cancel(out, s, "all-handled", 5);
+        }
     } else if (strcmp(sc, "gap") == 0) {
         if (step == 0) {
             rc = send_json(out, UAT_V3_UPDATE, "{\"update\":\"transient\",\"event\":{\"kind\":\"assistant_text\",\"text\":\"provisional\"}}");
@@ -157,33 +241,9 @@ int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
         } else if (step == 2) {
             rc = send_json(out, UAT_V3_UPDATE, "{\"update\":\"persisted\",\"event\":{\"sequence\":5,\"at\":\"2027-01-02T00:00:00Z\",\"kind\":\"assistant_text\",\"text\":\"replayed\"}}");
         } else if (step == 3) {
-            make_token(s);
-            pthread_mutex_lock(&s->m);
-            if (s->cancelled) {
-                s->pending_token = 0;
-                pthread_mutex_unlock(&s->m);
-                rc = send_final_text(out, s, NULL);
-            } else {
-                memcpy(out->token, s->token, 32);
-                s->pending_token = 1;
-                pthread_mutex_unlock(&s->m);
-                rc = send_json(out, UAT_V3_APPROVAL, "{\"name\":\"write\",\"arguments\":{\"path\":\"x.txt\",\"content\":\"v\"}}");
-            }
+            rc = emit_approval(out, s, "{\"name\":\"write\",\"arguments\":{\"path\":\"x.txt\",\"content\":\"v\"}}", 0);
         } else {
-            // Hold FINAL until decision arrives (or cancellation) to model real worker approval gating.
-            struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += 5;
-            pthread_mutex_lock(&s->m);
-            while (s->pending_token && !s->cancelled) {
-                if (pthread_cond_timedwait(&s->cv, &s->m, &deadline) != 0) break;
-            }
-            int cancelled = s->cancelled;
-            int decided_ok = !s->pending_token && !cancelled;
-            s->pending_token = 0;
-            pthread_mutex_unlock(&s->m);
-            if (cancelled || !decided_ok) rc = send_final_text(out, s, NULL);
-            else rc = send_final_text(out, s, "final-after-decide");
+            rc = wait_for_decision_or_cancel(out, s, "final-after-decide", 5);
         }
     } else if (strcmp(sc, "unknown-next") == 0) {
         if (step == 0) {
@@ -196,34 +256,21 @@ int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
             pthread_mutex_unlock(&s->m);
             rc = UAT_V3_UNKNOWN;
         }
-    } else if (strcmp(sc, "hang-approval") == 0) {
+    } else if (strcmp(sc, "hang-approval") == 0 || strcmp(sc, "hang-callback") == 0) {
+        int is_cb = strcmp(sc, "hang-callback") == 0;
         if (step == 0) {
-            make_token(s);
-            pthread_mutex_lock(&s->m);
-            memcpy(out->token, s->token, 32);
-            s->pending_token = 1;
-            pthread_mutex_unlock(&s->m);
-            rc = send_json(out, UAT_V3_APPROVAL, "{\"name\":\"bash\",\"arguments\":{\"command\":\"echo hi\"}}");
+            rc = emit_approval(out, s, is_cb ? "{\"name\":\"lookup_ticket\",\"arguments\":{\"id\":7}}" : "{\"name\":\"bash\",\"arguments\":{\"command\":\"echo hi\"}}", is_cb);
         } else {
-            struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += 3;
-            pthread_mutex_lock(&s->m);
-            while (!s->cancelled && !s->closed) {
-                if (pthread_cond_timedwait(&s->cv, &s->m, &deadline) != 0) break;
-            }
-            int cancelled = s->cancelled;
-            s->pending_token = 0;
-            pthread_mutex_unlock(&s->m);
-            if (cancelled) {
-                rc = send_final_text(out, s, NULL);
-            } else {
-                pthread_mutex_lock(&s->m);
-                s->broken = 1;
-                s->active = 0;
-                pthread_mutex_unlock(&s->m);
-                rc = UAT_V3_UNKNOWN;
-            }
+            // Model a native reader blocked after a frame until cancel or timeout.
+            rc = wait_for_decision_or_cancel(out, s, "unexpected-noncancel", 3);
+        }
+    } else if (strcmp(sc, "callback-flow") == 0) {
+        if (step == 0) {
+            rc = emit_approval(out, s, "{\"name\":\"lookup_ticket\",\"arguments\":{\"id\":42}}", 0);
+        } else if (step == 1) {
+            rc = emit_approval(out, s, "{\"name\":\"lookup_ticket\",\"arguments\":{\"id\":42}}", 1);
+        } else {
+            rc = wait_for_decision_or_cancel(out, s, "ticket-flow-done", 5);
         }
     } else {
         rc = UAT_V3_UNKNOWN;
@@ -241,13 +288,45 @@ int uat_v3_decide(const uat_v3_session* session, uint64_t input_id, const uint8_
     if (session == NULL || token == NULL || allow > 1) return UAT_V3_INVALID;
     ShimSession* s = (ShimSession*)session;
     pthread_mutex_lock(&s->m);
+    if (s->pending_is_callback && s->pending_token == 1) {
+        s->cross_kind_calls++;
+        pthread_mutex_unlock(&s->m);
+        return UAT_V3_INVALID;
+    }
     int ok = s->pending_token == 1 && s->active && !s->cancelled && s->next_input_id == input_id &&
              memcmp(token, s->token, 32) == 0;
     if (ok) {
         s->pending_token = 0;
         s->last_allow = (int)allow;
         s->decide_calls++;
+        if (allow == 0) s->decide_allow0_calls++; else s->decide_allow1_calls++;
         pthread_cond_broadcast(&s->cv);
+    } else {
+        s->invalid_attempts++;
+    }
+    pthread_mutex_unlock(&s->m);
+    return ok ? UAT_V3_OK : UAT_V3_INVALID;
+}
+
+int uat_v3_respond(const uat_v3_session* session, uint64_t input_id, const uint8_t token[32], const char* response_json) {
+    if (session == NULL || token == NULL || response_json == NULL) return UAT_V3_INVALID;
+    ShimSession* s = (ShimSession*)session;
+    pthread_mutex_lock(&s->m);
+    if (!s->pending_is_callback && s->pending_token == 1) {
+        s->cross_kind_calls++;
+        pthread_mutex_unlock(&s->m);
+        return UAT_V3_INVALID;
+    }
+    int valid_shape = strstr(response_json, "\"ok\":true") != NULL || strstr(response_json, "\"ok\":false") != NULL;
+    int ok = valid_shape && s->pending_token == 1 && s->active && !s->cancelled && s->next_input_id == input_id &&
+             memcmp(token, s->token, 32) == 0;
+    if (ok) {
+        s->pending_token = 0;
+        s->respond_calls++;
+        if (strstr(response_json, "\"ok\":false") != NULL) s->respond_deny_calls++;
+        pthread_cond_broadcast(&s->cv);
+    } else {
+        s->invalid_attempts++;
     }
     pthread_mutex_unlock(&s->m);
     return ok ? UAT_V3_OK : UAT_V3_INVALID;
@@ -289,7 +368,13 @@ int uat_v3_close(uat_v3_session* session) {
     int broken = s->broken;
     uint64_t submit_calls = s->submit_calls;
     uint64_t decide_calls = s->decide_calls;
-    uint64_t next_calls_snapshot = (uint64_t)(s->step);
+    uint64_t respond_calls = s->respond_calls;
+    uint64_t respond_deny_calls = s->respond_deny_calls;
+    uint64_t decide_allow0_calls = s->decide_allow0_calls;
+    uint64_t decide_allow1_calls = s->decide_allow1_calls;
+    uint64_t cross_kind_calls = s->cross_kind_calls;
+    uint64_t invalid_attempts = s->invalid_attempts;
+    int step_snapshot = s->step;
     int last_allow = s->last_allow;
     double last_end = s->last_next_end_ms;
     pthread_mutex_destroy(&s->m);
@@ -301,11 +386,15 @@ int uat_v3_close(uat_v3_session* session) {
         FILE* f = fopen(path, "w");
         if (f != NULL) {
             fprintf(f, "{\"allocs\":%ld,\"frees\":%ld,\"maxInNext\":%ld,\"closeOverlapNext\":%ld,"
-                       "\"submitCalls\":%llu,\"decideCalls\":%llu,\"lastAllow\":%d,\"lastStep\":%llu,"
-                       "\"lastNextEndMs\":%.3f,\"broken\":%d}\n",
+                       "\"submitCalls\":%llu,\"decideCalls\":%llu,\"respondCalls\":%llu,\"respondDenyCalls\":%llu,"
+                       "\"decideAllow0\":%llu,\"decideAllow1\":%llu,\"crossKind\":%llu,\"invalidAttempts\":%llu,"
+                       "\"lastAllow\":%d,\"lastStep\":%d,\"lastNextEndMs\":%.3f,\"broken\":%d,\"submitTotal\":%ld}\n",
                     g_allocs, g_frees, g_max_in_next, g_close_overlap_next,
                     (unsigned long long)submit_calls, (unsigned long long)decide_calls,
-                    last_allow, (unsigned long long)next_calls_snapshot, last_end, broken);
+                    (unsigned long long)respond_calls, (unsigned long long)respond_deny_calls,
+                    (unsigned long long)decide_allow0_calls, (unsigned long long)decide_allow1_calls,
+                    (unsigned long long)cross_kind_calls, (unsigned long long)invalid_attempts,
+                    last_allow, step_snapshot, last_end, broken, g_submit_total);
             fclose(f);
         }
     }

@@ -1,5 +1,6 @@
 #include <napi.h>
 #include <uat.h>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -734,12 +735,22 @@ struct V3Core {
     int readers_alive = 0;
     std::vector<DeferredSlot*> close_waiters;
     V3FrameHandlerSlot* handler = nullptr;
+    // Bounded TSFN backlog for non-terminal UPDATE items only. Approvals, callbacks
+    // and FINAL are never dropped; the native reader never blocks on JS consumption.
+    std::atomic<long> queued_updates{0};
+    std::atomic<size_t> queued_update_bytes{0};
+    std::atomic<long> dropped_updates{0};
+    std::atomic<bool> backpressure_marked{false};
 
     ~V3Core() {
         // Only runs after every reader and close thread released its reference.
         if (raw != nullptr) (void)uat_v3_close(raw);
     }
 };
+
+constexpr long V3_MAX_QUEUED_UPDATES = 256;
+constexpr size_t V3_MAX_QUEUED_UPDATE_BYTES = 8 * 1024 * 1024;
+constexpr uint32_t V3_ITEM_BACKPRESSURE = 100;
 
 struct V3BytesGuard {
     uint8_t* bytes;
@@ -757,6 +768,15 @@ struct V3StreamItem {
     uint8_t token[32]{};
     bool has_text = false;
     std::string payload;
+    bool counted_update = false;
+    size_t byte_size = 0;
+
+    ~V3StreamItem() {
+        if (counted_update && core != nullptr) {
+            core->queued_update_bytes.fetch_sub(byte_size, std::memory_order_relaxed);
+            core->queued_updates.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
 };
 
 Napi::Object MakeV3StatusObject(napi_env env, const char* status) {
@@ -791,9 +811,17 @@ V3StreamItem* MakeV3FrameItem(std::shared_ptr<V3Core>& core, const uat_v3_frame&
         item->input_id = frame.input_id;
         item->kind = frame.kind;
         item->status = frame.status;
-        if (frame.kind == UAT_V3_APPROVAL) std::memcpy(item->token, frame.token, 32);
+        if (frame.kind == UAT_V3_APPROVAL || frame.kind == UAT_V3_CALLBACK) {
+            std::memcpy(item->token, frame.token, 32);
+        }
         if (frame.bytes != nullptr && frame.len > 0) {
             item->payload.assign(reinterpret_cast<const char*>(frame.bytes), frame.len);
+        }
+        if (frame.kind == UAT_V3_UPDATE) {
+            item->byte_size = item->payload.size();
+            item->counted_update = true;
+            core->queued_update_bytes.fetch_add(item->byte_size, std::memory_order_relaxed);
+            core->queued_updates.fetch_add(1, std::memory_order_relaxed);
         }
         return item;
     } catch (...) {
@@ -815,14 +843,25 @@ void V3StreamCallJs(napi_env env, napi_value, void*, void* data) {
 
     try {
         Napi::HandleScope scope(env);
+        if (item->kind == V3_ITEM_BACKPRESSURE) {
+            item->core->backpressure_marked.store(false, std::memory_order_relaxed);
+            Napi::Object obj = Napi::Object::New(env);
+            obj.Set("kind", Napi::String::New(env, "backpressure"));
+            obj.Set("inputId", Napi::Number::New(env, static_cast<double>(item->input_id)));
+            obj.Set("dropped", Napi::Number::New(env, static_cast<double>(item->core->dropped_updates.exchange(0, std::memory_order_relaxed))));
+            try { handler->on_frame.Call({ obj }); } catch (...) {}
+            return;
+        }
+
         Napi::Object obj = Napi::Object::New(env);
         const char* kind = item->kind == UAT_V3_UPDATE ? "update"
-                         : (item->kind == UAT_V3_APPROVAL ? "approval" : "final");
+                         : (item->kind == UAT_V3_APPROVAL ? "approval"
+                         : (item->kind == UAT_V3_CALLBACK ? "callback" : "final"));
         obj.Set("kind", Napi::String::New(env, kind));
         obj.Set("inputId", Napi::Number::New(env, static_cast<double>(item->input_id)));
         if (item->kind == UAT_V3_UPDATE) {
             obj.Set("data", Napi::String::New(env, item->payload.data(), item->payload.size()));
-        } else if (item->kind == UAT_V3_APPROVAL) {
+        } else if (item->kind == UAT_V3_APPROVAL || item->kind == UAT_V3_CALLBACK) {
             Napi::Uint8Array token = Napi::Uint8Array::New(env, 32);
             std::memcpy(token.Data(), item->token, 32);
             obj.Set("token", token);
@@ -849,11 +888,12 @@ napi_threadsafe_function MakeV3StreamTsfn(napi_env env) {
     Napi::Function noop = Napi::Function::New(env, [](const Napi::CallbackInfo& info) {
         return info.Env().Undefined();
     }, "uat.v3.stream.noop");
+    // max_queue_size = 0 with napi_tsfn_nonblocking means the reader thread never blocks.
+    // Backlog size is bounded at the producer by coalescing excess UPDATE items.
     napi_threadsafe_function tsfn = nullptr;
     napi_status status = napi_create_threadsafe_function(
         env, noop, Napi::Object::New(env), Napi::String::New(env, "uat.v3.stream"),
-        0 /* unbounded queue: native reader never blocks on JS */, 1, nullptr, nullptr,
-        nullptr, V3StreamCallJs, &tsfn);
+        0, 1, nullptr, nullptr, nullptr, V3StreamCallJs, &tsfn);
     if (status != napi_ok || tsfn == nullptr) throw Napi::Error::New(env, "Failed to create v3 stream dispatcher");
     return tsfn;
 }
@@ -876,21 +916,23 @@ void RunV3Reader(V3ReaderArgs* raw_args) {
     args.reset();
 
     bool tsfn_live = true;
-    auto send_item = [&](V3StreamItem* item) noexcept {
-        if (item == nullptr) return;
+    auto send_item = [&](V3StreamItem* item) noexcept -> bool {
+        if (item == nullptr) return false;
         if (!tsfn_live) {
             delete item;
-            return;
+            return false;
         }
         napi_status st = napi_call_threadsafe_function(tsfn, item, napi_tsfn_nonblocking);
+        if (st == napi_ok) return true;
         if (st == napi_closing) {
             tsfn_live = false;
             delete item;
-        } else if (st != napi_ok) {
+        } else {
             delete item;
             std::lock_guard lock(core->mutex);
             core->poisoned = true;
         }
+        return false;
     };
 
     NameCurrentThread("uat-v3-next");
@@ -944,7 +986,37 @@ void RunV3Reader(V3ReaderArgs* raw_args) {
         }
 
         if (rc == UAT_V3_OK && !closing_now &&
-            (frame.kind == UAT_V3_UPDATE || frame.kind == UAT_V3_APPROVAL)) {
+            (frame.kind == UAT_V3_UPDATE || frame.kind == UAT_V3_APPROVAL || frame.kind == UAT_V3_CALLBACK)) {
+            if (frame.kind == UAT_V3_UPDATE) {
+                const long queued = core->queued_updates.load(std::memory_order_relaxed);
+                const size_t bytes = core->queued_update_bytes.load(std::memory_order_relaxed);
+                if (queued >= V3_MAX_QUEUED_UPDATES || bytes + frame.len > V3_MAX_QUEUED_UPDATE_BYTES) {
+                    // Coalesce excess UPDATEs into one gap/backpressure marker; keep draining uat_v3_next.
+                    core->dropped_updates.fetch_add(1, std::memory_order_relaxed);
+                    bool expected = false;
+                    if (core->backpressure_marked.compare_exchange_strong(expected, true)) {
+                        V3StreamItem* mark = nullptr;
+                        try {
+                            mark = new V3StreamItem();
+                            mark->core = core;
+                            mark->input_id = input_id;
+                            mark->kind = V3_ITEM_BACKPRESSURE;
+                        } catch (...) {
+                            delete mark;
+                            mark = nullptr;
+                        }
+                        const bool sent = mark != nullptr && send_item(mark);
+                        if (!sent) {
+                            core->backpressure_marked.store(false, std::memory_order_relaxed);
+                            if (!tsfn_live) {
+                                synth_status = UAT_V3_CANCELLED;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             V3StreamItem* item = MakeV3FrameItem(core, frame);
             if (item == nullptr) {
                 {
@@ -954,7 +1026,10 @@ void RunV3Reader(V3ReaderArgs* raw_args) {
                 synth_status = UAT_V3_UNKNOWN;
                 break;
             }
-            send_item(item);
+            if (!send_item(item)) {
+                synth_status = tsfn_live ? UAT_V3_UNKNOWN : UAT_V3_CANCELLED;
+                break;
+            }
             continue;
         }
 
@@ -1241,6 +1316,36 @@ Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
         out.Set("id", Napi::Number::New(nenv, static_cast<double>(input_id)));
         return out;
     }, "v3.submit"));
+
+    session.Set("respond", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
+        napi_env nenv = args.Env();
+        if (args.Length() < 3 || !args[0].IsNumber() || !args[1].IsTypedArray() || !args[2].IsString()) {
+            return Napi::Number::New(nenv, UAT_V3_INVALID);
+        }
+        Napi::TypedArray base = args[1].As<Napi::TypedArray>();
+        if (base.TypedArrayType() != napi_uint8_array || base.ByteLength() != 32) {
+            return Napi::Number::New(nenv, UAT_V3_INVALID);
+        }
+        Napi::Uint8Array arr = args[1].As<Napi::Uint8Array>();
+        uint8_t token[32];
+        std::memcpy(token, arr.Data(), 32);
+        std::string response = args[2].As<Napi::String>().Utf8Value();
+        if (response.empty() || response.size() > V3_MAX_JSON_BYTES || response.find('\0') != std::string::npos) {
+            return Napi::Number::New(nenv, UAT_V3_INVALID);
+        }
+        int64_t raw_id = args[0].As<Napi::Number>().Int64Value();
+        if (raw_id <= 0) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        uint64_t id = static_cast<uint64_t>(raw_id);
+
+        std::lock_guard lock(core->mutex);
+        if (core->closing || core->raw == nullptr) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        if (core->active_input != id || core->cancelled_input == id) {
+            return Napi::Number::New(nenv, UAT_V3_INVALID);
+        }
+        int32_t st = uat_v3_respond(core->raw, id, token, response.c_str());
+        if (st == UAT_V3_UNKNOWN) core->poisoned = true;
+        return Napi::Number::New(nenv, st);
+    }, "v3.respond"));
 
     session.Set("cancel", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
         napi_env nenv = args.Env();

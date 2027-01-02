@@ -113,18 +113,20 @@ const addon = existsSync(new URL('./uat.node', import.meta.url))
   ? './uat.node'
   : `./${process.platform}-${process.arch}/uat.node`;
 interface NativeV3Frame {
-  kind: 'update' | 'approval' | 'final';
+  kind: 'update' | 'approval' | 'callback' | 'backpressure' | 'final';
   inputId: number;
   data?: string;
   token?: Uint8Array;
   status?: number;
   text?: string;
+  dropped?: number;
 }
 
 interface NativeV3SessionHandle {
   submit(inputJson: string): { status: 'submitted'; id: number } | { status: string };
   cancel(inputId: number): number;
   decide(inputId: number, token: Uint8Array, allow: boolean): number;
+  respond(inputId: number, token: Uint8Array, responseJson: string): number;
   close(): Promise<SessionCloseResult>;
   closeStatus(): SessionCloseResult['status'] | null | undefined;
   dispose(): void;
@@ -268,6 +270,7 @@ export function openSession(options: SessionOptions): Promise<Session> {
 // ---------------------------------------------------------------------------
 
 export type AgentToolName = 'read' | 'write' | 'edit' | 'bash' | 'grep' | 'apply_patch';
+export type AgentSelectedTool = AgentToolName | (string & {});
 export type AgentApi = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai';
 export type AgentThinking = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
@@ -301,8 +304,42 @@ export interface ToolApprovalRequest {
 /**
  * Only a resolved literal `true` permits the tool call. Missing approver,
  * thrown/rejected errors, non-boolean truthy values and undefined all deny.
+ * `request` and nested `arguments` are deeply frozen and isolated per recipient.
  */
 export type ToolApprover = (request: ToolApprovalRequest) => boolean | PromiseLike<boolean>;
+
+export interface CustomToolImage {
+  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | (string & {});
+  /** Base64 string or raw bytes (converted to base64). */
+  readonly data: string | Uint8Array;
+}
+
+export type CustomToolResult =
+  | { readonly ok: true; readonly content: string; readonly images?: readonly CustomToolImage[] }
+  | { readonly ok: false; readonly message: string };
+
+export interface CustomToolContext {
+  readonly inputId: number;
+  /** Aborts when this input is cancelled, completes or the session closes. */
+  readonly signal: AbortSignal;
+}
+
+export type CustomToolHandler<A = Record<string, unknown>> =
+  (args: A, context: CustomToolContext) => CustomToolResult | PromiseLike<CustomToolResult>;
+
+export interface CustomToolDefinition<A = Record<string, unknown>> {
+  readonly name: string;
+  readonly description: string;
+  /** Object JSON Schema (local fragment references only; additionalProperties: false). */
+  readonly parameters: Record<string, unknown>;
+  /** Invoked only for a valid native CALLBACK frame after approval and schema validation. */
+  readonly execute: CustomToolHandler<A>;
+}
+
+/** Typed helper for declaring a host tool and its async function handler. */
+export function defineCustomTool<A extends Record<string, unknown>>(definition: CustomToolDefinition<A>): CustomToolDefinition<A> {
+  return definition;
+}
 
 export interface AgentSessionOptions {
   model: string;
@@ -313,8 +350,10 @@ export interface AgentSessionOptions {
   data: string;
   /** Omit or pass null for a fresh persistent root; exact idle v3 session ID to resume. */
   resume?: string | null;
-  /** Distinct names from read/write/edit/bash/grep/apply_patch. Own property only; default []. */
-  tools?: readonly AgentToolName[];
+  /** Built-in or declared custom tool names. Own property only; default []. Frozen on session. */
+  tools?: readonly AgentSelectedTool[];
+  /** Host tool declarations with handlers. Declaration alone never enables a tool; select in `tools`. */
+  customTools?: readonly CustomToolDefinition<any>[];
   systemPrompt?: AgentSystemPrompt;
   api?: AgentApi;
   provider?: string;
@@ -322,7 +361,7 @@ export interface AgentSessionOptions {
   contextWindow?: number;
   maxOutputTokens?: number;
   headers?: Record<string, string>;
-  /** Must be true on open to submit image blocks. Default false. */
+  /** Must be true on open to submit or return image blocks. Default false. */
   imageInput?: boolean;
   /** Session default tool approver. Omit to deny every tool call that asks for approval. */
   approve?: ToolApprover;
@@ -358,6 +397,7 @@ export type AgentStreamUpdate = PersistedAgentUpdate | TransientAgentUpdate | Ga
 export type AgentEvent =
   | { readonly type: 'update'; readonly inputId: number; readonly update: AgentStreamUpdate }
   | { readonly type: 'approval'; readonly inputId: number; readonly request: ToolApprovalRequest }
+  | { readonly type: 'callback'; readonly inputId: number; readonly name: string; readonly arguments: Record<string, unknown> }
   | { readonly type: 'final'; readonly inputId: number; readonly result: AgentTurnResult };
 
 export type AgentTurnResult =
@@ -401,8 +441,38 @@ export interface AgentTurnOptions extends AgentSessionOptions {
 }
 
 const AGENT_TOOLS: readonly string[] = ['read', 'write', 'edit', 'bash', 'grep', 'apply_patch'];
+const AGENT_RESERVED_HOST_NAMES: readonly string[] = ['write_binary', 'code_exec', 'mcp'];
 const AGENT_APIS: readonly string[] = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'];
 const AGENT_THINKING: readonly string[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const HOST_IMAGE_MIMES: readonly string[] = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const MAX_HOST_RESPONSE_JSON = 4 * 1024 * 1024 - 4096;
+
+const HOST_TOOL_EXCEPTION_JSON = '{"ok":false,"message":"Host tool execution failed"}';
+const HOST_TOOL_INVALID_JSON = '{"ok":false,"message":"Invalid host tool result"}';
+const HOST_TOOL_REQUEST_INVALID_JSON = '{"ok":false,"message":"Invalid host tool request"}';
+const HOST_TOOL_TOO_LARGE_JSON = '{"ok":false,"message":"Host tool result exceeds size limit"}';
+const HOST_TOOL_IMAGE_DISABLED_JSON = '{"ok":false,"message":"Host tool images require imageInput"}';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return value;
+}
+
+function frozenToolRequest(inputId: number, name: string, argsJsonText: string): ToolApprovalRequest {
+  return deepFreeze({ inputId, name, arguments: JSON.parse(argsJsonText) as Record<string, unknown> });
+}
 
 /** Convenience helper converting bytes or base64 into a typed inline image block. */
 export function imageBlock(data: Uint8Array | string, mimeType: string): AgentImageBlock {
@@ -451,7 +521,54 @@ function buildInputJson(input: AgentInput): string {
   return JSON.stringify({ content });
 }
 
-function serializeAgentOptions(options: AgentSessionOptions): string {
+interface CustomToolPlan {
+  declarations: Array<{ name: string; description: string; parameters: Record<string, unknown> }>;
+  handlers: Map<string, CustomToolHandler>;
+  names: Set<string>;
+}
+
+function prepareCustomTools(options: AgentSessionOptions): CustomToolPlan {
+  const plan: CustomToolPlan = { declarations: [], handlers: new Map(), names: new Set() };
+  if (!Object.hasOwn(options, 'customTools') || options.customTools === undefined) return plan;
+  const list = options.customTools;
+  if (!Array.isArray(list)) throw new TypeError('customTools must be an array');
+
+  for (const entry of list) {
+    if (!isPlainRecord(entry)) throw new TypeError('Each customTools entry must be an object');
+    const name = entry.name;
+    const description = entry.description;
+    const parameters = entry.parameters;
+    const execute = entry.execute;
+    checkString(name);
+    if (!/^[A-Za-z0-9_]+$/.test(name) ||
+        name.startsWith('context_') || name.startsWith('session_') ||
+        AGENT_TOOLS.includes(name) || AGENT_RESERVED_HOST_NAMES.includes(name) ||
+        plan.names.has(name)) {
+      throw new TypeError('customTools names must be unique ASCII identifiers without built-in or reserved collisions');
+    }
+    checkString(description);
+    if (description.trim().length === 0) throw new TypeError('customTools descriptions must be nonblank');
+    if (!isPlainRecord(parameters)) throw new TypeError('customTools parameters must be an object JSON Schema');
+    if (typeof execute !== 'function') throw new TypeError('customTools execute must be a function');
+
+    let parametersJson: string;
+    try {
+      parametersJson = JSON.stringify(parameters);
+    } catch {
+      throw new TypeError('customTools parameters must be JSON-serializable');
+    }
+    plan.names.add(name);
+    plan.handlers.set(name, execute as unknown as CustomToolHandler);
+    plan.declarations.push({
+      name,
+      description,
+      parameters: JSON.parse(parametersJson) as Record<string, unknown>,
+    });
+  }
+  return plan;
+}
+
+function serializeAgentOptions(options: AgentSessionOptions, customPlan: CustomToolPlan): string {
   if (options === null || typeof options !== 'object') throw new TypeError('Expected agent session options');
   const { model, endpoint, key, cwd, data, resume } = options;
   for (const value of [model, endpoint, key, cwd, data]) checkString(value);
@@ -464,13 +581,14 @@ function serializeAgentOptions(options: AgentSessionOptions): string {
     if (!Array.isArray(tools)) throw new TypeError('Expected tools to be an array');
     const seen = new Set<string>();
     for (const t of tools) {
-      if (typeof t !== 'string' || !AGENT_TOOLS.includes(t) || seen.has(t)) {
-        throw new TypeError('tools must contain distinct supported tool names');
+      if (typeof t !== 'string' || (!AGENT_TOOLS.includes(t) && !customPlan.names.has(t)) || seen.has(t)) {
+        throw new TypeError('tools must contain distinct built-in or declared custom tool names');
       }
       seen.add(t);
     }
     json.tools = [...tools];
   }
+  if (customPlan.declarations.length > 0) json.custom_tools = customPlan.declarations;
 
   if (options.systemPrompt !== undefined) {
     const sp = options.systemPrompt;
@@ -535,7 +653,8 @@ function serializeAgentOptions(options: AgentSessionOptions): string {
   if (options.onEvent !== undefined && typeof options.onEvent !== 'function') {
     throw new TypeError('onEvent must be a function');
   }
-  return JSON.stringify(json);
+  const serialized = JSON.stringify(json);
+  return serialized;
 }
 
 interface PendingApprovalEntry {
@@ -543,14 +662,62 @@ interface PendingApprovalEntry {
   state: 'pending' | 'void' | 'sent';
 }
 
+interface PendingCallbackEntry {
+  inputId: number;
+  state: 'pending' | 'void' | 'sent';
+  controller: AbortController;
+}
+
 interface V3TurnRecord {
   deferred: PromiseWithResolvers<AgentTurnResult>;
   settled: boolean;
   approver: ToolApprover | undefined;
   onEvent: ((event: AgentEvent) => void) | undefined;
-  streamPush: ((event: AgentEvent) => void) | undefined;
+  streamPush: ((event: AgentEvent, sizeHint?: number) => void) | undefined;
   streamFinish: (() => void) | undefined;
   cleanupSignal: (() => void) | undefined;
+  lastPersistedSeq: number;
+}
+
+function normalizeHostResultJson(value: unknown, imageInputEnabled: boolean): string {
+  try {
+    if (!isPlainRecord(value)) return HOST_TOOL_INVALID_JSON;
+    if (value.ok === true && typeof value.content === 'string' && value.message === undefined) {
+      let imagesOut: Array<{ mimeType: string; data: string }> | undefined;
+      if (value.images !== undefined) {
+        if (!Array.isArray(value.images)) return HOST_TOOL_INVALID_JSON;
+        if (value.images.length > 0) {
+          if (!imageInputEnabled) return HOST_TOOL_IMAGE_DISABLED_JSON;
+          imagesOut = [];
+          for (const img of value.images) {
+            if (!isPlainRecord(img) || typeof img.mimeType !== 'string' || !HOST_IMAGE_MIMES.includes(img.mimeType)) {
+              return HOST_TOOL_INVALID_JSON;
+            }
+            const b64 = typeof img.data === 'string'
+              ? img.data
+              : (img.data instanceof Uint8Array ? Buffer.from(img.data).toString('base64') : '');
+            if (b64.length < 4 || !CANONICAL_BASE64.test(b64)) return HOST_TOOL_INVALID_JSON;
+            const pad = b64.endsWith('==') ? 2 : (b64.endsWith('=') ? 1 : 0);
+            if (Math.floor(b64.length * 3 / 4) - pad <= 0) return HOST_TOOL_INVALID_JSON;
+            imagesOut.push({ mimeType: img.mimeType, data: b64 });
+          }
+        }
+      }
+      const out = imagesOut !== undefined && imagesOut.length > 0
+        ? { ok: true, content: value.content, images: imagesOut }
+        : { ok: true, content: value.content };
+      const json = JSON.stringify(out);
+      return json.length <= MAX_HOST_RESPONSE_JSON ? json : HOST_TOOL_TOO_LARGE_JSON;
+    }
+    if (value.ok === false && typeof value.message === 'string' && value.message.trim().length > 0 &&
+        value.content === undefined && value.images === undefined) {
+      const json = JSON.stringify({ ok: false, message: value.message });
+      return json.length <= MAX_HOST_RESPONSE_JSON ? json : HOST_TOOL_TOO_LARGE_JSON;
+    }
+    return HOST_TOOL_INVALID_JSON;
+  } catch {
+    return HOST_TOOL_INVALID_JSON;
+  }
 }
 
 function emitIsolated(fn: ((event: AgentEvent) => void) | undefined, event: AgentEvent): void {
@@ -562,9 +729,11 @@ const agentV3FrameHandlers = new WeakMap<AgentSession, (frame: NativeV3Frame) =>
 
 export function openAgentSession(options: AgentSessionOptions): Promise<AgentSession> {
   if (!native) throw new Error('openAgentSession requires the Node.js main thread');
-  const optionsJson = serializeAgentOptions(options);
+  const customPlan = prepareCustomTools(options);
+  const optionsJson = serializeAgentOptions(options, customPlan);
   const sessionApprove = options.approve;
   const sessionOnEvent = options.onEvent;
+  const imageInputEnabled = options.imageInput === true;
 
   // Native holds onFrame strongly until env teardown. Route through a WeakRef and a
   // WeakMap ephemeron so an unreferenced session wrapper stays collectable and its
@@ -578,13 +747,14 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
     const handle = opened.session;
     const turns = new Map<number, V3TurnRecord>();
     const pendingApprovals = new Set<PendingApprovalEntry>();
+    const pendingCallbacks = new Set<PendingCallbackEntry>();
     let closedFlag = false;
     let sessionPoisoned = false;
     let closeAttempt: PromiseWithResolvers<AgentSessionCloseResult> | undefined;
     let closeDelivered = false;
 
     const invalidateApprovalsFor = (inputId: number) => {
-      for (const entry of pendingApprovals) {
+      for (const entry of [...pendingApprovals]) {
         if (entry.inputId === inputId && entry.state === 'pending') {
           entry.state = 'void';
           pendingApprovals.delete(entry);
@@ -592,11 +762,30 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       }
     };
 
-    const invalidateAllApprovals = () => {
-      for (const entry of pendingApprovals) {
-        if (entry.state === 'pending') entry.state = 'void';
+    const invalidateCallbacksFor = (inputId: number) => {
+      for (const entry of [...pendingCallbacks]) {
+        if (entry.inputId === inputId && entry.state === 'pending') {
+          entry.state = 'void';
+          pendingCallbacks.delete(entry);
+          try { entry.controller.abort(); } catch {}
+        }
       }
-      pendingApprovals.clear();
+    };
+
+    const invalidateAllApprovals = () => {
+      for (const entry of [...pendingApprovals]) {
+        if (entry.state === 'pending') entry.state = 'void';
+        pendingApprovals.delete(entry);
+      }
+    };
+
+    const invalidateAllCallbacks = () => {
+      for (const entry of [...pendingCallbacks]) {
+        entry.state = 'void';
+        pendingCallbacks.delete(entry);
+        try { entry.controller.abort(); } catch {}
+      }
+      pendingCallbacks.clear();
     };
 
     const settleTurn = (inputId: number, result: AgentTurnResult) => {
@@ -604,6 +793,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       if (!record || record.settled) return;
       record.settled = true;
       invalidateApprovalsFor(inputId);
+      invalidateCallbacksFor(inputId);
       if (record.cleanupSignal !== undefined) {
         try { record.cleanupSignal(); } catch {}
         record.cleanupSignal = undefined;
@@ -623,35 +813,43 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       }
     };
 
+    const deliverHostResponse = (inputId: number, token: Uint8Array, responseJson: string) => {
+      if (closedFlag) return;
+      let rc = 5;
+      try { rc = handle.respond(inputId, token, responseJson); } catch { rc = 5; }
+      if (rc === 5) sessionPoisoned = true;
+    };
+
     const startApproval = (inputId: number, token: Uint8Array, data: string | undefined, turn: V3TurnRecord) => {
-      let parsed: Record<string, unknown> = {};
-      if (typeof data === 'string') {
-        try {
-          const value: unknown = JSON.parse(data);
-          if (value !== null && typeof value === 'object') parsed = value as Record<string, unknown>;
-        } catch {
-          parsed = {};
+      let parsed: unknown;
+      try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+
+      if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
+          !isPlainRecord(parsed.arguments) || closedFlag || turn.settled) {
+        // Malformed requests never reach user approvers and can never be permitted.
+        if (!closedFlag) {
+          try { handle.decide(inputId, token, false); } catch {}
         }
+        return;
       }
-      const name = typeof parsed.name === 'string' ? parsed.name
-                 : (typeof parsed.tool === 'string' ? parsed.tool : '');
-      const rawArgs = parsed.arguments;
-      const args = rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-        ? rawArgs as Record<string, unknown> : {};
-      const request: ToolApprovalRequest = Object.freeze({ inputId, name, arguments: args });
 
-      emitIsolated(sessionOnEvent, { type: 'approval', inputId, request });
-      emitIsolated(turn.onEvent, { type: 'approval', inputId, request });
-      if (turn.streamPush !== undefined) turn.streamPush({ type: 'approval', inputId, request });
+      const name = parsed.name;
+      const argsText = JSON.stringify(parsed.arguments);
+      // Each recipient gets an independent, deeply frozen copy (nested values included).
+      emitIsolated(sessionOnEvent, { type: 'approval', inputId, request: frozenToolRequest(inputId, name, argsText) });
+      emitIsolated(turn.onEvent, { type: 'approval', inputId, request: frozenToolRequest(inputId, name, argsText) });
+      if (turn.streamPush !== undefined) {
+        turn.streamPush({ type: 'approval', inputId, request: frozenToolRequest(inputId, name, argsText) }, 256);
+      }
 
-      if (closedFlag || turn.settled) return;
+      const approverRequest = frozenToolRequest(inputId, name, argsText);
       const entry: PendingApprovalEntry = { inputId, state: 'pending' };
       pendingApprovals.add(entry);
       const approver = turn.approver;
 
       const decision = approver === undefined
         ? Promise.resolve(false)
-        : Promise.resolve().then(() => approver(request)).then(value => value === true, () => false);
+        : Promise.resolve().then(() => approver(approverRequest)).then(value => value === true, () => false);
 
       void decision.then(allow => {
         pendingApprovals.delete(entry);
@@ -662,6 +860,48 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         if (rc === 5) sessionPoisoned = true;
       }, () => {
         pendingApprovals.delete(entry);
+      }).catch(() => {});
+    };
+
+    const startCallback = (inputId: number, token: Uint8Array, data: string | undefined, turn: V3TurnRecord) => {
+      let parsed: unknown;
+      try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+
+      if (closedFlag || turn.settled) return;
+      if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
+          !isPlainRecord(parsed.arguments) || !customPlan.handlers.has(parsed.name)) {
+        deliverHostResponse(inputId, token, HOST_TOOL_REQUEST_INVALID_JSON);
+        return;
+      }
+
+      const name = parsed.name;
+      const argsText = JSON.stringify(parsed.arguments);
+      const handler = customPlan.handlers.get(name)!;
+
+      const callbackView = () => deepFreeze({
+        type: 'callback' as const, inputId, name,
+        arguments: JSON.parse(argsText) as Record<string, unknown>,
+      });
+      emitIsolated(sessionOnEvent, callbackView());
+      emitIsolated(turn.onEvent, callbackView());
+      if (turn.streamPush !== undefined) turn.streamPush(callbackView(), 256);
+
+      const entry: PendingCallbackEntry = { inputId, state: 'pending', controller: new AbortController() };
+      pendingCallbacks.add(entry);
+      const hostArgs = JSON.parse(argsText) as Record<string, unknown>;
+      const context: CustomToolContext = Object.freeze({ inputId, signal: entry.controller.signal });
+
+      const runHost = Promise.resolve()
+        .then(() => handler(hostArgs, context))
+        .then(value => normalizeHostResultJson(value, imageInputEnabled), () => HOST_TOOL_EXCEPTION_JSON);
+
+      void runHost.then(responseJson => {
+        pendingCallbacks.delete(entry);
+        if (entry.state !== 'pending' || closedFlag) return;
+        entry.state = 'sent';
+        deliverHostResponse(inputId, token, responseJson);
+      }, () => {
+        pendingCallbacks.delete(entry);
       }).catch(() => {});
     };
 
@@ -693,14 +933,21 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         }
         if (turn === undefined || turn.settled || closedFlag) return;
 
+        if (frame.kind === 'backpressure') {
+          const makeGap = (): AgentEvent => ({ type: 'update', inputId: frame.inputId, update: { update: 'gap', after: turn.lastPersistedSeq } });
+          if (turn.streamPush !== undefined) turn.streamPush(makeGap(), 64);
+          emitIsolated(sessionOnEvent, makeGap());
+          emitIsolated(turn.onEvent, makeGap());
+          return;
+        }
+
         if (frame.kind === 'update') {
           let update: AgentStreamUpdate;
           try {
-            update = JSON.parse(frame.data ?? '') as AgentStreamUpdate;
+            update = deepFreeze(JSON.parse(frame.data ?? '')) as AgentStreamUpdate;
           } catch {
             sessionPoisoned = true;
             try { handle.cancel(frame.inputId); } catch {}
-            invalidateApprovalsFor(frame.inputId);
             settleTurn(frame.inputId, { id: frame.inputId, status: 'unknown' });
             return;
           }
@@ -710,15 +957,20 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
             settleTurn(frame.inputId, { id: frame.inputId, status: 'unknown' });
             return;
           }
-          const event: AgentEvent = { type: 'update', inputId: frame.inputId, update };
-          if (turn.streamPush !== undefined) turn.streamPush(event);
-          emitIsolated(sessionOnEvent, event);
-          emitIsolated(turn.onEvent, event);
+          if (update.update === 'persisted' && isPlainRecord(update.event) && typeof update.event.sequence === 'number') {
+            turn.lastPersistedSeq = update.event.sequence;
+          }
+          const sizeHint = typeof frame.data === 'string' ? frame.data.length : 256;
+          if (turn.streamPush !== undefined) turn.streamPush({ type: 'update', inputId: frame.inputId, update }, sizeHint);
+          emitIsolated(sessionOnEvent, { type: 'update', inputId: frame.inputId, update });
+          emitIsolated(turn.onEvent, { type: 'update', inputId: frame.inputId, update });
           return;
         }
 
         if (frame.kind === 'approval') {
           startApproval(frame.inputId, frame.token ?? new Uint8Array(32), frame.data, turn);
+        } else if (frame.kind === 'callback') {
+          startCallback(frame.inputId, frame.token ?? new Uint8Array(32), frame.data, turn);
         }
       } catch {
         sessionPoisoned = true;
@@ -765,11 +1017,13 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         streamPush: undefined,
         streamFinish: undefined,
         cleanupSignal: undefined,
+        lastPersistedSeq: 0,
       };
       turns.set(id, record);
 
       const cancelTurn = () => {
         invalidateApprovalsFor(id);
+        invalidateCallbacksFor(id);
         try { handle.cancel(id); } catch {}
       };
 
@@ -790,9 +1044,30 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
     };
 
     const makeStream = (input: AgentInput, runOptions?: AgentRunOptions): AgentEventStream => {
-      const queue: AgentEvent[] = [];
+      // Bounded queue for slow async-iterator consumers. UPDATE events beyond the
+      // count/byte budget coalesce into one pending gap marker; approvals, callbacks
+      // and the final event are never dropped. Producers never await consumers.
+      interface StreamEntry {
+        event: AgentEvent;
+        tag: 'update' | 'gap' | 'control';
+        bytes: number;
+      }
+      const MAX_STREAM_UPDATES = 256;
+      const MAX_STREAM_BYTES = 8 * 1024 * 1024;
+      const queue: StreamEntry[] = [];
+      let queuedUpdates = 0;
+      let queuedBytes = 0;
+      let gapQueued = false;
       let finished = false;
       let wake: (() => void) | undefined;
+
+      const notify = () => {
+        if (wake !== undefined) {
+          const w = wake;
+          wake = undefined;
+          w();
+        }
+      };
 
       const sub = submit(input, runOptions);
       if (sub.status !== 'submitted') {
@@ -803,42 +1078,57 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
           status: sub.status,
           result: Promise.resolve(result),
           cancel() {},
-          async *[Symbol.asyncIterator]() {
-            // No turn started: empty stream, result reports the rejection status.
-          },
+          async *[Symbol.asyncIterator]() {},
         };
       }
 
       const record = turns.get(sub.id);
       if (record !== undefined) {
-        record.streamPush = event => {
+        record.streamPush = (event, sizeHint = 256) => {
           if (finished) return;
-          queue.push(event);
-          if (wake !== undefined) {
-            const w = wake;
-            wake = undefined;
-            w();
+          if (event.type !== 'update') {
+            queue.push({ event, tag: 'control', bytes: sizeHint });
+            notify();
+            return;
+          }
+          const isGap = event.update.update === 'gap';
+          const overBudget = queuedUpdates >= MAX_STREAM_UPDATES || queuedBytes + sizeHint > MAX_STREAM_BYTES;
+          if (!isGap && !overBudget) {
+            queue.push({ event, tag: 'update', bytes: sizeHint });
+            queuedUpdates++;
+            queuedBytes += sizeHint;
+            notify();
+            return;
+          }
+          if (!gapQueued) {
+            gapQueued = true;
+            queue.push({
+              event: { type: 'update', inputId: sub.id, update: { update: 'gap', after: record.lastPersistedSeq } },
+              tag: 'gap',
+              bytes: 64,
+            });
+            notify();
           }
         };
         record.streamFinish = () => {
           finished = true;
-          if (wake !== undefined) {
-            const w = wake;
-            wake = undefined;
-            w();
-          }
+          notify();
         };
       }
 
       const iterator = async function* (): AsyncGenerator<AgentEvent> {
-        let completedYielded = false;
         try {
           for (;;) {
             if (queue.length > 0) {
-              const nextEvent = queue.shift()!;
-              if (nextEvent.type === 'final') completedYielded = true;
-              yield nextEvent;
-              if (completedYielded) return;
+              const entry = queue.shift()!;
+              if (entry.tag === 'update') {
+                queuedUpdates--;
+                queuedBytes -= entry.bytes;
+              } else if (entry.tag === 'gap') {
+                gapQueued = false;
+              }
+              yield entry.event;
+              if (entry.event.type === 'final') return;
               continue;
             }
             if (finished) return;
@@ -846,6 +1136,10 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
           }
         } finally {
           finished = true;
+          queue.length = 0;
+          queuedUpdates = 0;
+          queuedBytes = 0;
+          gapQueued = false;
         }
       };
 
@@ -871,6 +1165,7 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
       close(): Promise<AgentSessionCloseResult> {
         closedFlag = true;
         invalidateAllApprovals();
+        invalidateAllCallbacks();
         if (closeAttempt) {
           if (!closeDelivered) {
             const status = handle.closeStatus();

@@ -1,9 +1,9 @@
 import {
-  openAgentSession, openSession, startAgentTurn, startTurn, SessionOpenError, imageBlock,
+  openAgentSession, openSession, startAgentTurn, startTurn, SessionOpenError, defineCustomTool, imageBlock,
 } from '@4fu/uat-sdk';
 import type {
   AgentEvent, AgentInput, AgentSession, AgentSessionCloseResult, AgentSessionOptions, AgentSubmission,
-  AgentTurnResult, RunResult, SessionCloseResult, SessionOptions, ToolApprover, TurnResult,
+  AgentTurnResult, CustomToolResult, RunResult, SessionCloseResult, SessionOptions, ToolApprover, TurnResult,
 } from '@4fu/uat-sdk';
 
 export async function checkSession(options: SessionOptions): Promise<RunResult> {
@@ -51,4 +51,30 @@ export async function checkAgentSession(options: AgentSessionOptions, input: Age
 
 export async function checkAgentOneShot(options: AgentSessionOptions): Promise<AgentTurnResult> {
   return startAgentTurn({ ...options, prompt: 'one-shot', approve: () => false });
+}
+
+const lookupTicket = defineCustomTool<{ id: number }>({
+  name: 'lookup_ticket',
+  description: 'Look up a ticket by ID',
+  parameters: {
+    type: 'object',
+    properties: { id: { type: 'integer' } },
+    required: ['id'],
+    additionalProperties: false,
+  },
+  execute: async (args, ctx): Promise<CustomToolResult> => {
+    const signal: AbortSignal = ctx.signal;
+    void signal;
+    return { ok: true, content: `ticket ${args.id}`, images: [{ mimeType: 'image/png', data: new Uint8Array([1]) }] };
+  },
+});
+
+export async function checkHostTools(options: AgentSessionOptions): Promise<AgentTurnResult> {
+  return startAgentTurn({
+    ...options,
+    customTools: [lookupTicket],
+    tools: ['lookup_ticket'],
+    approve: r => r.name === 'lookup_ticket',
+    prompt: 'query',
+  });
 }
