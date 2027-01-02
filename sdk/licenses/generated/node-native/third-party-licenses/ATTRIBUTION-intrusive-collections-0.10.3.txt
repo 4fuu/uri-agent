@@ -1,0 +1,4 @@
+intrusive-collections 0.10.3 MIT branch selected (LICENSE-MIT names Amanieu d'Antras). Source headers in src/ also carry the copyright lines below under MIT OR Apache-2.0:
+
+Copyright 2016 Amanieu d'Antras
+Copyright 2020 Amari Robinson
