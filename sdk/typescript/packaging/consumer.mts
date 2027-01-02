@@ -3,7 +3,8 @@ import {
 } from '@4fu/uat-sdk';
 import type {
   AgentEvent, AgentInput, AgentSession, AgentSessionCloseResult, AgentSessionOptions, AgentSubmission,
-  AgentTurnResult, CustomToolResult, RunResult, SessionCloseResult, SessionOptions, ToolApprover, TurnResult,
+  AgentTurnResult, CustomToolResult, LifecycleHooksOptions, RunResult, SessionCloseResult, SessionOptions,
+  TaskBudgetOptions, ToolApprover, TurnResult,
 } from '@4fu/uat-sdk';
 
 export async function checkSession(options: SessionOptions): Promise<RunResult> {
@@ -90,4 +91,25 @@ export async function checkStructured(options: AgentSessionOptions): Promise<unk
     return r.value;
   }
   return r.status === 'invalid_output' || r.status === 'invalid_schema' ? null : r;
+}
+
+export async function checkBudgetAndHooks(options: AgentSessionOptions): Promise<AgentTurnResult> {
+  const budget: TaskBudgetOptions = {
+    maxModelCalls: 2, maxTokens: 1000, maxCostUsd: 0.5,
+    pricing: { input: 1, output: 2, cache_read: 0.5, cache_write: 0.1 },
+  };
+  const hooks: LifecycleHooksOptions = {
+    timeoutMs: 5000,
+    beforeInput: async (ev, ctx) => ev.textBlocks >= 0 && !ctx.signal.aborted,
+    beforeModel: async ev => ev.attempt >= 1,
+  };
+  const s = await openAgentSession({ ...options, hooks });
+  try {
+    const r = await s.run('task', { budget });
+    if (r.status === 'budget_exceeded' && r.budget) void r.budget.usage.total_tokens;
+    if (r.status === 'hook_denied' || r.status === 'hook_timeout') void r.status;
+    return r;
+  } finally {
+    await s.close();
+  }
 }

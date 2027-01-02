@@ -130,6 +130,7 @@ length-delimited UTF-8 and may contain NUL.
   - `{ update: 'persisted', event: { sequence, at, kind, ... } }`
   - `{ update: 'transient', event: { kind, ... } }`
   - `{ update: 'gap', after }`
+  - `{ update: 'budget', usage, exceeded }` — non-persistent budget report sent right before `final` when budget limits were set
 - `{ type: 'approval', inputId, request: { inputId, name, arguments } }` —
   observability only; emitted whether or not an approver is configured.
 - `{ type: 'callback', inputId, name, arguments }` — observability for a host tool
@@ -228,6 +229,118 @@ const lookupTicket = defineCustomTool<{ id: number }>({
   call `uat_v3_respond` (tokens also expire natively). Cancellation does not undo
   external effects already performed by host code. See `examples/ask-user.mjs`
   for an `ask_user` human-question tool with `readline`.
+
+### Per-task budgets (`budget`)
+
+Pass `budget` on an individual submission (`submit`/`run`/`stream` `options.budget` or
+`startAgentTurn` `options.budget`). Omitting it or passing `null` restores
+unlimited use with automatic pricing for that task only.
+
+```ts
+const result = await session.run('Fix the pricing bug.', {
+  budget: {
+    maxModelCalls: 3,
+    maxTokens: 10000,
+    maxCostUsd: 0.25,
+    pricing: { input: 2, output: 8, cache_read: 0.5, cache_write: 3 },
+  },
+});
+if (result.budget) {
+  console.log(result.budget.usage.total_tokens, result.budget.exceeded);
+}
+```
+
+- **Limits and pricing:** `maxModelCalls` (also accepts snake_case `max_model_calls`),
+  `maxTokens` (`max_tokens`), `maxCostUsd` (`max_cost_usd`). `pricing` defaults to
+  `'auto'` (model catalog rates; absent/all-zero untiered rates treated as unknown);
+  `'unknown'` forces unknown pricing; explicit object must give all four USD-per-1M
+  rates (`input`, `output`, `cache_read`, `cache_write`, `cacheRead`/`cacheWrite` aliases
+  accepted; four explicit zeros mean free use).
+- **Strict JS numeric validation (no silent `null` budgets):** call/token limits must be
+  **nonnegative safe integers** (`Number.isSafeInteger`, `0` allowed); `maxCostUsd`
+  and explicit rates must be **finite non-negative numbers**. `NaN`, `Infinity`,
+  `-Infinity`, negative values, non-safe integers, explicit `null` field values,
+  partial rate objects, unknown keys (typos) or non-object budgets return
+  `{ status: 'invalid' }` from `submit` and `{ id: null, status: 'invalid' }` from
+  `run`/`startAgentTurn` **before calling FFI** — they never get stringified to JSON
+  `null` (which native `Option` would interpret as "no limit"!) and never consume an
+  input ID or reach the model.
+- **Budget behavior:** zero in any limit blocks the first request; call limit includes
+  retries; a dollar limit blocks requests with unknown pricing. A single response can
+  exceed token/cost limit before usage arrives — the full response is counted and tools
+  are **stopped before execution**. Reaching a limit exactly permits a final answer.
+  Omitting/null `budget` or a pricing-only `budget` emits **no budget report**.
+- **Budget report exposure (survives slow readers):** for each turn with a limit, worker
+  sends one non-persistent `UPDATE` (`{"update":"budget","usage":{...},"exceeded":...}`) right
+  before `FINAL`. The SDK exposes it both as a real-time `'update'` event
+  (`event.update.update === 'budget'`) **and** on the final `AgentTurnResult.budget`
+  (`{ usage, exceeded }` — also preserved on `session.stream()` `final` event and
+  `result`, never coalesced or dropped by C++/JS update queues even under flood or
+  when iterating only after `stream.result`). `usage.total_tokens` includes cache counts
+  and reasoning once inside output; treat `cost_usd` as partial when
+  `unreported_calls` or `unpriced_reports` is nonzero. `exceeded` is `null` unless a
+  limit stopped the turn (`'model_calls'`, `'tokens'`, `'cost'` or `'unknown_price'`).
+  Reports are non-persistent (never stored in `events` SQLite table).
+- **Independent terminal status 8:** budget-stopped turns produce
+  `result.status === 'budget_exceeded'` (`FINAL.status = 8`, `UAT_V3_BUDGET_EXCEEDED`),
+  even when `outputSchema` was requested (no `value` in that case). `8` is only a
+  `FINAL.status` (call code is `OK`), never poisons the session and is never
+  auto-retried; subsequent tasks continue and default back to unlimited when `budget`
+  omitted/null.
+
+### Lifecycle hooks (`hooks`)
+
+Opt-in live gates per open handle via `options.hooks` on `openAgentSession` or
+`startAgentTurn`:
+
+```ts
+const session = await openAgentSession({
+  ...config,
+  hooks: {
+    timeoutMs: 10_000, // 1..600000 ms integer (default 30000)
+    beforeInput: async (ev, ctx) => policyAllowsInput(ev.inputId, ctx.signal), // literal true only
+    beforeModel: async (ev, ctx) => rateLimitAllows(ev.estimatedContext, ctx.signal),
+  },
+});
+```
+
+- **Handle-scoped, explicit on reopen:** hooks belong to the open handle. Reopening or
+  `resume` never inherits prior hooks or replays past hook decisions; pass `hooks`
+  explicitly on every open that needs gates. Only configured switches are enabled in
+  native `hooks` JSON (`before_input`, `before_model`, `timeout_ms`); `timeoutMs`
+  outside integer 1..600000 or non-function callbacks throw `TypeError`.
+- **Separate callbacks, never tool approval:** `beforeInput` fires after schema
+  preflight and before recording input (`{ hook: 'before_input', inputId, textBlocks, imageBlocks }`).
+  `beforeModel` fires before each provider request including retries and post-tool
+  requests (`{ hook: 'before_model', inputId, attempt, estimatedContext }` — `attempt`
+  starts at 1 per turn). Payloads contain **counts only** (no prompt text, images,
+  history, tool arguments, credentials or system prompt). Hook tokens are answered via
+  `uat_v3_decide` (`1` allow / `0` deny); `approve` is **never** called for hook frames
+  and hook callbacks are never called for `APPROVAL`/`CALLBACK` frames.
+- **Explicit allow required:** only a resolved literal `true` permits proceeding.
+  `false`/`undefined`/non-`true` values or thrown/rejected errors deny (`0` -> `HOOK_DENIED`).
+  Hook allow never authorizes a tool, and `approve` returning `true` never permits a hook.
+- **Timeout, cancellation, late replies and close:**
+  - Worker enforces a monotonic `timeout_ms` deadline per hook from issue time
+    (`timeoutMs`). Expiry produces `{ id, status: 'hook_timeout' }` (`FINAL.status = 10`).
+    Late resolutions of a timed-out hook promise never call `uat_v3_decide` locally
+    (and native worker ignores late hook answers even in race windows).
+  - `context.signal` (`AbortSignal`) aborts on input cancel, `close()` or hook
+    settlement/timeout/invalidation so cooperative hook work (`fetch` etc.) can cancel.
+  - Cancelling an input while waiting on a hook yields `cancelled` (`FINAL.status = 3`)
+    and voids the token; `close()` voids pending hooks immediately and never waits for
+    user hook promises (pending hooks answered by cancel/close never replay).
+  - Blocking at `before_input` adds **no input history** and produces **no budget report**
+    and **no model call**. Blocking at `before_model` keeps prior history and tool
+    effects, and no request reaches the provider for that blocked attempt.
+- **FINAL statuses 9 / 10 and budget precedence:** denied hooks finish with
+  `'hook_denied'` (`FINAL.status = 9`), timed-out hooks with `'hook_timeout'`
+  (`FINAL.status = 10`). Both are only `FINAL.status` (call code `OK`), do not poison
+  the session and are never auto-retried. Budget checks run before `before_model`
+  (zero call limit yields `budget_exceeded`/8 without a model hook). Once a model
+  attempt starts at cap (`maxModelCalls: 1`), hook denial/timeout or cancellation
+  while waiting preserves `hook_denied` (9) / `hook_timeout` (10) / `cancelled` (3)
+  rather than reporting budget exceeded (8).
 
 ### Per-input structured output (`outputSchema`)
 
