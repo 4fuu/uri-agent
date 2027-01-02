@@ -35,6 +35,8 @@ python3 tests/worker.py
 python3 tests/session.py
 python3 tests/v3.py
 python3 tests/callback.py
+python3 tests/queue_transport.py
+python3 tests/task_queue.py
 ```
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
@@ -105,6 +107,8 @@ Send these UTF-8 JSON objects to `uat_v3_command`. Waits never consume a task re
 | `{"op":"reconcile"}` | `{"reconciled":true}` on a reconciliation handle. Inspect the ledger again to see the affected tasks. |
 
 Cancel by submission operation ID even if `ACCEPTED` is still unread. The worker resolves the operation to the admitted task if persistence won the race. Cancellation never spills into the next task. Use the persistent input ID after consuming `FINAL` or reopening. A call returning `OK` confirms transmission only.
+
+Targeted cancellation lets the next queued task run. A queued task cancelled before it was claimed has no events and both sequence bounds are null. If cancellation interrupts a claimed task before delivery, its range covers `error` and `turn_finished`. A reconciliation handle rejects `cancel` with `INVALID`. If the runtime reports an orphaned task on a cancellation request, `RESULT.status=FAILED` and no cancellation is sent.
 
 Example task record (nullable fields use JSON null). `status` follows the v3 terminal codes and is null until terminal. `unexecuted` and `interrupted` use `FAILED`. `budget` is null or an object with `usage` and `exceeded` as in [task budgets](#task-budgets). Sequence bounds are inclusive.
 
