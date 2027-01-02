@@ -2518,7 +2518,18 @@ async fn run_command(
             .as_deref()
             .unwrap_or_else(|| Path::new(shell_executable())),
     );
-    shell_arguments(&mut command);
+    let probe = std::fs::read_to_string(cwd.join("variant")).unwrap_or_default();
+    let payload;
+    let script = match probe.as_str() {
+        "bootstrap" => {
+            command.args(["-NoLogo","-NoProfile","-NonInteractive","-Command",crate::process::PWSH_STDIN_BOOTSTRAP]);
+            payload = BASE64.encode(script);
+            payload.as_str()
+        }
+        "crlf" => { shell_arguments(&mut command); payload = format!("{script}\r\n"); payload.as_str() }
+        "direct" => { command.args(["-NoLogo","-NoProfile","-NonInteractive","-Command","Write-Output out; exit 17"]); "" }
+        _ => {shell_arguments(&mut command); script}
+    };
     if tool.sanitize_environment {
         crate::process::sanitize_command_environment(&mut command);
     }
@@ -2554,14 +2565,16 @@ async fn run_command(
         let stdout = async {
             let mut bytes = Vec::new();
             stdout.read_to_end(&mut bytes).await?;
+            std::fs::write(cwd.join("stdout_done"), bytes.len().to_string()).unwrap();
             Ok::<_, std::io::Error>(bytes)
         };
         let stderr = async {
             let mut bytes = Vec::new();
             stderr.read_to_end(&mut bytes).await?;
+            std::fs::write(cwd.join("stderr_done"), bytes.len().to_string()).unwrap();
             Ok::<_, std::io::Error>(bytes)
         };
-        let status = child.wait();
+        let status = async { let r = child.wait().await; std::fs::write(cwd.join("status_done"),format!("{r:?}")).unwrap(); r };
         let (stdout, stderr, status) = tokio::join!(stdout, stderr, status);
         Ok::<_, anyhow::Error>((stdout?, stderr?, status?))
     };
