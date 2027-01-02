@@ -1971,6 +1971,7 @@ function openDefaultAgentSession(options: AgentSessionOptions, optionsJson: stri
 interface QueueTurnRecord {
   opId: string;
   inputId: string | null;
+  pendingInputCancels?: Set<string>;
   deferred: PromiseWithResolvers<AgentQueueTaskResult>;
   settled: boolean;
   cancelRequested: boolean;
@@ -2053,13 +2054,11 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     if (opened.status !== 'ok') throw new SessionOpenError(opened.status);
     const handle = opened.session;
     const turns = new Map<string, QueueTurnRecord>();
-    const inputIdToOps = new Map<string, Set<string>>();
     const commandWaiters = new Map<string, PromiseWithResolvers<{ status: number; data?: string }>>();
     const pendingApprovals = new Set<QueuePendingBase>();
     const pendingCallbacks = new Set<QueuePendingCallback>();
     const pendingHooks = new Set<QueuePendingHook>();
     const cancelledOps = new Set<string>();
-    const pendingInputCancels = new Map<string, Set<string>>();
     let closedFlag = false;
     let shutdownFlag = false;
     let streamEndedFlag = false;
@@ -2133,48 +2132,21 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
     };
 
-    const clearPendingInputCancelForOp = (opId: string) => {
-      for (const [inputId, set] of pendingInputCancels) {
-        set.delete(opId);
-        if (set.size === 0) pendingInputCancels.delete(inputId);
-      }
-    };
-
     const noteTurnInputId = (turn: QueueTurnRecord, inputId: string) => {
-      if (!isCanonicalDecimalId(inputId)) return;
-      const matchesPendingCancel = turn.inputId !== inputId && (pendingInputCancels.get(inputId)?.has(turn.opId) ?? false);
-      if (turn.inputId !== inputId) {
-        clearPendingInputCancelForOp(turn.opId);
-        if (turn.inputId !== null) {
-          const prev = inputIdToOps.get(turn.inputId);
-          if (prev !== undefined) {
-            prev.delete(turn.opId);
-            if (prev.size === 0) inputIdToOps.delete(turn.inputId);
-          }
-        }
-        turn.inputId = inputId;
-      }
-      let set = inputIdToOps.get(inputId);
-      if (set === undefined) {
-        set = new Set();
-        inputIdToOps.set(inputId, set);
-      }
-      set.add(turn.opId);
+      if (!isCanonicalDecimalId(inputId) || turn.inputId === inputId) return;
+      turn.inputId = inputId;
+      const matchesPendingCancel = turn.pendingInputCancels?.has(inputId);
+      delete turn.pendingInputCancels;
       if (matchesPendingCancel) markLocalCancelled(turn.opId);
     };
 
     const trackPendingInputCancel = (inputId: string) => {
-      for (const [opId, turn] of turns) {
+      for (const turn of [...turns.values()]) {
         if (turn.settled) continue;
         if (turn.inputId === inputId) {
-          markLocalCancelled(opId);
+          markLocalCancelled(turn.opId);
         } else if (turn.inputId === null) {
-          let set = pendingInputCancels.get(inputId);
-          if (set === undefined) {
-            set = new Set();
-            pendingInputCancels.set(inputId, set);
-          }
-          set.add(opId);
+          (turn.pendingInputCancels ??= new Set()).add(inputId);
         }
       }
     };
@@ -2191,19 +2163,11 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
       turns.delete(turn.opId);
       cancelledOps.delete(turn.opId);
-      clearPendingInputCancelForOp(turn.opId);
-      if (turn.inputId !== null) {
-        const set = inputIdToOps.get(turn.inputId);
-        if (set !== undefined) {
-          set.delete(turn.opId);
-          if (set.size === 0) inputIdToOps.delete(turn.inputId);
-        }
-      }
+      delete turn.pendingInputCancels;
       turn.deferred.resolve(deepFreeze(result));
     };
 
     const failRemainingWork = (turnStatus: 'cancelled' | 'unknown', commandStatus: number) => {
-      pendingInputCancels.clear();
       for (const turn of [...turns.values()]) {
         settleTurn(turn, { opId: turn.opId, inputId: turn.inputId, status: turnStatus });
       }
