@@ -296,6 +296,8 @@ impl Queue<'_> {
                 .reconcile_tasks()
                 .await
                 .map(|_| json!({"reconciled":true})),
+            Command::ContextStatus {} => runtime.context_status().await,
+            Command::ContextWindows {} => runtime.context_windows().await,
         };
         self.outgoing.push_back(command_frame(id, result)?);
         Ok(())

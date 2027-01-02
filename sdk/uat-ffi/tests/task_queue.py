@@ -34,6 +34,8 @@ class Provider(BaseHTTPRequestHandler):
             parts = [(dict(content='word ' * 32), None)] * 3072 + parts
         for delta, finish in parts:
             event = dict(id='test', model='fixture', choices=[dict(index=0, delta=delta, finish_reason=finish)])
+            if question == 'context probe' and finish:
+                event['usage'] = dict(prompt_tokens=321, completion_tokens=7, total_tokens=328)
             self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
         self.wfile.write(b'data: [DONE]\n\n')
 
@@ -153,6 +155,33 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     cwd.mkdir()
     opts = dict(model='fixture', endpoint=f'http://127.0.0.1:{server.server_port}/v1', key='offline',
                 cwd=str(cwd), data=str(root / 'data'), queue=True, hooks=dict(before_model=True))
+    context_opts = dict(context_window=32768, system_prompt=dict(mode='replace', content='1234567'))
+    with session(**context_opts) as context_sid:
+        initial = command('context_status')
+        assert (initial['tokens'], initial['accuracy'], initial['context_window']) == (2, 'estimated', 32768), initial
+        first_window, = command('context_windows')['windows']
+        assert first_window['start'] == 'r0' and first_window['records'] == 0 and first_window['current']
+        question, answer, structured = 'context probe', 'context response', False
+        op = submit(question)
+        task = accepted(op)
+        assert expect(op, 4, task)['hook'] == 'before_model'
+        assert command('context_status')['tokens'] > initial['tokens']
+        decide(op, 0)
+        server.handle_request()
+        result = expect(op, 0, task)
+        measured = command('context_status')
+        assert (measured['tokens'], measured['accuracy'], measured['context_window']) == (328, 'api', 32768), measured
+        windows = command('context_windows')
+        active, = windows['windows']
+        assert active['id'] == measured['window_id'] == windows['current_window'] == 1
+        assert active['records'] == 2 and active['end_exclusive'] == f"r{result['end_sequence'] + 1}", active
+        assert first_window['end_exclusive'] == f"r{result['start_sequence']}"
+        shutdown()
+    with session(resume=context_sid, **context_opts):
+        assert command('context_status') == measured and command('context_windows') == windows
+        shutdown()
+    assert not select.select([server], [], [], 0)[0]
+    print('context before/after/resume:', initial['tokens'], measured['tokens'], measured['accuracy'], active)
     with session() as pages:
         assert command('list') == dict(tasks=[], next_after=None, has_more=False)
         assert command('wait', input_id='21') is None
@@ -390,6 +419,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         assert Path(worker.exe()).samefile(lib / ('uat-worker.exe' if os.name == 'nt' else 'uat-worker'))
         worker.kill()
     with session(resume=crash_sid, tools=['write'], explicit_mcp=explicit, reconcile_only=True):
+        assert command('context_status')['window_id'] == command('context_windows')['current_window']
         for task in (running, absorbed, queued):
             assert command('wait', input_id=task)['orphaned']
             assert call('c ' + json.dumps(dict(op='cancel', input_id=task))) == '1 0'

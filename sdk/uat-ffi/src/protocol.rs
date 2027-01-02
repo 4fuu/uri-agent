@@ -251,6 +251,8 @@ pub enum Command {
         input_id: Option<Id>,
     },
     Reconcile {},
+    ContextStatus {},
+    ContextWindows {},
 }
 
 #[derive(Serialize, Deserialize)]
