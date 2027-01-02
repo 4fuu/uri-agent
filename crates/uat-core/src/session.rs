@@ -1,9 +1,13 @@
+pub mod management;
 use crate::agent::{AgentSpec, SubmitKind};
 use crate::catalog::ThinkingLevel;
 use crate::config::display_path;
 pub use crate::types::SessionChoice;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+pub use management::{
+    MANAGEMENT_PREVIEW_MAX_CHARS, ManagedEventPage, ManagedSessionSummary, OfflineSessionManager,
+};
 use rig::message::{AssistantContent, Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
