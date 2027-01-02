@@ -35,6 +35,7 @@ pub struct AgentHostBuilder {
     disable_builtins: bool,
     disable_mcp: bool,
     extra_mcp: BTreeMap<String, Value>,
+    explicit_mcp: Option<BTreeMap<String, Value>>,
     local_tools_only: bool,
 }
 
@@ -117,6 +118,13 @@ impl AgentHostBuilder {
     /// Supply default MCP servers. Per-open options override entries by name.
     pub fn extra_mcp(mut self, servers: BTreeMap<String, Value>) -> Self {
         self.extra_mcp = servers;
+        self
+    }
+
+    /// Use only this explicit MCP server map for every session, ignoring global/project
+    /// `mcp.json` and `extra_mcp`. Each session creates and shuts down its own MCP runtime.
+    pub fn explicit_mcp(mut self, servers: BTreeMap<String, Value>) -> Self {
+        self.explicit_mcp = Some(servers);
         self
     }
 
@@ -216,6 +224,8 @@ impl AgentHostBuilder {
                 mcp_enabled: !self.disable_mcp,
                 #[cfg(feature = "mcp")]
                 extra_mcp: self.extra_mcp,
+                #[cfg(feature = "mcp")]
+                explicit_mcp: self.explicit_mcp,
                 local_tools_only: self.local_tools_only,
                 active: Default::default(),
                 open_lock: Default::default(),

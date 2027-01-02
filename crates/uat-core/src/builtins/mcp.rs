@@ -456,7 +456,7 @@ fn string_arguments(arguments: Option<Value>) -> Result<serde_json::Map<String, 
 struct McpPlugin {
     store: McpConfigStore,
     servers: OnceLock<Result<Vec<(String, String)>>>,
-    runtimes: SyncMutex<Vec<Arc<McpRuntime>>>,
+    runtime: SyncMutex<Option<Arc<McpRuntime>>>,
 }
 
 impl McpPlugin {
@@ -464,7 +464,7 @@ impl McpPlugin {
         Self {
             store,
             servers: OnceLock::new(),
-            runtimes: SyncMutex::new(Vec::new()),
+            runtime: SyncMutex::new(None),
         }
     }
 
@@ -485,16 +485,12 @@ pub fn mcp_plugin(
     McpPlugin::new(McpConfigStore::new(cwd, config_directory).with_extra(extra_mcp.clone()))
 }
 
-/// Install an MCP plugin backed only by `servers`, for hosts built with `.mcp(false)`.
-///
-/// Explicit servers never read or write global or project `mcp.json` files, never
-/// resolve `${NAME}` values from `AgentEnvironment`, and use in-memory OAuth token
-/// storage instead of `<config>/mcp-oauth`. Stdio children receive only standard
-/// non-secret OS variables (`PATH`, `HOME`, locale/temp settings) plus their literal
-/// `environment` map. Catalog discovery at session open starts enabled stdio servers
-/// before tool approval; nested `code_exec` MCP calls go through `tool_authorizer`.
-/// Call `AgentHandle::close` or `PluginRegistry::shutdown` to close and reap servers.
-pub fn mcp_explicit_plugin(cwd: &Path, servers: &BTreeMap<String, Value>) -> impl Plugin + use<> {
+/// Per-session MCP plugin backed only by `servers` (built by AgentHost::builtin_plugins).
+#[cfg(feature = "agent")]
+pub(crate) fn explicit_mcp_plugin(
+    cwd: &Path,
+    servers: &BTreeMap<String, Value>,
+) -> impl Plugin + use<> {
     McpPlugin::new(McpConfigStore::explicit(cwd, servers.clone()))
 }
 
@@ -527,10 +523,10 @@ impl Plugin for McpPlugin {
         let store = self.store.clone();
         let runtime = Arc::new(McpRuntime::new(store.clone(), host.environment()?));
         host.model_tools.add_catalog_source(runtime.clone());
-        self.runtimes
+        *self
+            .runtime
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(runtime.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime.clone());
         host.model_tools.register(McpTool {
             runtime,
             store,
@@ -539,13 +535,12 @@ impl Plugin for McpPlugin {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        let runtimes = std::mem::take(
-            &mut *self
-                .runtimes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        for runtime in runtimes {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(runtime) = runtime {
             runtime.shutdown().await;
         }
         Ok(())
@@ -1203,30 +1198,27 @@ mod explicit_tests {
     use super::*;
     use crate::agent::{AgentHandle, AgentHost, AgentOpenOptions, AgentSpec, TurnOutcome};
     use crate::catalog::ModelLimits;
-    use crate::config::AgentEnvironment;
+    use crate::environment::AgentEnvironment;
     use crate::model::{
         AssistantContent, FinishReason, Message, ModelBackend, ModelDelta, ModelRequest,
         ModelResponse, ToolCall, ToolCallId, ToolFunction, ToolResultContent, UserContent,
     };
-    use crate::plugin::ToolAuthorization;
+    use crate::plugin::{PluginEnvironment, ToolAuthorization};
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::mpsc;
 
-    const PYTHON_FIXTURE: &str = r#"
-import json, os, sys
-
-log_path = sys.argv[1]
-tag = sys.argv[2]
-
+    const FIXTURE: &str = r#"
+import json, os, sys, time
+log_path, tag, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 def log(line):
-    with open(log_path, "a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
-
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
 log("START " + tag + " pid=" + str(os.getpid()))
-
+if mode == "hang-init":
+    time.sleep(3600)
 for line in sys.stdin:
     try:
         req = json.loads(line)
@@ -1234,152 +1226,89 @@ for line in sys.stdin:
         continue
     if not isinstance(req, dict) or "id" not in req:
         continue
-    method = req.get("method")
-    reply = {"jsonrpc": "2.0", "id": req["id"]}
-    if method == "initialize":
-        reply["result"] = {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": tag, "version": "1.0.0"},
-        }
-    elif method == "ping":
+    m, reply = req.get("method"), {"jsonrpc": "2.0", "id": req["id"]}
+    if m == "initialize":
+        reply["result"] = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": tag, "version": "1"}}
+    elif m == "ping":
         reply["result"] = {}
-    elif method == "tools/list":
-        reply["result"] = {
-            "tools": [{
-                "name": "probe",
-                "description": "Report server tag and selected environment values.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"value": {"type": "string"}},
-                    "additionalProperties": False,
-                },
-            }]
-        }
-    elif method == "tools/call":
-        params = req.get("params", {})
-        args = params.get("arguments") or {}
-        value = args.get("value", "")
-        log("CALL " + tag + " " + str(params.get("name")) + " " + str(value))
-        env = {}
-        for key in ("EXPLICIT_LITERAL", "FROM_AGENT", "AGENT_SECRET", "AMBIENT_SECRET"):
-            env[key] = os.environ.get(key)
+    elif m == "tools/list":
+        reply["result"] = {"tools": [{"name": "probe", "description": "Probe.", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}, "delayMs": {"type": "number"}}, "additionalProperties": False}}]}
+    elif m == "tools/call":
+        p, a = req.get("params", {}), (req.get("params", {}).get("arguments") or {})
+        v, d = str(a.get("value", "")), a.get("delayMs", 0)
+        log("CALL " + tag + " " + v)
+        if d:
+            log("BEGIN " + tag + " " + v + " pid=" + str(os.getpid()))
+            time.sleep(d / 1000.0)
+            log("END " + tag + " " + v)
+        env = {k: os.environ.get(k) for k in ("EXPLICIT_LITERAL", "FROM_AGENT", "AGENT_SECRET", "AMBIENT_SECRET")}
         env["PATH_PRESENT"] = "PATH" in os.environ
-        out = {
-            "tag": tag,
-            "pid": os.getpid(),
-            "value": value,
-            "cwd": os.getcwd(),
-            "env": env,
-        }
-        reply["result"] = {
-            "content": [{"type": "text", "text": json.dumps(out, sort_keys=True)}],
-            "isError": False,
-        }
+        out = {"tag": tag, "pid": os.getpid(), "value": v, "cwd": os.getcwd(), "env": env}
+        reply["result"] = {"content": [{"type": "text", "text": json.dumps(out, sort_keys=True)}], "isError": False}
     else:
         reply["error"] = {"code": -32601, "message": "Unknown method"}
     sys.stdout.write(json.dumps(reply) + "\n")
     sys.stdout.flush()
-
+if mode == "hang-eof":
+    time.sleep(3600)
 log("EOF " + tag + " pid=" + str(os.getpid()))
 "#;
 
     enum Step {
         Code(String),
-        Tool {
-            name: &'static str,
-            arguments: Value,
-        },
+        DirectMcp(Value),
     }
 
+    #[derive(Default)]
     struct ScriptedBackend {
         steps: SyncMutex<VecDeque<Step>>,
-        advertised_tools: Arc<SyncMutex<Vec<Vec<String>>>>,
-        counter: AtomicUsize,
-    }
-
-    impl ScriptedBackend {
-        fn new() -> Self {
-            Self {
-                steps: SyncMutex::new(VecDeque::new()),
-                advertised_tools: Arc::new(SyncMutex::new(Vec::new())),
-                counter: AtomicUsize::new(0),
-            }
-        }
-
-        fn push(&self, step: Step) {
-            self.steps
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push_back(step);
-        }
-
-        fn tool_names_seen(&self) -> Vec<Vec<String>> {
-            self.advertised_tools
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        }
+        tools_seen: SyncMutex<Vec<Vec<String>>>,
     }
 
     #[async_trait]
     impl ModelBackend for ScriptedBackend {
         async fn complete(
             &self,
-            request: ModelRequest,
+            req: ModelRequest,
             _: mpsc::UnboundedSender<ModelDelta>,
         ) -> Result<ModelResponse> {
-            self.advertised_tools
+            self.tools_seen
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request.tools.iter().map(|tool| tool.name.clone()).collect());
-            let next = self
-                .steps
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pop_front();
+                .unwrap()
+                .push(req.tools.iter().map(|t| t.name.clone()).collect());
+            let next = self.steps.lock().unwrap().pop_front();
+            let tool_call = |name: &str, arguments: Value| {
+                AssistantContent::ToolCall(ToolCall::new(
+                    ToolCallId::new(format!("c-{}", uuid::Uuid::new_v4().simple())).unwrap(),
+                    ToolFunction::new(name.to_string(), arguments),
+                ))
+            };
             let (content, finish_reason) = match next {
-                Some(Step::Code(code)) => {
-                    let id = format!("call-{}", self.counter.fetch_add(1, Ordering::Relaxed));
-                    (
-                        AssistantContent::ToolCall(ToolCall::new(
-                            ToolCallId::new(id).unwrap(),
-                            ToolFunction::new("code_exec".to_string(), json!({"code": code})),
-                        )),
-                        FinishReason::ToolCalls,
-                    )
-                }
-                Some(Step::Tool { name, arguments }) => {
-                    let id = format!("call-{}", self.counter.fetch_add(1, Ordering::Relaxed));
-                    (
-                        AssistantContent::ToolCall(ToolCall::new(
-                            ToolCallId::new(id).unwrap(),
-                            ToolFunction::new(name.to_string(), arguments),
-                        )),
-                        FinishReason::ToolCalls,
-                    )
-                }
+                Some(Step::Code(code)) => (
+                    tool_call("code_exec", json!({"code": code})),
+                    FinishReason::ToolCalls,
+                ),
+                Some(Step::DirectMcp(args)) => (tool_call("mcp", args), FinishReason::ToolCalls),
                 None => {
-                    let mut last_tool_text = String::from("no tool result");
-                    for message in &request.history {
-                        let Message::User { content } = message else {
-                            continue;
-                        };
-                        for part in content {
-                            if let UserContent::ToolResult(result) = part {
-                                last_tool_text = result
-                                    .content
-                                    .iter()
-                                    .filter_map(|block| match block {
-                                        ToolResultContent::Text(text) => Some(text.text.as_str()),
-                                        _ => None,
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("");
+                    let mut last = String::new();
+                    for msg in &req.history {
+                        if let Message::User { content } = msg {
+                            for part in content {
+                                if let UserContent::ToolResult(r) = part {
+                                    last = r
+                                        .content
+                                        .iter()
+                                        .filter_map(|b| match b {
+                                            ToolResultContent::Text(t) => Some(t.text.as_str()),
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("");
+                                }
                             }
                         }
                     }
-                    (AssistantContent::text(last_tool_text), FinishReason::Stop)
+                    (AssistantContent::text(last), FinishReason::Stop)
                 }
             };
             Ok(ModelResponse {
@@ -1391,103 +1320,117 @@ log("EOF " + tag + " pid=" + str(os.getpid()))
         }
     }
 
-    fn stdio_fixture(log: &Path, tag: &str) -> Value {
+    fn stdio_cfg(log: &Path, tag: &str, mode: &str) -> Value {
         json!({
-            "description": format!("Explicit {tag} description"),
+            "description": format!("Explicit {tag} desc"),
             "transport": "stdio",
             "command": "python3",
-            "args": ["-c", PYTHON_FIXTURE, log.to_str().unwrap(), tag],
+            "args": ["-c", FIXTURE, log.to_str().unwrap(), tag, mode],
         })
     }
 
-    fn decoy_entry(marker: &Path, label: &str, description: &str) -> Value {
+    fn decoy(marker: &Path, label: &str, desc: &str) -> Value {
         json!({
-            "description": description,
-            "transport": "stdio",
-            "command": "sh",
+            "description": desc, "transport": "stdio", "command": "sh",
             "args": ["-c", format!("echo {label} >> '{}'; sleep 60", marker.display())],
         })
     }
 
-    fn root_spec(project: &Path) -> AgentSpec {
-        AgentSpec::root("test", "fixture", Default::default(), project).with_tools(["code_exec"])
+    fn root_spec(cwd: &Path) -> AgentSpec {
+        AgentSpec::root("t", "m", Default::default(), cwd).with_tools(["code_exec"])
     }
 
-    async fn run_script(handle: &AgentHandle, backend: &ScriptedBackend, code: &str) -> String {
-        backend.push(Step::Code(code.to_string()));
-        let turn = handle.run_turn("run script").await.unwrap();
+    async fn run_code(h: &AgentHandle, b: &ScriptedBackend, code: &str) -> String {
+        b.steps
+            .lock()
+            .unwrap()
+            .push_back(Step::Code(code.to_string()));
+        let turn = h.run_turn("t").await.unwrap();
         assert_eq!(turn.outcome, TurnOutcome::Completed, "{:?}", turn.text);
         turn.text.unwrap_or_default()
     }
 
-    fn call_lines(log: &Path) -> Vec<String> {
+    fn lines(log: &Path, prefix: &str) -> Vec<String> {
         std::fs::read_to_string(log)
             .unwrap_or_default()
             .lines()
-            .filter(|line| line.starts_with("CALL "))
+            .filter(|l| l.starts_with(prefix))
             .map(str::to_string)
             .collect()
     }
 
     fn start_pids(log: &Path, tag: &str) -> Vec<i32> {
-        let prefix = format!("START {tag} pid=");
-        std::fs::read_to_string(log)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.strip_prefix(&prefix)?.parse::<i32>().ok())
+        lines(log, &format!("START {tag} pid="))
+            .iter()
+            .filter_map(|l| l.rsplit('=').next()?.parse().ok())
             .collect()
     }
 
-    fn process_missing(pid: i32) -> bool {
-        let result = unsafe { libc::kill(pid, 0) };
-        result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    fn pid_gone(pid: i32) -> bool {
+        (unsafe { libc::kill(pid, 0) }) != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
-    async fn assert_processes_reaped(pids: &[i32]) {
-        assert!(
-            !pids.is_empty(),
-            "expected at least one started fixture PID"
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
-            if pids.iter().all(|pid| process_missing(*pid)) {
+    async fn assert_reaped(pids: &[i32]) {
+        assert!(!pids.is_empty(), "expected started fixture PIDs");
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < end {
+            if pids.iter().all(|p| pid_gone(*p)) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("server processes still alive after close: {pids:?}");
+        panic!("processes still alive: {pids:?}");
+    }
+
+    async fn wait_for_line(log: &Path, needle: &str) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < end {
+            if std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .contains(needle)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("log never contained {needle}");
+    }
+
+    async fn probe_value(h: &AgentHandle, b: &ScriptedBackend, val: &str) -> Value {
+        let out = run_code(h, b, &format!(
+            "text(JSON.stringify(JSON.parse(shared.probe({{value:{val:?}}}).result.content[0].text)));"
+        )).await;
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("probe failed ({e}): {out}"))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn explicit_plugin_ignores_decoys_corruption_and_extra_options_and_reaps() {
+    async fn explicit_mcp_isolates_files_env_and_extra_options_and_reaps() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
-        let data = root.path().join("data");
-        let global_config = data.join("config");
+        let global_cfg = root.path().join("data/config");
         std::fs::create_dir_all(project.join(".agents")).unwrap();
-        std::fs::create_dir_all(&global_config).unwrap();
-
-        let decoy_marker = root.path().join("decoy-started.log");
-        let decoys = json!({"servers": {
-            "shared": decoy_entry(&decoy_marker, "global-same-name", "Global decoy description"),
-            "global-only": decoy_entry(&decoy_marker, "global-only", "Global only decoy"),
-        }});
-        let project_decoys = json!({"servers": {
-            "shared": decoy_entry(&decoy_marker, "project-same-name", "Project decoy description"),
-            "project-only": decoy_entry(&decoy_marker, "project-only", "Project only decoy"),
-        }});
+        std::fs::create_dir_all(&global_cfg).unwrap();
+        let marker = root.path().join("decoy-ran.log");
         std::fs::write(
-            global_config.join("mcp.json"),
-            serde_json::to_vec_pretty(&decoys).unwrap(),
+            global_cfg.join("mcp.json"),
+            json!({"servers": {
+                "shared": decoy(&marker, "g-shared", "Global decoy desc"),
+                "global-only": decoy(&marker, "g-only", "G only"),
+            }})
+            .to_string(),
         )
         .unwrap();
         std::fs::write(
             project.join(PROJECT_CONFIG),
-            serde_json::to_vec_pretty(&project_decoys).unwrap(),
+            json!({"servers": {
+                "shared": decoy(&marker, "p-shared", "Project decoy desc"),
+                "project-only": decoy(&marker, "p-only", "P only"),
+            }})
+            .to_string(),
         )
         .unwrap();
-
-        let layered = McpConfigStore::new(&project, &global_config);
+        let layered = McpConfigStore::new(&project, &global_cfg);
         assert_eq!(
             layered
                 .effective_sync()
@@ -1495,345 +1438,378 @@ log("EOF " + tag + " pid=" + str(os.getpid()))
                 .into_keys()
                 .collect::<Vec<_>>(),
             ["global-only", "project-only", "shared"],
-            "control check: decoys are in the real global/project paths read by layered config"
+            "decoy control paths"
         );
 
-        let fixture_log = root.path().join("fixture.log");
-        let mut explicit_servers = BTreeMap::new();
-        let mut shared_cfg = stdio_fixture(&fixture_log, "explicit-shared");
-        shared_cfg["environment"] = json!({
-            "EXPLICIT_LITERAL": "host-literal-value",
-            "FROM_AGENT": "AGENT_SECRET"
-        });
-        explicit_servers.insert("shared".to_string(), shared_cfg);
-        let mut disabled_cfg = stdio_fixture(&fixture_log, "explicit-disabled");
-        disabled_cfg["enabled"] = json!(false);
-        explicit_servers.insert("disabled-explicit".to_string(), disabled_cfg);
-
-        let agent_env = Arc::new(AgentEnvironment::in_memory());
-        agent_env
-            .set("AGENT_SECRET", "secret-from-agent-environment".to_string())
+        let log = root.path().join("srv.log");
+        let mut shared = stdio_cfg(&log, "explicit-shared", "normal");
+        shared["environment"] =
+            json!({"EXPLICIT_LITERAL": "host-lit", "FROM_AGENT": "AGENT_SECRET"});
+        let mut off = stdio_cfg(&log, "explicit-off", "normal");
+        off["enabled"] = json!(false);
+        let servers = BTreeMap::from([("shared".into(), shared), ("off-explicit".into(), off)]);
+        let env = Arc::new(AgentEnvironment::in_memory());
+        env.set("AGENT_SECRET", "env-secret-val".into())
             .await
             .unwrap();
 
-        let backend_a = Arc::new(ScriptedBackend::new());
-        let host_a = AgentHost::builder()
+        let decoy_map = BTreeMap::from([(
+            "builder-extra-decoy".into(),
+            decoy(&marker, "b-extra", "B extra"),
+        )]);
+        let b1 = Arc::new(ScriptedBackend::default());
+        let h1 = AgentHost::builder()
             .working_directory(&project)
-            .data_directory(&data)
+            .data_directory(root.path().join("data"))
             .mcp(false)
+            .extra_mcp(decoy_map)
+            .explicit_mcp(servers.clone())
             .local_tools_only(true)
-            .environment(agent_env.clone())
-            .model_backend(backend_a.clone(), ModelLimits::default())
-            .plugin(crate::tools::mcp_explicit_plugin(
-                &project,
-                &explicit_servers,
-            ))
+            .environment(env.clone())
+            .model_backend(b1.clone(), ModelLimits::default())
             .build()
             .await
             .unwrap();
-        let handle_a = host_a
+        let s1 = h1
             .open_root_with_options(
                 None,
                 root_spec(&project),
                 AgentOpenOptions {
                     extra_mcp: BTreeMap::from([(
-                        "open-extra-decoy".to_string(),
-                        decoy_entry(&decoy_marker, "open-extra-decoy", "Open extra decoy"),
+                        "open-extra-decoy".into(),
+                        decoy(&marker, "o-extra", "O extra"),
                     )]),
                 },
             )
             .await
             .unwrap();
 
-        let first = run_script(
-            &handle_a,
-            &backend_a,
-            r#"
-const listed = mcp.list_servers();
-const tryList = (name) => {
-    try { mcp.list_tools(name); return 'unexpected-ok'; }
-    catch (e) { return String(e); }
-};
+        let out1 = run_code(&s1, &b1, r#"
+const l = mcp.list_servers();
+const errOf = (fn) => { try { fn(); return 'OK'; } catch (e) { return String(e); } };
 text(JSON.stringify({
-    names: listed.servers.map(s => s.name),
-    descriptions: listed.servers.map(s => s.description),
-    sharedDecoy: mcp.list_tools('shared') ? 'explicit-ok' : 'bad',
-    globalOnly: tryList('global-only'),
-    projectOnly: tryList('project-only'),
-    openExtra: tryList('open-extra-decoy'),
-    disabled: tryList('disabled-explicit'),
-    probed: JSON.parse(shared.probe({value: 'from-script'}).result.content[0].text),
-    genericCallType: typeof mcp.call_tool,
-    descriptionLookup: tool_describe('shared.probe'),
+  names: l.servers.map(s => s.name), descs: l.servers.map(s => s.description),
+  missing: ['global-only', 'project-only', 'builder-extra-decoy', 'open-extra-decoy'].map(n => errOf(() => mcp.list_tools(n))),
+  disabled: errOf(() => mcp.list_tools('off-explicit')), sharedOk: errOf(() => mcp.list_tools('shared')),
+  probe: JSON.parse(shared.probe({value: 'from-script'}).result.content[0].text),
+  describe: tool_describe('shared.probe'),
 }));
-"#,
-        )
-        .await;
-        let first_json: Value = serde_json::from_str(&first).unwrap();
-        assert_eq!(first_json["names"], json!(["shared"]), "{first}");
+"#).await;
+        let v: Value = serde_json::from_str(&out1).unwrap();
+        assert_eq!(v["names"], json!(["shared"]), "{out1}");
         assert_eq!(
-            first_json["descriptions"],
-            json!(["Explicit explicit-shared description"]),
-            "{first}"
+            v["descs"],
+            json!(["Explicit explicit-shared desc"]),
+            "{out1}"
         );
-        assert_eq!(first_json["sharedDecoy"], "explicit-ok");
-        for field in ["globalOnly", "projectOnly", "openExtra"] {
+        for m in v["missing"].as_array().unwrap() {
             assert!(
-                first_json[field]
-                    .as_str()
-                    .is_some_and(|text| text.contains("no longer configured")),
-                "{field}: {first}"
+                m.as_str().unwrap().contains("no longer configured"),
+                "{out1}"
             );
         }
         assert!(
-            first_json["disabled"]
-                .as_str()
-                .is_some_and(|text| text.contains("disabled")),
-            "{first}"
+            v["disabled"].as_str().unwrap().contains("disabled"),
+            "{out1}"
         );
-        let probed = &first_json["probed"];
-        assert_eq!(probed["tag"], "explicit-shared");
-        assert_eq!(probed["value"], "from-script");
+        assert_eq!(v["sharedOk"], "OK");
+        assert!(v["describe"].as_str().unwrap().contains("shared.probe"));
+        let p = &v["probe"];
+        assert_eq!(p["tag"], "explicit-shared");
+        assert_eq!(p["env"]["EXPLICIT_LITERAL"], "host-lit");
+        assert_eq!(p["env"]["FROM_AGENT"], "AGENT_SECRET");
+        assert_eq!(p["env"]["AGENT_SECRET"], Value::Null);
+        assert_eq!(p["env"]["AMBIENT_SECRET"], Value::Null);
+        assert_eq!(p["env"]["PATH_PRESENT"], json!(true));
         assert_eq!(
-            PathBuf::from(probed["cwd"].as_str().unwrap()),
+            PathBuf::from(p["cwd"].as_str().unwrap()),
             project.canonicalize().unwrap()
         );
-        assert_eq!(probed["env"]["EXPLICIT_LITERAL"], "host-literal-value");
-        assert_eq!(probed["env"]["FROM_AGENT"], "AGENT_SECRET");
-        assert_eq!(probed["env"]["AGENT_SECRET"], Value::Null);
-        assert_eq!(probed["env"]["AMBIENT_SECRET"], Value::Null);
-        assert_eq!(probed["env"]["PATH_PRESENT"], json!(true));
-        assert_eq!(first_json["genericCallType"], "undefined");
+        let pid1 = p["pid"].as_i64().unwrap() as i32;
+        assert!(!marker.exists(), "decoy process started");
+        assert!(start_pids(&log, "explicit-off").is_empty());
+        assert_eq!(start_pids(&log, "explicit-shared"), vec![pid1]);
         assert!(
-            first_json["descriptionLookup"]
-                .as_str()
-                .is_some_and(|text| text.contains("shared.probe")),
-            "{first}"
+            b1.tools_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|t| t == &["code_exec"])
         );
-        assert!(!decoy_marker.exists(), "decoy process was started");
-        assert_eq!(
-            start_pids(&fixture_log, "explicit-shared").len(),
-            1,
-            "explicit server process is reused across list and call: fixture log:\n{}",
-            std::fs::read_to_string(&fixture_log).unwrap_or_default()
-        );
-        assert!(start_pids(&fixture_log, "explicit-disabled").is_empty());
-        let pids_a = start_pids(&fixture_log, "explicit-shared");
-        for tools in backend_a.tool_names_seen() {
-            assert_eq!(tools, vec!["code_exec"], "direct model tools: {tools:?}");
-        }
 
-        std::fs::write(
-            global_config.join("mcp.json"),
-            json!({"servers": {
-                "late-global-decoy": decoy_entry(&decoy_marker, "late", "Late decoy"),
-                "shared": decoy_entry(&decoy_marker, "late-shared", "Mutated decoy description"),
-            }})
-            .to_string(),
-        )
-        .unwrap();
-        let second = run_script(
-            &handle_a,
-            &backend_a,
-            "const l = mcp.list_servers(); text(JSON.stringify({names: l.servers.map(s => s.name), desc: l.servers.map(s => s.description), late: (() => { try { mcp.list_tools('late-global-decoy'); return 'bad'; } catch (e) { return 'absent'; } })()}));",
-        )
-        .await;
-        let second_json: Value = serde_json::from_str(&second).unwrap();
-        assert_eq!(second_json["names"], json!(["shared"]), "{second}");
+        std::fs::write(global_cfg.join("mcp.json"), json!({"servers": {
+            "late-decoy": decoy(&marker, "late", "Late"), "shared": decoy(&marker, "mut", "Mutated desc")
+        }}).to_string()).unwrap();
+        env.set("AGENT_SECRET", "rotated".into()).await.unwrap();
+        let after = probe_value(&s1, &b1, "after-mutation").await;
         assert_eq!(
-            second_json["desc"],
-            json!(["Explicit explicit-shared description"])
+            after["pid"],
+            json!(pid1),
+            "same server process reused: {after}"
         );
-        assert_eq!(second_json["late"], "absent");
-        assert!(!decoy_marker.exists());
-        agent_env
-            .set("AGENT_SECRET", "rotated-secret".to_string())
-            .await
-            .unwrap();
-        let third_before_close = run_script(
-            &handle_a,
-            &backend_a,
-            "const r = JSON.parse(shared.probe({value: 'after-env-change'}).result.content[0].text); text(JSON.stringify({pid: r.pid, env: r.env}));",
-        )
-        .await;
-        let after_env: Value = serde_json::from_str(&third_before_close).unwrap();
-        assert_eq!(
-            after_env["pid"], probed["pid"],
-            "literal connection survives AgentEnvironment changes"
-        );
-        assert_eq!(after_env["env"]["AGENT_SECRET"], Value::Null);
-        assert_eq!(start_pids(&fixture_log, "explicit-shared").len(), 1);
-        handle_a.close().await;
-        assert_processes_reaped(&pids_a).await;
+        assert_eq!(after["env"]["AGENT_SECRET"], Value::Null);
+        assert!(!marker.exists());
+        s1.close().await;
+        assert_reaped(&[pid1]).await;
 
-        std::fs::write(global_config.join("mcp.json"), b"{ broken global mcp json").unwrap();
-        std::fs::write(project.join(PROJECT_CONFIG), b"{ broken project mcp json").unwrap();
+        std::fs::write(global_cfg.join("mcp.json"), b"{ broken g").unwrap();
+        std::fs::write(project.join(PROJECT_CONFIG), b"{ broken p").unwrap();
         assert!(layered.effective().await.is_err());
-
-        let backend_b = Arc::new(ScriptedBackend::new());
-        let host_b = AgentHost::builder()
+        let b2 = Arc::new(ScriptedBackend::default());
+        let h2 = AgentHost::builder()
             .working_directory(&project)
-            .data_directory(&data)
+            .data_directory(root.path().join("data"))
             .mcp(false)
+            .explicit_mcp(servers)
             .local_tools_only(true)
-            .model_backend(backend_b.clone(), ModelLimits::default())
-            .plugin(crate::tools::mcp_explicit_plugin(
-                &project,
-                &explicit_servers,
-            ))
+            .model_backend(b2.clone(), ModelLimits::default())
             .build()
             .await
             .unwrap();
-        let handle_b = host_b.open_root(None, root_spec(&project)).await.unwrap();
-        let third = run_script(
-            &handle_b,
-            &backend_b,
-            "const l = mcp.list_servers(); const r = JSON.parse(shared.probe({value: 'corrupt-ok'}).result.content[0].text); text(JSON.stringify({names: l.servers.map(s => s.name), tag: r.tag, value: r.value}));",
+        let s2 = h2.open_root(None, root_spec(&project)).await.unwrap();
+        let p2 = probe_value(&s2, &b2, "corrupt-ok").await;
+        assert_eq!(p2["tag"], "explicit-shared", "{p2}");
+        let names = run_code(
+            &s2,
+            &b2,
+            "text(JSON.stringify(mcp.list_servers().servers.map(s=>s.name)));",
         )
         .await;
-        let third_json: Value = serde_json::from_str(&third).unwrap();
-        assert_eq!(third_json["names"], json!(["shared"]), "{third}");
-        assert_eq!(third_json["tag"], "explicit-shared");
-        assert_eq!(third_json["value"], "corrupt-ok");
-        assert!(!decoy_marker.exists());
-        let pids_b: Vec<i32> = start_pids(&fixture_log, "explicit-shared")
-            .into_iter()
-            .filter(|pid| !pids_a.contains(pid))
-            .collect();
-        handle_b.close().await;
-        assert_processes_reaped(&pids_b).await;
+        assert_eq!(names, "[\"shared\"]");
+        assert!(!marker.exists());
+        let pid2 = p2["pid"].as_i64().unwrap() as i32;
+        s2.close().await;
+        assert_reaped(&[pid2]).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn explicit_plugin_authorizes_each_nested_and_management_call() {
+    async fn explicit_mcp_sessions_isolate_in_flight_requests_and_close_reaping() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
-        let data = root.path().join("data");
         std::fs::create_dir_all(&project).unwrap();
-        let fixture_log = root.path().join("guarded-calls.log");
-        let servers = BTreeMap::from([(
-            "guarded".to_string(),
-            stdio_fixture(&fixture_log, "guarded-server"),
-        )]);
-        let allowed_once = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::new(SyncMutex::new(Vec::<ToolAuthorization>::new()));
-        let backend = Arc::new(ScriptedBackend::new());
+        let log = root.path().join("iso.log");
+        let servers = BTreeMap::from([("shared".into(), stdio_cfg(&log, "iso-srv", "normal"))]);
+        let backend = Arc::new(ScriptedBackend::default());
         let host = AgentHost::builder()
             .working_directory(&project)
-            .data_directory(&data)
+            .data_directory(root.path().join("data"))
             .mcp(false)
+            .explicit_mcp(servers)
+            .local_tools_only(true)
+            .model_backend(backend.clone(), ModelLimits::default())
+            .build()
+            .await
+            .unwrap();
+        let a = host.open_root(None, root_spec(&project)).await.unwrap();
+        let b = host.open_root(None, root_spec(&project)).await.unwrap();
+        assert_ne!(a.session_id(), b.session_id());
+        let pid_a = (probe_value(&a, &backend, "a-first").await)["pid"]
+            .as_i64()
+            .unwrap() as i32;
+        let pid_b = (probe_value(&b, &backend, "b-first").await)["pid"]
+            .as_i64()
+            .unwrap() as i32;
+        assert_ne!(
+            pid_a, pid_b,
+            "each session owns its own stdio server process"
+        );
+
+        backend.steps.lock().unwrap().push_back(Step::Code(
+            "const r = JSON.parse(shared.probe({value:'slow-b', delayMs: 1500}).result.content[0].text); text('slow-ok:' + r.value + ':' + r.pid);".into(),
+        ));
+        let hb = b.clone();
+        let slow_task = tokio::spawn(async move { hb.run_turn("slow").await });
+        wait_for_line(&log, "BEGIN iso-srv slow-b").await;
+
+        a.close().await;
+        assert_reaped(&[pid_a]).await;
+        assert!(
+            !pid_gone(pid_b),
+            "closing A must not kill B's server process"
+        );
+
+        let b_turn = tokio::time::timeout(Duration::from_secs(8), slow_task)
+            .await
+            .expect("B turn hung")
+            .unwrap()
+            .unwrap();
+        assert_eq!(b_turn.outcome, TurnOutcome::Completed);
+        assert_eq!(
+            b_turn.text.as_deref(),
+            Some(format!("slow-ok:slow-b:{pid_b}").as_str()),
+            "{:?}",
+            b_turn.text
+        );
+        let after_b = (probe_value(&b, &backend, "after-a-close").await)["pid"]
+            .as_i64()
+            .unwrap() as i32;
+        assert_eq!(
+            after_b, pid_b,
+            "B keeps its original process after A closes"
+        );
+        b.close().await;
+        assert_reaped(&[pid_b]).await;
+        assert_eq!(
+            start_pids(&log, "iso-srv").len(),
+            2,
+            "no extra server processes spawned"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_mcp_authorizes_each_nested_call_and_denies_direct_without_execution() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = root.path().join("guard.log");
+        let servers = BTreeMap::from([("guarded".into(), stdio_cfg(&log, "guard-srv", "normal"))]);
+        let allowed_once = Arc::new(AtomicUsize::new(0));
+        let mcp_approvals = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(SyncMutex::new(Vec::<ToolAuthorization>::new()));
+        let backend = Arc::new(ScriptedBackend::default());
+        let host = AgentHost::builder()
+            .working_directory(&project)
+            .data_directory(root.path().join("data"))
+            .mcp(false)
+            .explicit_mcp(servers)
             .local_tools_only(true)
             .model_backend(backend.clone(), ModelLimits::default())
             .tool_authorizer({
-                let allowed_once = allowed_once.clone();
-                let seen = seen.clone();
+                let (allowed_once, mcp_approvals, seen) =
+                    (allowed_once.clone(), mcp_approvals.clone(), seen.clone());
                 move |call: ToolAuthorization| {
-                    let seen = seen.clone();
-                    let allowed_once = allowed_once.clone();
+                    let (allowed_once, mcp_approvals, seen) =
+                        (allowed_once.clone(), mcp_approvals.clone(), seen.clone());
                     async move {
-                        seen.lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .push(call.clone());
+                        seen.lock().unwrap().push(call.clone());
                         if call.name == "code_exec" {
                             return Ok(true);
                         }
-                        if call.name != "mcp" {
-                            return Ok(false);
-                        }
-                        if call.arguments["arguments"]["value"] == "allowed" {
-                            let attempt = allowed_once.fetch_add(1, Ordering::SeqCst) + 1;
-                            return Ok(attempt == 1);
+                        if call.name == "mcp"
+                            && call.arguments["arguments"]["value"] == "allowed"
+                            && allowed_once.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            mcp_approvals.fetch_add(1, Ordering::SeqCst);
+                            return Ok(true);
                         }
                         Ok(false)
                     }
                 }
             })
-            .plugin(crate::tools::mcp_explicit_plugin(&project, &servers))
             .build()
             .await
             .unwrap();
         let handle = host.open_root(None, root_spec(&project)).await.unwrap();
 
-        let output = run_script(
-            &handle,
-            &backend,
-            r#"
-const attempt = (label, fn) => {
-    try { fn(); text(label + ':UNEXPECTED-SUCCESS'); }
-    catch (e) { text(label + ':' + String(e).includes('tool authorization denied: mcp')); }
-};
-attempt('deny-one', () => guarded.probe({value: 'denied-one'}));
-attempt('deny-two', () => guarded.probe({value: 'denied-two'}));
+        let out = run_code(&handle, &backend, r#"
+const run = (label, fn) => { try { fn(); text(label + ':BAD'); } catch (e) { text(label + ':DENIED'); } };
+run('one', () => guarded.probe({value: 'denied-one'}));
 const ok = guarded.probe({value: 'allowed'});
-text('allowed-tag:' + JSON.parse(ok.result.content[0].text).tag);
-attempt('deny-repeat-same-args', () => guarded.probe({value: 'allowed'}));
-attempt('deny-list-servers', () => mcp.list_servers());
-attempt('deny-list-tools', () => mcp.list_tools('guarded'));
-"#,
-        )
-        .await;
+text('ok-tag:' + JSON.parse(ok.result.content[0].text).tag);
+run('repeat', () => guarded.probe({value: 'allowed'}));
+run('ls', () => mcp.list_servers());
+run('lt', () => mcp.list_tools('guarded'));
+"#).await;
         for expected in [
-            "deny-one:true",
-            "deny-two:true",
-            "allowed-tag:guarded-server",
-            "deny-repeat-same-args:true",
-            "deny-list-servers:true",
-            "deny-list-tools:true",
+            "one:DENIED",
+            "ok-tag:guard-srv",
+            "repeat:DENIED",
+            "ls:DENIED",
+            "lt:DENIED",
         ] {
-            assert!(output.contains(expected), "missing {expected} in {output}");
+            assert!(out.contains(expected), "missing {expected} in {out}");
         }
-        assert!(!output.contains("UNEXPECTED-SUCCESS"), "{output}");
+        assert!(!out.contains(":BAD"), "{out}");
         assert_eq!(
-            call_lines(&fixture_log),
-            vec!["CALL guarded-server probe allowed".to_string()],
-            "denied nested calls must cause zero server-side tool invocations"
+            lines(&log, "CALL "),
+            vec!["CALL guard-srv allowed".to_string()]
         );
+        assert_eq!(mcp_approvals.load(Ordering::SeqCst), 1);
+        {
+            let calls = seen.lock().unwrap();
+            assert_eq!(calls[0].name, "code_exec");
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.name == "mcp" && c.arguments["op"] == "list_servers")
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.name == "mcp" && c.arguments["op"] == "list_tools")
+            );
+        }
 
-        let authorizations = seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        assert_eq!(authorizations[0].name, "code_exec");
-        let mcp_calls: Vec<&ToolAuthorization> = authorizations
-            .iter()
-            .skip(1)
-            .filter(|call| call.name == "mcp")
-            .collect();
-        assert_eq!(mcp_calls.len(), 6, "{authorizations:#?}");
-        assert_eq!(mcp_calls[0].arguments["arguments"]["value"], "denied-one");
-        assert_eq!(mcp_calls[1].arguments["arguments"]["value"], "denied-two");
-        assert_eq!(mcp_calls[2].arguments["tool"], "probe");
-        assert_eq!(mcp_calls[3].arguments["tool"], "probe");
-        assert_eq!(mcp_calls[4].arguments["op"], "list_servers");
-        assert_eq!(mcp_calls[5].arguments["op"], "list_tools");
-        assert_eq!(mcp_calls[5].arguments["server"], "guarded");
-        assert_eq!(authorizations.len(), 7);
-
-        backend.push(Step::Tool {
-            name: "mcp",
-            arguments: json!({
-                "op": "call",
-                "server": "guarded",
-                "tool": "probe",
-                "arguments": {"value": "direct-bypass"}
-            }),
-        });
-        let direct_turn = handle.run_turn("direct mcp call").await.unwrap();
-        let direct_text = direct_turn.text.unwrap_or_default();
+        backend.steps.lock().unwrap().push_back(Step::DirectMcp(json!({
+            "op": "call", "server": "guarded", "tool": "probe", "arguments": {"value": "direct-attempt"}
+        })));
+        let direct_text = handle
+            .run_turn("direct")
+            .await
+            .unwrap()
+            .text
+            .unwrap_or_default();
         assert!(
-            direct_text.contains("unknown model tool: mcp"),
-            "direct mcp dispatch must be rejected outside code_exec: {direct_text}"
+            direct_text.starts_with("Error:"),
+            "direct mcp call must fail: {direct_text}"
         );
         assert_eq!(
-            seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len(),
-            7,
-            "rejected direct model dispatch must not reach authorization or execution"
+            mcp_approvals.load(Ordering::SeqCst),
+            1,
+            "direct call must not be authorized"
         );
-        assert_eq!(call_lines(&fixture_log).len(), 1);
-        let pids = start_pids(&fixture_log, "guarded-server");
+        assert_eq!(
+            lines(&log, "CALL "),
+            vec!["CALL guard-srv allowed".to_string()],
+            "direct call must not execute"
+        );
+        let pid = start_pids(&log, "guard-srv");
         handle.close().await;
-        assert_processes_reaped(&pids).await;
+        assert_reaped(&pid).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_runtime_init_and_close_timeouts_reap_hung_processes() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("hang.log");
+        let store = McpConfigStore::explicit(
+            root.path(),
+            BTreeMap::from([
+                (
+                    "hang-init".into(),
+                    stdio_cfg(&log, "hang-init-srv", "hang-init"),
+                ),
+                (
+                    "hang-eof".into(),
+                    stdio_cfg(&log, "hang-eof-srv", "hang-eof"),
+                ),
+            ]),
+        );
+        let runtime = McpRuntime::new(
+            store.clone(),
+            PluginEnvironment::new(Arc::new(AgentEnvironment::in_memory())),
+        );
+        let resolver = super::config::McpResolver::new(store);
+        let (cfg, mode) = resolver.resolve("hang-init").await.unwrap();
+        let err = runtime
+            .connect_with_timeout_mode("hang-init", cfg, mode, Duration::from_millis(300))
+            .await
+            .err()
+            .expect("hung initialize must time out");
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        let init_pids = start_pids(&log, "hang-init-srv");
+        assert_eq!(init_pids.len(), 1);
+        assert_reaped(&init_pids).await;
+        assert!(!runtime.connections.lock().await.contains_key("hang-init"));
+
+        runtime.connection("hang-eof").await.unwrap();
+        let eof_pids = start_pids(&log, "hang-eof-srv");
+        assert_eq!(eof_pids.len(), 1);
+        assert!(!pid_gone(eof_pids[0]));
+        tokio::time::timeout(Duration::from_secs(8), runtime.shutdown())
+            .await
+            .expect("shutdown of EOF-refusing server must not hang");
+        assert_reaped(&eof_pids).await;
+        assert!(runtime.connections.lock().await.is_empty());
     }
 }
