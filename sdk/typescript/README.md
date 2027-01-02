@@ -19,12 +19,13 @@ Windows storage inherits ACLs; read the
 ## Streaming agent v3 (`startAgentTurn`, `openAgentSession`)
 
 Streaming agent v3 talks to the `uat_v3_*` C ABI (`uat.h` / `ABI.md` "Streaming
-agent v3"). It supports built-in workspace tools (`read`, `write`, `edit`,
-`bash`, `grep`, `apply_patch`) with **per-call host approval**, live persisted
-and transient session updates, inline text + base64 image input, strict resume
-of persistent roots, input-ID cancellation and bounded close. MCP and script
-execution (`code_exec`) are not enabled on v3. Runnable examples live in
-[`examples/`](examples) (`one-shot.mjs`, `session.mjs`, `image-input.mjs`).
+agent v3" and "Host tools"). It supports built-in workspace tools (`read`, `write`,
+`edit`, `bash`, `grep`, `apply_patch`) plus host-declared custom tools
+(`customTools` with async `execute` handlers), **per-call host approval**, live
+persisted and transient session updates, inline text + base64 image input, strict
+resume of persistent roots, input-ID cancellation and bounded close. MCP and
+script execution (`code_exec`) are not enabled on v3. Runnable examples live in
+[`examples/`](examples) (`one-shot.mjs`, `session.mjs`, `image-input.mjs`, `ask-user.mjs`).
 
 ### One-shot call
 
@@ -85,7 +86,8 @@ result status is `'close_failed'`.
 | --- | --- |
 | `model`, `endpoint`, `key`, `cwd`, `data` | Required non-empty strings; `cwd` and `data` absolute. |
 | `resume` | Omit or `null` for a fresh persistent root. Exact idle v3 ID to resume; `'latest'` is rejected. |
-| `tools` | Own-property array of distinct names from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch`. Default `[]`. Inherited `tools` is ignored. Ordered selection is frozen on the session. |
+| `tools` | Own-property array of distinct names from built-ins (`read`, `write`, `edit`, `bash`, `grep`, `apply_patch`) or declared `customTools` names. Default `[]`. Inherited `tools` is ignored. Ordered selection is frozen on the session. |
+| `customTools` | Own-property array of `CustomToolDefinition` (`name`, `description`, `parameters`, `execute`). Default `[]`. Declaration alone never enables a tool; list its name in `tools` too. Frozen on session and required identically on resume. |
 | `systemPrompt` | `{ mode: 'inherit' }` (default), `{ mode: 'append', content }` or `{ mode: 'replace', content }`. Frozen on session. |
 | `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai`. |
 | `provider`, `thinking` | `provider` default `'custom'`; `thinking` in `off` (default), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
@@ -97,7 +99,8 @@ result status is `'close_failed'`.
 
 Strict `resume` requires an existing unarchived v3 root with the **same**
 `cwd`, `endpoint`, `model`, provider/model settings, `systemPrompt`, **ordered**
-`tools`, `api`, `contextWindow` and `imageInput`, a clean idle tail (same
+`tools`, `customTools` declarations (object key order ignored, array order and
+descriptions/schemas exact), `api`, `contextWindow` and `imageInput`, a clean idle tail (same
 clean-boundary rules as v2), no pending inputs and no other live worker owning
 `data`. Mismatches and non-clean tails reject with `SessionOpenError('failed')`;
 `resume: ''` or relative `data`/`cwd` reject with `SessionOpenError('invalid')`.
@@ -129,12 +132,97 @@ length-delimited UTF-8 and may contain NUL.
   - `{ update: 'gap', after }`
 - `{ type: 'approval', inputId, request: { inputId, name, arguments } }` —
   observability only; emitted whether or not an approver is configured.
+- `{ type: 'callback', inputId, name, arguments }` — observability for a host tool
+  callback; executing the handler never depends on consuming this event.
 - `{ type: 'final', inputId, result }` — terminal outcome of that input.
 
 Persisted `assistant_text` text replaces provisional `transient` deltas. When a
 `gap` marker arrives, discard provisional progress since sequence `after`: the
 worker replays persisted events in sequence before delivering another approval
-or the final result. Replay and updates never grant tool permission.
+or the final result, **or** (under local queue saturation) excess UPDATE frames
+were coalesced. Replay and updates never grant tool permission.
+
+### Bounded queues and parameter isolation
+
+- **Approvals, callbacks and final results are never dropped**, and **cancel and
+  `close()` never wait for queues to drain**. The native reader thread keeps
+  draining `uat_v3_next` without blocking on JS.
+- In C++ before TSFN handoff, unprocessed `UPDATE` items are bounded to at most
+  **256 items** and **8 MiB** total payload bytes; excess `UPDATE`s coalesce into a
+  single backpressure `gap` notification (`after` = last delivered persisted
+  sequence). On the JS side, `stream()` keeps a bounded local queue (at most 256
+  buffered updates / 8 MiB plus at most one pending coalesced `gap` marker, and
+  all `approval`/`callback`/`final` events). `update` payloads and approval
+  views delivered to JS are deeply frozen.
+- **Parameter isolation (anti-tampering):** `approve`, `onEvent` observers (both
+  session and per-run) and `stream()` consumers each receive **separate deep
+  copies** of `arguments` (nested objects/arrays included), and approval/observer
+  views are **deeply frozen**. Mutating an observer's view cannot change what
+  `approve` sees or what the worker executes. Host `execute` receives its **own
+  separate deep copy** of callback `arguments`, so local mutations inside a
+  handler never affect `approve` or observers. Malformed `APPROVAL` frames are
+  **denied (`allow=0`) immediately without calling `approve`**; malformed or
+  unregistered `CALLBACK` frames never invoke `execute` and receive a fixed safe
+  `ok:false` response.
+
+### Host tools (`customTools`)
+
+Register async functions alongside JSON Schema declarations with
+`defineCustomTool` or plain object literals:
+
+```ts
+import { defineCustomTool, startAgentTurn } from '@4fu/uat-sdk';
+
+const lookupTicket = defineCustomTool<{ id: number }>({
+  name: 'lookup_ticket',
+  description: 'Look up a ticket by ID',
+  parameters: {
+    type: 'object',
+    properties: { id: { type: 'integer' } },
+    required: ['id'],
+    additionalProperties: false,
+  },
+  execute: async (args, context) => {
+    const res = await fetch(`https://tickets.internal/${args.id}`, { signal: context.signal });
+    if (!res.ok) return { ok: false, message: `Ticket lookup failed (${res.status})` };
+    return { ok: true, content: await res.text() };
+  },
+});
+```
+
+- **Names and schemas:** ASCII letters, digits and underscores only; no
+  duplicates, built-in collisions or `context_`/`session_`/`write_binary`/
+  `code_exec`/`mcp` names (structural violations throw `TypeError`). Descriptions
+  must be nonblank. `parameters` must be an object JSON Schema using local `#`
+  fragment references only (`additionalProperties: false` recommended/required
+  by ABI); external `$ref`s or invalid schemas fail open with
+  `SessionOpenError('failed')` without fetching URLs or opening referenced files.
+  Malformed declaration types throw `TypeError`.
+- **Execution order:** only a `CALLBACK` (`kind = 3`) frame invokes `execute`.
+  Updates, model text, replay and `APPROVAL` frames never invoke it. Selected
+  custom tools still emit `APPROVAL` first (`approve` must return literal `true`),
+  and the worker validates `arguments` against the JSON Schema before sending
+  `CALLBACK`: denied calls and schema-invalid arguments return a failed tool
+  result to the model **without** invoking `execute`. Requests are serial.
+- **Results:** return `{ ok: true, content: string, images?: [{ mimeType, data }] }`
+  or `{ ok: false, message: string }` (`data` may be base64 string or `Uint8Array`;
+  `mimeType` must be `image/png`, `image/jpeg`, `image/gif` or `image/webp`).
+  Business errors (`ok: false`, nonblank `message`) reach the model as failed tool
+  results and the turn continues. Images require session `imageInput: true`.
+  Unknown extra fields (such as `stop_turn`) are **never forwarded**; malformed
+  return values, invalid/oversized images or >4 MiB responses are converted to
+  valid generic failure responses locally so `uat_v3_respond` never rejects the
+  payload and leaves the worker hanging.
+- **Errors and cancellation:** if `execute` throws synchronously or rejects, the
+  model receives only the fixed generic message `Host tool execution failed`
+  (`ok:false`) — exception messages, stacks or non-Error thrown values **never
+  leak to the model** and the turn continues. `context.signal` aborts when the
+  input is cancelled (including via `AbortSignal` or `submission.cancel()`),
+  completes or closes; pass it to `fetch`/timers to cancel host-side work.
+  Late handler resolutions/rejections after cancel, completion or close never
+  call `uat_v3_respond` (tokens also expire natively). Cancellation does not undo
+  external effects already performed by host code. See `examples/ask-user.mjs`
+  for an `ask_user` human-question tool with `readline`.
 
 ### Async tool approval (fail closed)
 
@@ -154,9 +242,14 @@ model receives `Error: unknown model tool: ...` and the turn continues). Denied
 selected tools produce an `Error:` tool result and the turn continues.
 
 Tokens are 32-byte single-use secrets kept in native memory, never exposed on
-public `ToolApprovalRequest` objects. Cancellation, turn completion, `close()`
-or session reopen invalidates outstanding tokens: pending `approve` promises are
-marked void locally and **late resolutions never call `uat_v3_decide`**.
+public `ToolApprovalRequest` objects. Approval tokens only answer `APPROVAL`
+(`uat_v3_decide`); `CALLBACK` tokens only answer host results (`uat_v3_respond`) —
+cross-kind or stale tokens return `INVALID` natively without consuming the
+pending request. Cancellation, turn completion, `close()` or session reopen
+invalidates outstanding tokens: pending `approve` and host `execute` continuations
+are marked void locally and **late results never call `uat_v3_decide` or
+`uat_v3_respond`**. `request` and nested `arguments` passed to `approve` are
+deeply frozen and isolated from observer copies.
 Tool execution is not sandboxed: commands and file tools can reach anything the
 worker can access, including outside `cwd`. Inspect `name` and `arguments`
 carefully, isolate the worker, treat event/tool/error payloads as sensitive and
@@ -217,17 +310,21 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../uat-ffi/target}" npm test
 ```
 
 In addition to the unchanged v1/v2 suites and `test:fault`, `test/*.mjs` runs
-`agent-v3.mjs`, `agent-approval.mjs`, `agent-lifecycle.mjs`, `agent-protocol-shim.mjs`
-(Linux LD_PRELOAD test-only shim verifying non-blocking native reader, exact
-`uat_v3_free` pairing, gap/replay ordering, exclusive close ordering and buffer
-frees) and `agent-fixture.mjs` (shared RunSpec acceptance via `test/adapter/agent-adapter.mjs`,
-kept in a subdirectory so `test/*.mjs` does not execute it directly).
-`agent-fixture.mjs` locates the Python fixture via `UAT_AGENT_FIXTURE_DIR`,
-`sdk/tests/agent/run_fixture.py` in the checkout, or `git archive` of fixture
-commit `892141395d7f7d5f4ef78ac991588dcd551916de` into a temporary directory, and
-runs both `--search bash` and `--search both` (real fix, unseen checks and write
-refusal). Host tools on v3 are a separate contract and are not enabled in v3's
-default tool selection.
+`agent-v3.mjs`, `agent-approval.mjs`, `agent-lifecycle.mjs`, `agent-isolation.mjs`
+(tamper regression, deep isolation, malformed frames, 4,000-frame flood stress),
+`agent-host-tools.mjs` (production host tool execution, ticket query, refusal,
+errors/images, `ask_user`, resume and AbortSignal fetch cancellation),
+`agent-protocol-shim.mjs` (Linux LD_PRELOAD test-only shim verifying non-blocking
+native reader, exact `uat_v3_free` pairing, gap/replay ordering, exclusive close
+ordering and buffer frees) and `agent-fixture.mjs` (shared RunSpec acceptance via
+`test/adapter/agent-adapter.mjs`, kept in a subdirectory so `test/*.mjs` does not
+execute it directly). On a standalone branch without `sdk/tests/agent`, run with
+`UAT_AGENT_FIXTURE_DIR=/path/to/fixture-dir npm test`.
+`agent-fixture.mjs` locates the Python fixture via `UAT_AGENT_FIXTURE_DIR` (a
+directory containing `run_fixture.py`/`fixture.py`, e.g. extracted to `/tmp` on a
+standalone branch) or `sdk/tests/agent` in the checkout; if neither is present it
+fails explicitly (no silent skip). It runs both `--search bash` and `--search both`
+(real fix, unseen checks and write refusal).
 
 ## Linux developer checks
 
