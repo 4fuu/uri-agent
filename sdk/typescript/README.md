@@ -492,12 +492,13 @@ single-task mode (passing `mode` on a default session throws `TypeError`).
 
 > **Native build requirement:** the Node binding links `uat_v3_next_ex`,
 > `uat_v3_command` and `uat_v3_shutdown` directly (native client revision
-> `264b5510`+). The bundled `uat-worker` at that revision **still rejects
-> `queue: true` at open** until its task ledger ships (`SessionOpenError` with
-> `status: 'failed'`, worker reaped, no model request sent). Default (non-queue)
-> sessions work normally. Queue behavior below is verified against the real
-> native `264b551` client driven by a deterministic socket-protocol worker and
-> an `LD_PRELOAD` C protocol shim.
+> `264b5510`+), and `queue: true` runs against the durable task ledger in the
+> bundled `uat-worker` from native revision `59851f0b`+ (earlier workers reject
+> `queue: true` at open with `SessionOpenError('failed')` and clean teardown).
+> Default (non-queue) sessions work normally. Queue behavior below is verified
+> end-to-end against the bundled `59851f0` `uat-worker` with a loopback HTTP model
+> provider, against the real native client driven by a deterministic
+> socket-protocol mock worker, and under an `LD_PRELOAD` C protocol shim.
 
 ```js
 import { openAgentSession } from '@4fu/uat-sdk';
@@ -653,6 +654,40 @@ See `examples/queue.mjs` for a complete runnable example.
     tasks stay `'cancelled'`), close and reopen normally (`queue: true`, no
     `reconcileOnly`) before submitting again.
   - Reopening never runs pending tasks and never auto-resubmits previous work.
+  - Normal `queue: true` `resume` (native `TaskOpenPolicy::Clean`) requires a clean
+    ledger tail and **no** `queued`/`running`/`absorbed` task rows. Resuming an
+    unreconciled unclean session (e.g. after worker `SIGKILL`) rejects with
+    `SessionOpenError('failed')`; run `reconcileOnly` + `reconcile()` + clean close
+    first, then reopen normally with `queue: true` (pass `queue: true` on resume so
+    the `"uat-ffi/3/queue"` binding matches). Verified reopen emits no replayed
+    `accepted`/`final` events, makes zero model HTTP requests for old tasks, returns
+    prior terminal records from `getTask`/`waitTask`/`listTasks`, and only executes
+    newly submitted inputs.
+- **Real worker ledger outcomes (verified against bundled `uat-worker` `59851f0`):**
+  - Tasks admitted on one queue handle run serially; `queued` tasks stay `'queued'`
+    until claimed, and per-task sequence bounds are contiguous across clean tasks.
+  - **Targeted cancellation continues the queue:** cancelling a running task or a
+    queued task by `op_id` or `input_id` lets the next queued task run. A queued task
+    cancelled before it was claimed finishes `state: 'cancelled'` (`status: 'cancelled'`,
+    `FINAL.status` 3) with `start_sequence`/`end_sequence` `null` and no task events.
+    Pre-admission cancel during `before_input` yields `{ inputId: null, absorbedBy: null }`
+    on `cancelTask` and `status: 'cancelled'` with `inputId: null` from `result`, with
+    no ledger row written and any late `beforeInput` allow ignored.
+  - **A failed turn stops queued work:** when a turn fails (hook rejection 9, invalid
+    output 6, budget exceeded 8, model error, etc.), tasks already queued behind it
+    finish with `FINAL.status = 2` and ledger `state: 'unexecuted'`. JS maps these to
+    **`status: 'unexecuted'`** (never `'failed'`), with `start_sequence`/`end_sequence`
+    `null`, `absorbed_by` `null`, no `budget` or `text` property, and a `reason`
+    pointing at the failed `input_id`; they run neither hooks nor model requests.
+    Once the failed task settles, a fresh `submit` on the same session is independent
+    and runs normally, and a clean `resume` reopens without re-running either failed
+    or `unexecuted` tasks.
+  - Command error codes from the real worker: `getTask`/`waitTask` on missing in-range
+    IDs resolve `null`; IDs outside SQLite's signed 64-bit integer range or oversized
+    ledger payloads produce `RESULT.status = FAILED` (2) -> `AgentCommandError`
+    (`code: 'failed'`, `statusCode: 2`); native C schema checks (`limit` outside 1..100,
+    non-string or leading-zero IDs, `cancel` on a reconciliation handle, `reconcile` on
+    a normal handle) return `INVALID` (1) synchronously (`code: 'invalid'`).
 - **Shutdown, close, faults and backpressure:**
   - `s.shutdown()` is synchronous and idempotent: calls `uat_v3_shutdown` once (may
     overlap `next_ex`), stops admission (`submit` afterwards returns
@@ -704,8 +739,14 @@ ordering and buffer frees), `agent-queue.mjs` (task queue against the real nativ
 concurrent `op_id` routing with `input_id=0` hooks, >2^53 durable IDs, cancel before
 unread `ACCEPTED`, cancel of unadmitted tasks without spill, `RESULT` while `wait`
 pending, `state`-first `interrupted`/`unexecuted` mapping, `steer` absorb, `reconcileOnly`
-reconcile after simulated unclean crash, and bundled worker rejection of `queue:true`
-plus queue C++ invariants under `test/agent-queue-shim.mjs` / `test/lib/queue_shim.c` for
+reconcile after simulated unclean crash with a mock socket worker), and
+`agent-queue-real-worker.mjs` (queue against the bundled native `uat-worker` durable
+task ledger at `59851f0` with a loopback HTTP model provider: serial queueing and
+sequence bounds, `steer` absorb with shared answer/budget and steer-cancel preserving
+main task, targeted cancel continuing the queue and pre-admission cancel, failure-stop
+leaving skipped tasks `'unexecuted'`, `SIGKILL` of worker with `'unknown'` outcomes and
+clean zombie reaping, unclean resume rejection, `reconcileOnly` + `reconcile()` state
+transitions, and clean reopen without replay), plus queue C++ invariants under `test/agent-queue-shim.mjs` / `test/lib/queue_shim.c` for
 op/input/command IDs above 2^53 up to near `uint64_t` max, FFI `UNKNOWN` poisoning,
 idle-reader wake on `close()`, slow-consumer flood non-drop and `close()` inside a
 callback), and `agent-fixture.mjs` (shared RunSpec acceptance via

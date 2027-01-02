@@ -3,28 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { SessionOpenError } from '@4fu/uat-sdk';
 import { runNativeQueueChild } from './lib/queue-native-runner.mjs';
-import { makeFixture, workerChildren } from './lib/v3-fixture.mjs';
 
 const skip = process.platform !== 'linux';
-
-test('bundled native worker at 264b551 rejects queue:true cleanly (SessionOpenError failed) and reaps worker without hanging', { skip }, async t => {
-  const f = await makeFixture(t, () => {});
-  const beforeWorkers = workerChildren().length;
-  await assert.rejects(
-    openAgentSessionWithQueue(f.base),
-    err => err instanceof SessionOpenError && err.status === 'failed',
-  );
-  await new Promise(r => setTimeout(r, 50));
-  assert.equal(workerChildren().length, beforeWorkers, 'rejected queue open leaked a worker process');
-  assert.equal(f.requests.length, 0, 'rejected queue open made zero model requests');
-});
-
-async function openAgentSessionWithQueue(base) {
-  const { openAgentSession } = await import('@4fu/uat-sdk');
-  return openAgentSession({ ...base, queue: true });
-}
 
 test('queue validation rejects bad queue/reconcileOnly/mode options before opening', { skip }, async () => {
   await runNativeQueueChild('concurrent-routing', `
