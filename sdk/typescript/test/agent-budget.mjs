@@ -260,3 +260,41 @@ test('slow-reader stress: budget report and FINAL.status 8 are preserved through
   assert.equal(stats.allocs, 3001, '3000 updates + 1 budget report UPDATE buffer; FINAL 8 has no bytes');
   assert.equal(stats.frees, 3001);
 });
+
+test('nested {update:"budget"} payloads do not bypass coalescing while real budget reports (any key order) survive flood', { skip: process.platform !== 'linux' }, async () => {
+  const { stdout, stats } = await runShimChild('budget-lookalike-flood', `
+    let nonBudgetUpdates = 0;
+    let gapEvents = 0;
+    const budgets = [];
+    let blocked = false;
+    const s = await openAgentSession({
+      ...base,
+      onEvent: ev => {
+        if (ev.type !== 'update') return;
+        if (!blocked) {
+          blocked = true;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+        }
+        if (ev.update.update === 'budget') budgets.push(ev.update);
+        else if (ev.update.update === 'gap') gapEvents++;
+        else nonBudgetUpdates++;
+      },
+    });
+    const r = await s.run('nested lookalike flood');
+    assert.equal(r.status, 'budget_exceeded');
+    assert.ok(r.budget, 'budget report attached to result');
+    assert.equal(r.budget.exceeded, 'model_calls');
+    assert.equal(r.budget.usage.model_calls, 1);
+    assert.equal(r.budget.usage.total_tokens, 15);
+    assert.equal(budgets.length, 2, 'both real top-level budget reports delivered, never coalesced');
+    assert.equal(budgets[0].exceeded, null);
+    assert.equal(budgets[1].exceeded, 'model_calls');
+    assert.deepEqual(await s.close(), { status: 'closed' });
+    process.stdout.write(JSON.stringify({ nonBudgetUpdates, gapEvents }));
+  `);
+  const summary = JSON.parse(stdout);
+  assert.ok(summary.nonBudgetUpdates < 2400, `nested update:budget lookalikes must be coalesced, got ${summary.nonBudgetUpdates}`);
+  assert.ok(summary.gapEvents >= 1, `coalescing must emit gap markers, got ${summary.gapEvents}`);
+  assert.equal(stats.allocs, 2402, '2402 UPDATE buffers allocated, FINAL 8 has no bytes');
+  assert.equal(stats.frees, 2402);
+});

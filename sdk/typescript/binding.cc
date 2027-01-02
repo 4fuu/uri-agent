@@ -804,10 +804,147 @@ const char* V3SubmitStatusName(int32_t status) {
     }
 }
 
-bool IsBudgetReportBytes(const uint8_t* bytes, size_t len) {
+struct JsonScan {
+    const char* p;
+    size_t len;
+    size_t i;
+
+    void skipWs() noexcept {
+        while (i < len) {
+            char c = p[i];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++i;
+            else break;
+        }
+    }
+
+    bool parseString() noexcept {
+        if (i >= len || p[i] != '"') return false;
+        ++i;
+        while (i < len) {
+            unsigned char c = static_cast<unsigned char>(p[i]);
+            if (c == '"') { ++i; return true; }
+            if (c < 0x20) return false;
+            if (c == '\\') {
+                ++i;
+                if (i >= len) return false;
+                char esc = p[i];
+                if (esc == 'u') {
+                    if (i + 4 >= len) return false;
+                    for (size_t k = 1; k <= 4; ++k) {
+                        char h = p[i + k];
+                        bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                        if (!hex) return false;
+                    }
+                    i += 5;
+                } else if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+                           esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') {
+                    ++i;
+                } else {
+                    return false;
+                }
+            } else {
+                ++i;
+            }
+        }
+        return false;
+    }
+
+    bool skipValue(unsigned depth = 0) noexcept {
+        if (depth > 64) return false;
+        skipWs();
+        if (i >= len) return false;
+        char c = p[i];
+        if (c == '"') return parseString();
+        if (c == '{') {
+            ++i;
+            skipWs();
+            if (i < len && p[i] == '}') { ++i; return true; }
+            for (;;) {
+                skipWs();
+                if (!parseString()) return false;
+                skipWs();
+                if (i >= len || p[i] != ':') return false;
+                ++i;
+                if (!skipValue(depth + 1)) return false;
+                skipWs();
+                if (i >= len) return false;
+                if (p[i] == ',') { ++i; continue; }
+                if (p[i] == '}') { ++i; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++i;
+            skipWs();
+            if (i < len && p[i] == ']') { ++i; return true; }
+            for (;;) {
+                if (!skipValue(depth + 1)) return false;
+                skipWs();
+                if (i >= len) return false;
+                if (p[i] == ',') { ++i; continue; }
+                if (p[i] == ']') { ++i; return true; }
+                return false;
+            }
+        }
+        size_t start = i;
+        while (i < len && p[i] != ',' && p[i] != '}' && p[i] != ']' &&
+               p[i] != ' ' && p[i] != '\t' && p[i] != '\n' && p[i] != '\r') {
+            ++i;
+        }
+        return i > start;
+    }
+};
+
+bool IsBudgetReportBytes(const uint8_t* bytes, size_t len) noexcept {
     if (bytes == nullptr || len == 0) return false;
-    // Worker emits compact serde_json with "update":"budget"; budgets never drop reports.
-    return std::string_view(reinterpret_cast<const char*>(bytes), len).find("\"update\":\"budget\"") != std::string_view::npos;
+    JsonScan scan{reinterpret_cast<const char*>(bytes), len, 0};
+    scan.skipWs();
+    if (scan.i >= scan.len || scan.p[scan.i] != '{') return false;
+    ++scan.i;
+    scan.skipWs();
+    if (scan.i < scan.len && scan.p[scan.i] == '}') return false;
+
+    bool sawUpdate = false;
+    bool isBudget = false;
+    for (;;) {
+        scan.skipWs();
+        size_t keyStart = scan.i;
+        if (!scan.parseString()) return false;
+        size_t keyLen = scan.i - keyStart - 2;
+        bool isUpdateKey = keyLen == 6 && std::memcmp(scan.p + keyStart + 1, "update", 6) == 0;
+        scan.skipWs();
+        if (scan.i >= scan.len || scan.p[scan.i] != ':') return false;
+        ++scan.i;
+        scan.skipWs();
+        if (isUpdateKey) {
+            if (sawUpdate) return false;
+            sawUpdate = true;
+            if (scan.i + 8 <= scan.len && std::memcmp(scan.p + scan.i, "\"budget\"", 8) == 0) {
+                size_t save = scan.i;
+                scan.i += 8;
+                scan.skipWs();
+                if (scan.i < scan.len && (scan.p[scan.i] == ',' || scan.p[scan.i] == '}')) {
+                    isBudget = true;
+                } else {
+                    scan.i = save;
+                    if (!scan.skipValue()) return false;
+                }
+            } else if (!scan.skipValue()) {
+                return false;
+            }
+        } else if (!scan.skipValue()) {
+            return false;
+        }
+        scan.skipWs();
+        if (scan.i >= scan.len) return false;
+        if (scan.p[scan.i] == ',') { ++scan.i; continue; }
+        if (scan.p[scan.i] == '}') {
+            ++scan.i;
+            scan.skipWs();
+            return isBudget && scan.i == scan.len;
+        }
+        return false;
+    }
 }
 
 V3StreamItem* MakeV3FrameItem(std::shared_ptr<V3Core>& core, const uat_v3_frame& frame) noexcept {

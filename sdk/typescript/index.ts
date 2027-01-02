@@ -838,8 +838,13 @@ function serializeAgentOptions(options: AgentSessionOptions, customPlan: CustomT
     json.image_input = options.imageInput;
   }
   if (options.hooks !== undefined) {
-    if (options.hooks === null || typeof options.hooks !== 'object' || Array.isArray(options.hooks)) {
-      throw new TypeError('Expected hooks options object');
+    if (!isPlainRecord(options.hooks)) {
+      throw new TypeError('hooks must be a plain options object');
+    }
+    for (const key of Object.getOwnPropertyNames(options.hooks)) {
+      if (key !== 'beforeInput' && key !== 'beforeModel' && key !== 'timeoutMs') {
+        throw new TypeError(`Unknown hooks option: ${key}`);
+      }
     }
     const hooksOpt = options.hooks as LifecycleHooksOptions;
     const beforeInput = hooksOpt.beforeInput;

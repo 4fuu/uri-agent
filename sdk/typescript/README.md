@@ -147,11 +147,12 @@ were coalesced. Replay and updates never grant tool permission.
 
 ### Bounded queues and parameter isolation
 
-- **Approvals, callbacks and final results are never dropped**, and **cancel and
-  `close()` never wait for queues to drain**. The native reader thread keeps
-  draining `uat_v3_next` without blocking on JS.
-- In C++ before TSFN handoff, unprocessed `UPDATE` items are bounded to at most
-  **256 items** and **8 MiB** total payload bytes; excess `UPDATE`s coalesce into a
+- **Approvals, callbacks, budget reports and final results are never dropped**, and
+  **cancel and `close()` never wait for queues to drain**. The native reader thread
+  keeps draining `uat_v3_next` without blocking on JS.
+- In C++ before TSFN handoff, unprocessed `UPDATE` items (excluding top-level budget
+  reports — see below) are bounded to at most **256 items** and **8 MiB** total
+  payload bytes; excess `UPDATE`s coalesce into a
   single backpressure `gap` notification (`after` = last delivered persisted
   sequence). On the JS side, `stream()` keeps a bounded local queue (at most 256
   buffered updates / 8 MiB plus at most one pending coalesced `gap` marker, and
@@ -281,6 +282,11 @@ if (result.budget) {
   `unreported_calls` or `unpriced_reports` is nonzero. `exceeded` is `null` unless a
   limit stopped the turn (`'model_calls'`, `'tokens'`, `'cost'` or `'unknown_price'`).
   Reports are non-persistent (never stored in `events` SQLite table).
+  Only an UPDATE whose **top-level** JSON `"update"` member is the string `"budget"`
+  is treated as a budget report (checked with a bounded structural JSON scanner, not
+  a substring search); a nested `{"update":"budget"}` inside tool `arguments` or other
+  event fields remains an ordinary coalescible update, while real budget reports are
+  never coalesced regardless of key order or whitespace.
 - **Independent terminal status 8:** budget-stopped turns produce
   `result.status === 'budget_exceeded'` (`FINAL.status = 8`, `UAT_V3_BUDGET_EXCEEDED`),
   even when `outputSchema` was requested (no `value` in that case). `8` is only a
@@ -309,6 +315,15 @@ const session = await openAgentSession({
   explicitly on every open that needs gates. Only configured switches are enabled in
   native `hooks` JSON (`before_input`, `before_model`, `timeout_ms`); `timeoutMs`
   outside integer 1..600000 or non-function callbacks throw `TypeError`.
+- **Strict shape and key check before any session is opened:** `hooks` must be a
+  plain object (prototype `Object.prototype` or `null`) whose only own keys are
+  `beforeInput`, `beforeModel` and `timeoutMs`. Unknown keys — including snake_case
+  `before_input`/`before_model`/`timeout_ms`, misspellings like `beforeModle`, and
+  unknown keys whose value is `undefined` — as well as class instances, `Date`, `Map`,
+  arrays, custom-prototype objects or primitives throw **`TypeError` synchronously**
+  in `openAgentSession` and reject with `TypeError` before native open in
+  `startAgentTurn`. No worker is spawned, no database is created and no model HTTP
+  request is sent, so a typo never silently runs without the intended gate.
 - **Separate callbacks, never tool approval:** `beforeInput` fires after schema
   preflight and before recording input (`{ hook: 'before_input', inputId, textBlocks, imageBlocks }`).
   `beforeModel` fires before each provider request including retries and post-tool

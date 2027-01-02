@@ -311,6 +311,34 @@ int uat_v3_next(const uat_v3_session* session, uat_v3_frame* out) {
                 rc = UAT_V3_OK;
             }
         }
+    } else if (strcmp(sc, "budget-lookalike-flood") == 0) {
+        if (step < 1200) {
+            char buf[256];
+            if (step % 2 == 0) {
+                snprintf(buf, sizeof(buf), "{\"update\":\"persisted\",\"event\":{\"sequence\":%d,\"kind\":\"tool_call\",\"arguments\":{\"update\":\"budget\",\"path\":\"p%d\"}}}", step + 1, step);
+            } else {
+                snprintf(buf, sizeof(buf), "{\"event\":{\"meta\":{\"update\":\"budget\"},\"kind\":\"assistant_text\"},\"update\":\"transient\"}");
+            }
+            rc = send_json(out, UAT_V3_UPDATE, buf);
+        } else if (step == 1200) {
+            rc = send_json(out, UAT_V3_UPDATE, "{\"update\":\"budget\",\"usage\":{\"model_calls\":0,\"input_tokens\":0,\"output_tokens\":0,\"reasoning_tokens\":0,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"total_tokens\":0,\"cost_usd\":0,\"usage_reports\":0,\"unpriced_reports\":0,\"unreported_calls\":0},\"exceeded\":null}");
+        } else if (step < 2401) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"update\":\"transient\",\"event\":{\"kind\":\"assistant_text\",\"nested\":{\"update\":\"budget\"},\"text\":\"t%d\"}}", step);
+            rc = send_json(out, UAT_V3_UPDATE, buf);
+        } else if (step == 2401) {
+            rc = send_json(out, UAT_V3_UPDATE, "{\"exceeded\":\"model_calls\",\"usage\":{\"model_calls\":1,\"input_tokens\":10,\"output_tokens\":5,\"reasoning_tokens\":0,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"total_tokens\":15,\"cost_usd\":0.6,\"usage_reports\":1,\"unpriced_reports\":0,\"unreported_calls\":0},\"update\":\"budget\"}");
+        } else {
+            pthread_mutex_lock(&s->m);
+            s->active = 0;
+            s->pending_token = 0;
+            pthread_mutex_unlock(&s->m);
+            out->kind = UAT_V3_FINAL;
+            out->status = UAT_V3_BUDGET_EXCEEDED;
+            out->bytes = NULL;
+            out->len = 0;
+            rc = UAT_V3_OK;
+        }
     } else if (strcmp(sc, "budget-slow-flood") == 0) {
         if (step < 3000) {
             char buf[256];
