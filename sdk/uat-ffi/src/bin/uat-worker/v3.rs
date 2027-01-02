@@ -65,6 +65,31 @@ enum HostAction {
     BeforeModel(usize),
 }
 
+impl HostAction {
+    fn before_input(prompt: &AgentPrompt) -> Self {
+        let image_blocks = prompt
+            .content
+            .iter()
+            .filter(|block| matches!(block, PromptContent::Image { .. }))
+            .count();
+        Self::BeforeInput {
+            text_blocks: prompt.content.len() - image_blocks,
+            image_blocks,
+        }
+    }
+
+    fn payload(self, attempt: &mut u64) -> (RequestKind, String) {
+        match self {
+            Self::Tool(kind, json) => (kind, json),
+            Self::BeforeInput {text_blocks, image_blocks} => (RequestKind::Hook, json!({"hook":"before_input", "text_blocks":text_blocks, "image_blocks":image_blocks}).to_string()),
+            Self::BeforeModel(estimated_context) => {
+                *attempt += 1;
+                (RequestKind::Hook, json!({"hook":"before_model", "attempt":attempt, "estimated_context":estimated_context}).to_string())
+            }
+        }
+    }
+}
+
 struct HostRequest {
     action: HostAction,
     reply: oneshot::Sender<Answer>,
@@ -146,6 +171,32 @@ fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
     Ok(jsonschema::validator_for(schema)?)
 }
 
+fn schema_instruction(schema: &str) -> String {
+    format!(
+        "\n\nFor this turn only, return your final answer as a single JSON value matching the following JSON Schema. Omit Markdown fences and surrounding prose. This format applies only to the final answer, not tool calls.\n{schema}"
+    )
+}
+
+fn budget_json(report: &uat_core::runtime::TaskBudgetReport) -> Value {
+    let usage = &report.usage;
+    json!({
+        "exceeded": report.exceeded.as_ref().map(|e| e.kind.as_str()),
+        "usage": {
+            "model_calls": usage.model_calls,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "reasoning_tokens": usage.reasoning_tokens,
+            "cache_read_tokens": usage.cache_read_tokens,
+            "cache_write_tokens": usage.cache_write_tokens,
+            "total_tokens": usage.total_tokens(),
+            "cost_usd": usage.cost_usd,
+            "usage_reports": usage.usage_reports,
+            "unpriced_reports": usage.unpriced_reports,
+            "unreported_calls": usage.unreported_calls(),
+        }
+    })
+}
+
 impl Plugin for SessionTools {
     fn model_tool_descriptors(&self) -> Vec<ModelToolDescriptor> {
         self.custom
@@ -177,6 +228,7 @@ pub async fn serve(
     mut socket: impl Write + Send + 'static,
     commands: mpsc::Receiver<Control>,
 ) -> Result<()> {
+    ensure!(!opts.queue, "worker does not support task queues yet");
     let provider = opts.provider.as_deref().unwrap_or("custom");
     let api = opts.api.as_deref().unwrap_or("openai-completions");
     let mut binding = json!({"endpoint_sha256":Sha256::digest(opts.endpoint.as_bytes()).as_slice(),
@@ -304,6 +356,7 @@ async fn run(
             Control::Cancel(id) | Control::Answer { id, .. } if id <= last => continue,
             Control::Input {
                 id,
+                mode: None,
                 content,
                 output_schema,
                 budget,
@@ -329,7 +382,7 @@ async fn run(
                     .await?;
                 continue;
             };
-            format.send_replace(format!("\n\nFor this turn only, return your final answer as a single JSON value matching the following JSON Schema. Omit Markdown fences and surrounding prose. This format applies only to the final answer, not tool calls.\n{schema}"));
+            format.send_replace(schema_instruction(&schema));
             Some(validator)
         } else {
             None
@@ -353,15 +406,7 @@ async fn run(
         )?;
         let turn = async {
             if let Some(requests) = &before_input {
-                let image_blocks = prompt
-                    .content
-                    .iter()
-                    .filter(|block| matches!(block, PromptContent::Image { .. }))
-                    .count();
-                let action = HostAction::BeforeInput {
-                    text_blocks: prompt.content.len() - image_blocks,
-                    image_blocks,
-                };
+                let action = HostAction::before_input(&prompt);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(None),
@@ -451,14 +496,7 @@ async fn run(
                     if reply.is_closed() {
                         continue;
                     }
-                    let (kind, json) = match action {
-                        HostAction::Tool(kind, json) => (kind, json),
-                        HostAction::BeforeInput {text_blocks, image_blocks} => (RequestKind::Hook, json!({"hook":"before_input", "text_blocks":text_blocks, "image_blocks":image_blocks}).to_string()),
-                        HostAction::BeforeModel(estimated_context) => {
-                            attempt += 1;
-                            (RequestKind::Hook, json!({"hook":"before_model", "attempt":attempt, "estimated_context":estimated_context}).to_string())
-                        }
-                    };
+                    let (kind, json) = action.payload(&mut attempt);
                     if kind == RequestKind::Hook {
                         deadline = Some(Instant::now() + timeout);
                     }
@@ -483,25 +521,9 @@ async fn run(
             continue;
         };
         if let Some(report) = &settled.budget {
-            let usage = &report.usage;
-            let json = json!({
-                "update": "budget",
-                "exceeded": report.exceeded.as_ref().map(|e| e.kind.as_str()),
-                "usage": {
-                    "model_calls": usage.model_calls,
-                    "input_tokens": usage.input_tokens,
-                    "output_tokens": usage.output_tokens,
-                    "reasoning_tokens": usage.reasoning_tokens,
-                    "cache_read_tokens": usage.cache_read_tokens,
-                    "cache_write_tokens": usage.cache_write_tokens,
-                    "total_tokens": usage.total_tokens(),
-                    "cost_usd": usage.cost_usd,
-                    "usage_reports": usage.usage_reports,
-                    "unpriced_reports": usage.unpriced_reports,
-                    "unreported_calls": usage.unreported_calls(),
-                }
-            })
-            .to_string();
+            let mut value = budget_json(report);
+            value["update"] = json!("budget");
+            let json = value.to_string();
             output.send(encode(&Reply::Update { id, json })?).await?;
         }
         let result = match (settled.outcome, validator) {
