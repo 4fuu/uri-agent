@@ -1651,4 +1651,174 @@ mod tests {
         fx.handle.close().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn cancel_during_first_call_at_call_cap_stays_cancelled() -> Result<()> {
+        let fx = fixture_with_hang(ModelLimits::default(), vec![], None, true).await?;
+        fx.runtime().set_task_budget(TaskBudget {
+            max_model_calls: Some(1),
+            ..TaskBudget::default()
+        })?;
+        let token = CancellationToken::new();
+        let handle = fx.handle.clone();
+        let run_token = token.clone();
+        let run = tokio::spawn(async move { handle.settle_turn("cancel me", run_token).await });
+        timeout(TIMEOUT, async {
+            while fx.backend.request_count().await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        token.cancel();
+        let result = timeout(TIMEOUT, run).await???;
+        assert_eq!(result.outcome, TurnOutcome::Cancelled);
+        let report = budget_of(&result);
+        assert!(
+            report.exceeded.is_none(),
+            "cancel must not become budget exceeded: {report:?}"
+        );
+        assert_eq!(report.usage.model_calls, 1);
+        assert_eq!(fx.backend.request_count().await, 1);
+        fx.handle.close().await;
+
+        let fx2 = fixture_with_hang(ModelLimits::default(), vec![], None, true).await?;
+        fx2.runtime().set_task_budget(TaskBudget {
+            max_model_calls: Some(1),
+            ..TaskBudget::default()
+        })?;
+        let runtime = fx2.runtime().clone();
+        let submitted = runtime
+            .submit_exclusive("cancel via interrupt".to_string())
+            .await?;
+        timeout(TIMEOUT, async {
+            while fx2.backend.request_count().await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(runtime.interrupt_turn().await);
+        timeout(TIMEOUT, runtime.wait_until_idle()).await?;
+        let report = runtime
+            .turn_budget_report(submitted.id)
+            .expect("budget report recorded for cancelled turn");
+        assert!(
+            report.exceeded.is_none(),
+            "interrupt must not become budget exceeded: {report:?}"
+        );
+        assert_eq!(report.usage.model_calls, 1);
+        assert_eq!(fx2.backend.request_count().await, 1);
+        fx2.handle.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_retryable_failure_at_call_cap_keeps_original_error() -> Result<()> {
+        let cases: Vec<(&str, anyhow::Error)> = vec![
+            ("plain failure", anyhow::anyhow!("model failed plain")),
+            (
+                "quota failure",
+                anyhow::Error::new(ModelFailure::new(
+                    ModelFailureKind::Quota,
+                    "insufficient quota",
+                )),
+            ),
+            (
+                "context overflow without rollover",
+                anyhow::Error::new(ModelFailure::new(
+                    ModelFailureKind::ContextOverflow,
+                    "context length exceeded",
+                )),
+            ),
+        ];
+        for (label, error) in cases {
+            let expected = format!("{error:#}");
+            let fx = fixture(ModelLimits::default(), vec![Err(error)], None).await?;
+            if label == "context overflow without rollover" {
+                fx.runtime()
+                    .set_rollover_settings(RolloverSettings {
+                        enabled: false,
+                        ..RolloverSettings::default()
+                    })
+                    .await;
+            }
+            fx.runtime().set_task_budget(TaskBudget {
+                max_model_calls: Some(1),
+                ..TaskBudget::default()
+            })?;
+            let result = fx
+                .handle
+                .settle_turn("fail", CancellationToken::new())
+                .await?;
+            match &result.outcome {
+                TurnOutcome::Failed(message) => {
+                    assert_eq!(message, &expected, "case {label}: original error preserved");
+                    assert!(!is_budget_exceeded_message(message));
+                }
+                other => panic!("case {label}: expected Failed, got {other:?}"),
+            }
+            let report = budget_of(&result);
+            assert!(report.exceeded.is_none(), "case {label}: {report:?}");
+            assert_eq!(report.usage.model_calls, 1);
+            assert_eq!(report.usage.unreported_calls(), 1);
+            assert_eq!(fx.backend.request_count().await, 1);
+            let events = fx.runtime().session().snapshot().await?;
+            assert!(matches!(
+                events.last().map(|event| &event.kind),
+                Some(EventKind::TurnFinished)
+            ));
+            assert!(matches!(
+                events[events.len() - 2].kind,
+                EventKind::Error { ref text } if text == &expected
+            ));
+            fx.handle.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retryable_failure_within_call_budget_still_recovers() -> Result<()> {
+        let fx = fixture(
+            ModelLimits::default(),
+            vec![
+                Err(anyhow::Error::new(ModelFailure::new(
+                    ModelFailureKind::RateLimit,
+                    "rate limited once",
+                ))),
+                Ok(text_response(
+                    "recovered within budget",
+                    usage(10, 5, 0, 0, 0),
+                )),
+            ],
+            None,
+        )
+        .await?;
+        fx.runtime().set_task_budget(TaskBudget {
+            max_model_calls: Some(2),
+            ..TaskBudget::default()
+        })?;
+        let result = timeout(
+            TIMEOUT,
+            fx.handle
+                .settle_turn("retry once", CancellationToken::new()),
+        )
+        .await??;
+        assert_eq!(result.outcome, TurnOutcome::Completed);
+        assert_eq!(result.text.as_deref(), Some("recovered within budget"));
+        let report = budget_of(&result);
+        assert!(report.exceeded.is_none());
+        assert_eq!(report.usage.model_calls, 2);
+        assert_eq!(report.usage.unreported_calls(), 1);
+        assert_eq!(fx.backend.request_count().await, 2);
+        let retries = fx
+            .runtime()
+            .session()
+            .snapshot()
+            .await?
+            .into_iter()
+            .filter(|event| matches!(event.kind, EventKind::ModelRetry { .. }))
+            .count();
+        assert_eq!(retries, 1);
+        fx.handle.close().await;
+        Ok(())
+    }
 }

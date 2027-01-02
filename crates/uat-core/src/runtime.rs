@@ -1615,14 +1615,8 @@ impl AgentRuntime {
                     }
                 }
                 Err(error) => {
-                    if budget.enabled() {
-                        let limits_cost = self.limits.read().await.cost.clone();
-                        if let Some(exceeded) = budget.check_before_request(&limits_cost) {
-                            return Err(anyhow::Error::new(exceeded));
-                        }
-                    }
                     if self
-                        .retry_model_failure(&error, &mut model_retries, cancel)
+                        .retry_model_failure(&error, &mut model_retries, cancel, budget)
                         .await?
                     {
                         continue;
@@ -1799,6 +1793,9 @@ impl AgentRuntime {
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
         budget: &mut TaskBudgetTracker,
     ) -> Result<ModelResponse> {
+        if let Some(cancellation) = *cancel.borrow() {
+            bail!(cancellation);
+        }
         if budget.enabled() {
             let limits_cost = self.limits.read().await.cost.clone();
             if let Some(exceeded) = budget.check_before_request(&limits_cost) {
@@ -1843,18 +1840,28 @@ impl AgentRuntime {
         error: &anyhow::Error,
         retries: &mut HashMap<ModelFailureKind, usize>,
         cancel: &mut watch::Receiver<Option<TurnCancellation>>,
+        budget: &TaskBudgetTracker,
     ) -> Result<bool> {
+        if let Some(cancellation) = *cancel.borrow() {
+            bail!(cancellation);
+        }
         let Some(failure) = error.downcast_ref::<ModelFailure>() else {
             return Ok(false);
         };
         let Some(policy) = model_retry_policy(failure.kind()) else {
             return Ok(false);
         };
+        if retries.get(&failure.kind()).copied().unwrap_or_default() >= policy.max_retries {
+            return Ok(false);
+        }
+        if budget.enabled() {
+            let limits_cost = self.limits.read().await.cost.clone();
+            if let Some(exceeded) = budget.check_before_request(&limits_cost) {
+                return Err(anyhow::Error::new(exceeded));
+            }
+        }
         let attempt = {
             let retries = retries.entry(failure.kind()).or_default();
-            if *retries >= policy.max_retries {
-                return Ok(false);
-            }
             *retries += 1;
             *retries
         };
@@ -1870,7 +1877,7 @@ impl AgentRuntime {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         tokio::select! {
-            () = &mut sleep => {}
+            biased;
             changed = cancel.changed() => {
                 if changed.is_ok()
                     && let Some(cancellation) = *cancel.borrow()
@@ -1879,6 +1886,7 @@ impl AgentRuntime {
                 }
                 sleep.await;
             }
+            () = &mut sleep => {}
         }
         Ok(true)
     }
