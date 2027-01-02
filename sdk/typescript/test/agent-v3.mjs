@@ -182,6 +182,8 @@ test('busy semantics: one outstanding input per session, no ID consumed on rejec
   assert.equal(first.id, 1);
   await held.promise;
   for (let i = 0; i < 3; i++) assert.deepEqual(s.submit(`other-${i}`), { status: 'busy' });
+  assert.throws(() => s.submit('steer on default session', { mode: 'steer' }), TypeError);
+  assert.throws(() => s.submit('explicit prompt mode on default session', { mode: 'prompt' }), TypeError);
   assert.deepEqual(await s.run('busy-run'), { id: null, status: 'busy' });
   release.resolve();
   assert.deepEqual(await first.result, { id: 1, status: 'completed', text: 'ok:1' });

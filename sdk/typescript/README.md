@@ -482,6 +482,184 @@ never log `options` (it contains `key`).
   callback routing uses `WeakRef`/`WeakMap` so it does not root the wrapper).
   Always `await session.close()` deterministically; do not rely on GC timing.
 
+### Task queue (`queue: true`)
+
+Opt-in concurrent submission queue over `uat_v3_next_ex` / `uat_v3_command` /
+`uat_v3_shutdown` (contract in `sdk/uat-ffi/ABI.md` "### Task queue"). Omitting `queue`
+(or passing `queue: false`) keeps single-task default mode with `BUSY`, numeric
+`frame.input_id` and unchanged frame shapes. `startAgentTurn` is always default
+single-task mode (passing `mode` on a default session throws `TypeError`).
+
+> **Native build requirement:** the Node binding links `uat_v3_next_ex`,
+> `uat_v3_command` and `uat_v3_shutdown` directly (native client revision
+> `264b5510`+). The bundled `uat-worker` at that revision **still rejects
+> `queue: true` at open** until its task ledger ships (`SessionOpenError` with
+> `status: 'failed'`, worker reaped, no model request sent). Default (non-queue)
+> sessions work normally. Queue behavior below is verified against the real
+> native `264b551` client driven by a deterministic socket-protocol worker and
+> an `LD_PRELOAD` C protocol shim.
+
+```js
+import { openAgentSession } from '@4fu/uat-sdk';
+
+const s = await openAgentSession({
+  ...config,
+  queue: true,
+  approve: req => policyAllows(req.name, req.arguments, req.opId, req.inputId),
+  onEvent: ev => {
+    // 'accepted' | 'update' | 'approval' | 'callback' | 'final' | 'closed'
+    console.log(ev.type);
+  },
+});
+
+const a = s.submit('Inspect module A');
+const steer = s.submit('Focus on exports', { mode: 'steer' }); // mode: 'prompt' (default) | 'steer'
+await Promise.all([a.result, steer.result]);
+s.shutdown();            // stops admission, drains through CLOSED -> { type: 'closed' } onEvent
+await s.close();         // exclusive close; also safe without prior shutdown()
+```
+
+See `examples/queue.mjs` for a complete runnable example.
+
+- **Overloads and types:** `openAgentSession({ ...config, queue: true })` (typed
+  `AgentQueueSessionOptions` or literal `queue: true`) returns `Promise<AgentQueueSession>`;
+  default options return `Promise<AgentSession>`. `AgentQueueSession` has
+  `queue: true`, `reconcileOnly: boolean`, `submit`, `run`, `command`, `getTask`,
+  `waitTask`, `listTasks`, `cancelTask`, `reconcile`, `shutdown` and `close`.
+- **One persistent reader, `op_id` routing, decimal string IDs:**
+  - On open the native bridge starts **one persistent reader thread** looping on
+    `uat_v3_next_ex` even while idle, and never calls `uat_v3_next` or `uat_v3_cancel`
+    on a queue handle. Multiple concurrent `submit` calls do not return `BUSY`.
+  - **64-bit IDs never pass through a JS `Number`.** `opId` (handle-local operation
+    ID), durable `inputId` (durable task input ID), ledger `task.input_id` and
+    `task.absorbed_by` are **decimal strings without leading zeros**. Nonzero decimal
+    ID strings are required for `getTask`/`waitTask`/`cancelTask` IDs, `afterInputId`
+    cursors and `command` inputs; invalid values throw `TypeError` synchronously
+    before FFI. All JSON sent to `uat_v3_command` encodes IDs as strings (`"42"`, never
+    `42` or `"042"`). Durable IDs are `null` in JS events/results until `ACCEPTED`
+    assigns them (C frame `input_id == 0`), and on pre-admission `FINAL`.
+  - Host frames (`APPROVAL`, `CALLBACK`, `HOOK`) and `RESULT` are routed by **`opId`**
+    (`frame.op_id` from `next_ex`), never by `inputId`. `before_input` hooks have
+    `inputId === null` and can overlap across several operations simultaneously;
+    pending approvals, callbacks and hooks are tracked per token/entry and
+    invalidated by `opId` only. `decide`/`respond` pass the exact `opId` string and
+    32-byte single-use token to native FFI (parsed back to exact `uint64_t` in C++).
+    Per-task host callbacks receive queue contexts (`req.opId`, `ctx.opId`,
+    `ev.opId`); on `AgentQueueSessionOptions` inline `approve`/`hooks`/`customTools`/
+    `onEvent` callbacks are contextually typed with union parameter types so both
+    spread default `AgentSessionOptions` and queue-only shapes type-check — narrow
+    `typeof ev.inputId === 'string'` or `'opId' in ev` when needed.
+- **Submissions and results (`AgentQueueTaskResult`):**
+  - `submit(input, options?)` validates input blocks, `outputSchema`, `budget` and
+    `mode` (`'prompt'` or `'steer'`), returns
+    `{ status: 'submitted', opId: string, result: Promise<AgentQueueTaskResult>, cancel(): void }`
+    (or `{ status: 'invalid' | 'busy' | 'cancelled' | 'unknown' | 'failed' }` without
+    throwing). Argument `TypeError`s are synchronous. `run(input, options?)` awaits
+    `submit().result` and resolves `{ opId: '0', inputId: null, status: ... }` when
+    submission did not start. Per-run `approve`, `onEvent`, `outputSchema`, `budget`
+    and `AbortSignal` work like default mode; `AbortSignal` cancel uses queue cancel
+    by `op_id`.
+  - Events delivered to session `onEvent` and per-run `onEvent` (all listeners
+    exception-isolated; `inputId`/`opId` strings or `null` where unknown/zero):
+    - `{ type: 'accepted', opId, inputId: string, kind }` — durable admission
+      confirmation (once per admitted submission, `kind` `'prompt'` or `'steer'`).
+    - `{ type: 'update', opId: string | null, inputId: string | null, update }` —
+      session/task updates (`opId`/`inputId` `null` for session-wide zero-ID updates).
+    - `{ type: 'approval' | 'callback', opId, inputId, ... }` and `{ type: 'final', opId, inputId, result }`.
+    - `{ type: 'closed' }` — native `CLOSED` (kind 7) frame after `shutdown()`, end of stream.
+  - `result` (`AgentQueueTaskResult`) resolves with `{ opId, inputId, status, ... }`:
+    - `'completed'`: `text` (from task record `text` only on success), `task` (verbatim
+      deep-frozen ledger record with string `input_id`, all keys unchanged), and `value`
+      when `outputSchema` was supplied and the answer parsed; `budget` from task record
+      when present.
+    - Non-`completed` statuses keep `task` (and `state`, `budget`) when a task record was
+      supplied. `status` is mapped **by `task.state` first**, never by merging on
+      numeric `status`/`FINAL.status`:
+      - `state: 'interrupted'` (`status: 2` in ledger) -> **`status: 'interrupted'`**:
+        outcome is unknown/uncertain. **Never automatically resubmit or retry it.**
+        It does not poison the handle for other tasks.
+      - `state: 'unexecuted'` (`status: 2` in ledger) -> **`status: 'unexecuted'`**
+        (skipped/queued work never executed — never merged into `'failed'`).
+      - `state: 'cancelled'` -> `'cancelled'`; otherwise numeric `status` maps
+        `8 -> 'budget_exceeded'`, `9 -> 'hook_denied'`, `10 -> 'hook_timeout'`,
+        `6 -> 'invalid_output'`, `7 -> 'invalid_schema'`, `3 -> 'cancelled'`,
+        `1 -> 'invalid'`, `2 -> 'failed'`, else `'unknown'`.
+      - Pre-admission error `FINAL` (`input_id = 0`, no bytes) resolves its matching
+        `opId`'s `result` with `inputId: null` and mapped status (e.g. `'hook_denied'`,
+        `'cancelled'`), without a `task` record.
+    - Steers absorbed by a main task keep `task.absorbed_by` (main task's durable
+      `input_id` string) and share its outcome/answer/budget in their final record.
+      `'absorbed'` is intermediate (visible via `getTask`); count budget usage once per
+      `absorbed_by ?? input_id`.
+- **Cancellation semantics (never auto-retry):**
+  - `sub.cancel()` is synchronous, idempotent, fire-and-forget: it immediately voids
+    this `opId`'s pending approvals/callbacks/hooks (aborting signals and clearing hook
+    timers) and sends `{"op":"cancel","op_id": opId}` via `uat_v3_command`. It works
+    **even while `ACCEPTED` is still unread**. It never touches other operations and
+    never calls `uat_v3_cancel`.
+  - Local cancel does **not** pre-resolve `sub.result` with `'cancelled'`: actual
+    outcome comes from native `FINAL`/ledger because persistence or completion can
+    win the race. `OK` on a command confirms transmission only.
+  - `await s.cancelTask({ opId })` or `{ inputId }` awaits the cancel command `RESULT`
+    and resolves `{ inputId: string | null, absorbedBy: string | null }`. Native
+    client rules apply: cancel by `op_id` for an unknown/already-consumed local
+    operation is rejected locally with `AgentCommandError` code `'invalid'` — use
+    the durable `inputId` after consuming `FINAL` or reopening. An absorbed steer
+    reports its main ID without cancelling the main task.
+- **Ledger and reconciliation commands (`RESULT` routed by command `opId`):**
+  - `getTask(inputId)` -> `Promise<AgentTaskRecord | null>`; `waitTask(inputId)` ->
+    `Promise<AgentTaskRecord | null>` (terminal record, `null` if missing, or immediate
+    `orphaned: true` pending record when no worker owns it). Waits resolve via `RESULT`
+    and never consume a task's `FINAL`/`result`; the persistent reader keeps draining
+    the whole session while a `waitTask` is pending. `command({ op, ... })` is the
+    generic command form returning the parsed deep-frozen JSON.
+  - `listTasks({ afterInputId?, limit? })` -> `{ tasks, nextAfter, hasMore }` (limit
+    default 50, integer 1..100; cursor exclusive). Follow `nextAfter` while `hasMore`
+    is true (`has_more: true` always advances `next_after` per native contract).
+  - `reconcile()` -> `{ reconciled: true }` only on reconciliation handles
+    (`reconcileOnly: true`). Nonzero `RESULT.status` or command send failures reject
+    with **`AgentCommandError`** (`err.code` in `'invalid' | 'failed' | 'unknown' |
+    'cancelled' | 'busy'`, `err.statusCode` numeric native status). `'unknown'` means
+    outcome uncertain: never auto-retry. Outstanding command promises never hang
+    across close or stream end (they reject with `AgentCommandError`).
+- **Reopening an unclean session and `reconcileOnly`:**
+  - Pass `reconcileOnly: true` together with `queue: true` and an exact `resume`
+    session ID (`TypeError` before native open if either requirement is missing).
+    Open with `reconcile_only: true` for inspection and explicit `reconcile()` only:
+    `submit()` returns `{ status: 'invalid' }` and `cancelTask` rejects with
+    `AgentCommandError` `'invalid'` (native rejects both locally). After inspecting
+    with `get`/`wait`/`list` and calling `reconcile()` (orphaned `running` and
+    `absorbed` tasks become `'interrupted'`, queued tasks `'unexecuted'`, cancelled
+    tasks stay `'cancelled'`), close and reopen normally (`queue: true`, no
+    `reconcileOnly`) before submitting again.
+  - Reopening never runs pending tasks and never auto-resubmits previous work.
+- **Shutdown, close, faults and backpressure:**
+  - `s.shutdown()` is synchronous and idempotent: calls `uat_v3_shutdown` once (may
+    overlap `next_ex`), stops admission (`submit` afterwards returns
+    `'invalid'`), aborts local pending host callbacks/hooks and lets native drain
+    remaining `FINAL`/`RESULT` frames through `CLOSED`, which emits `{ type: 'closed' }`
+    and stops the persistent reader. Follow with `await s.close()`.
+  - `s.close()` from **any** state (idle, tasks running, approvals unanswered, inside
+    a callback, after `shutdown` or after a transport fault) is idempotent: it marks
+    `closed` synchronously, voids all pending host tokens, calls `uat_v3_shutdown`
+    once to wake a blocked idle `next_ex` on a background thread, waits for
+    `readers_alive == 0` and then calls exclusive `uat_v3_close` (never overlapping
+    `next_ex`, discarding unread frames if needed per ABI). Outstanding `run`/`result`
+    promises settle (`'cancelled'` on clean close, `'unknown'` otherwise). Closing an
+    unreferenced queue session via GC `FinalizationRegistry` uses the same disposer.
+  - Native reader -> TSFN handoff is non-blocking. In queue mode the C++ producer
+    bounds unprocessed non-budget `UPDATE` items to **256 items / 8 MiB**, coalescing
+    excess into `gap` backpressure markers (`after` = last delivered persisted
+    sequence); `ACCEPTED`, `RESULT`, `APPROVAL`, `CALLBACK`, `HOOK`, `CLOSED`,
+    top-level budget reports and `FINAL` are **never** coalesced or dropped.
+  - Transport/FFI failure (`next_ex` returns non-OK while not closing, command or
+    submit returns `UNKNOWN`, or worker process dies) poisons the handle: outstanding
+    `result` promises settle with **`'unknown'`** (not `'failed'`), later `submit`
+    returns `{ status: 'unknown' }` without calling FFI, later `command` rejects with
+    `AgentCommandError('unknown')`, and `close()` returns `{ status: 'unknown' }` while
+    still joining the reader and reaping the worker. **Never auto-resubmit after
+    `'unknown'`.**
+
 ### Tests and shared acceptance fixture
 
 From `sdk/typescript` (with `libuat_ffi.so` and `uat-worker` built by the same
@@ -501,7 +679,16 @@ In addition to the unchanged v1/v2 suites and `test:fault`, `test/*.mjs` runs
 errors/images, `ask_user`, resume and AbortSignal fetch cancellation),
 `agent-protocol-shim.mjs` (Linux LD_PRELOAD test-only shim verifying non-blocking
 native reader, exact `uat_v3_free` pairing, gap/replay ordering, exclusive close
-ordering and buffer frees) and `agent-fixture.mjs` (shared RunSpec acceptance via
+ordering and buffer frees), `agent-queue.mjs` (task queue against the real native
+`libuat_ffi.so` client paired with `test/lib/queue_worker.py` over UAT/2 socket IPC:
+concurrent `op_id` routing with `input_id=0` hooks, >2^53 durable IDs, cancel before
+unread `ACCEPTED`, cancel of unadmitted tasks without spill, `RESULT` while `wait`
+pending, `state`-first `interrupted`/`unexecuted` mapping, `steer` absorb, `reconcileOnly`
+reconcile after simulated unclean crash, and bundled worker rejection of `queue:true`
+plus queue C++ invariants under `test/agent-queue-shim.mjs` / `test/lib/queue_shim.c` for
+op/input/command IDs above 2^53 up to near `uint64_t` max, FFI `UNKNOWN` poisoning,
+idle-reader wake on `close()`, slow-consumer flood non-drop and `close()` inside a
+callback), and `agent-fixture.mjs` (shared RunSpec acceptance via
 `test/adapter/agent-adapter.mjs`, kept in a subdirectory so `test/*.mjs` does not
 execute it directly). On a standalone branch without `sdk/tests/agent`, run with
 `UAT_AGENT_FIXTURE_DIR=/path/to/fixture-dir npm test`.
