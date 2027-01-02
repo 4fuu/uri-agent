@@ -59,6 +59,10 @@ impl Budget {
     }
 }
 
+fn load_project_instructions() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentOptions {
@@ -74,6 +78,8 @@ pub struct AgentOptions {
     pub custom_tools: Vec<CustomTool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_mcp: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    #[serde(default = "load_project_instructions")]
+    pub project_instructions: bool,
     #[serde(default)]
     pub system_prompt: SystemPromptSelection,
     pub api: Option<String>,

@@ -40,6 +40,9 @@ instead.
 Plugin rule contributions use the same structured rendering, while plugin
 notices are recorded as host events outside the system prompt. UAT reads the
 file once at startup and does not rescan during the session.
+Embedded hosts can skip this automatic read with `AgentHostBuilder::project_instructions(false)`
+or the v3 SDK option `project_instructions: false`. This leaves workspace tools
+available and does not prevent an authorized tool from reading the file.
 
 ## How to read your input
 

@@ -269,6 +269,9 @@ pub async fn serve(
     let api = opts.api.as_deref().unwrap_or("openai-completions");
     let mut binding = json!({"endpoint_sha256":Sha256::digest(opts.endpoint.as_bytes()).as_slice(),
         "api":api, "context_window":opts.context_window, "image_input":opts.image_input});
+    if !opts.project_instructions {
+        binding["project_instructions"] = json!(false);
+    }
     if !opts.custom_tools.is_empty() {
         let mut declarations = serde_json::to_value(&opts.custom_tools)?;
         declarations.sort_all_objects();
@@ -308,6 +311,7 @@ pub async fn serve(
         .working_directory(&opts.cwd)
         .data_directory(opts.data)
         .builtin_plugins(true)
+        .project_instructions(opts.project_instructions)
         .mcp(explicit_mcp.is_some())
         .local_tools_only(true)
         .plugin(SessionTools {

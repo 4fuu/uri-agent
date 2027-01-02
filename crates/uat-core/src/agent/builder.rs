@@ -33,6 +33,7 @@ pub struct AgentHostBuilder {
     tool_authorizer: Option<ToolAuthorizer>,
     extra_plugins: PluginRegistry,
     disable_builtins: bool,
+    disable_project_instructions: bool,
     disable_mcp: bool,
     extra_mcp: BTreeMap<String, Value>,
     #[cfg(feature = "mcp")]
@@ -109,6 +110,12 @@ impl AgentHostBuilder {
     /// Enable project instructions, workspace tools and built-in MCP support (default true).
     pub fn builtin_plugins(mut self, enabled: bool) -> Self {
         self.disable_builtins = !enabled;
+        self
+    }
+
+    /// Load AGENTS.md at startup when built-ins are enabled (default true).
+    pub fn project_instructions(mut self, enabled: bool) -> Self {
+        self.disable_project_instructions = !enabled;
         self
     }
 
@@ -233,6 +240,7 @@ impl AgentHostBuilder {
                 tool_authorizer: self.tool_authorizer,
                 extra_plugins: self.extra_plugins,
                 builtin_plugins: !self.disable_builtins,
+                project_instructions: !self.disable_project_instructions,
                 #[cfg(feature = "mcp")]
                 mcp_enabled: !self.disable_mcp,
                 #[cfg(feature = "mcp")]

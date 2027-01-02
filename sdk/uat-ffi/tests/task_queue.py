@@ -17,7 +17,12 @@ from mcp import FIXTURE
 
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
-        messages = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['messages']
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        messages = request['messages']
+        if question == 'rules':
+            assert ('fixture-rule' in str(messages[0])) == enabled
+            assert 'changed-rule' not in str(messages[0])
+            assert [tool['function']['name'] for tool in request['tools']] == ['write']
         assert ('QueueSchema' in str(messages[0])) == structured
         assert question in str(messages[-1]), messages[-1]
         self.send_response(200)
@@ -153,6 +158,30 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     cwd.mkdir()
     opts = dict(model='fixture', endpoint=f'http://127.0.0.1:{server.server_port}/v1', key='offline',
                 cwd=str(cwd), data=str(root / 'data'), queue=True, hooks=dict(before_model=True))
+    rules = cwd / 'AGENTS.md'
+    question, answer, structured = 'rules', 'ok', False
+    for enabled in (True, False):
+        config = dict(tools=['write'], hooks={})
+        if not enabled:
+            config['project_instructions'] = False
+        for content in ('fixture-rule', 'changed-rule'):
+            if not enabled and os.name == 'posix':
+                os.mkfifo(rules)
+            else:
+                rules.write_text(content)
+            with session(**config) as original:
+                op = submit(question)
+                task = accepted(op)
+                server.handle_request()
+                assert expect(op, 0, task)['text'] == answer
+                shutdown()
+            rules.unlink()
+            config.update(resume=original, project_instructions=enabled)
+        mismatch = dict(opts, **config)
+        mismatch['project_instructions'] = not enabled
+        rejected = subprocess.run([exe], input=json.dumps(mismatch) + '\nx\n', text=True,
+                                  stdout=subprocess.PIPE, check=True, timeout=8)
+        assert rejected.stdout.split()[0] != '0', rejected.stdout
     with session() as pages:
         assert command('list') == dict(tasks=[], next_after=None, has_more=False)
         assert command('wait', input_id='21') is None

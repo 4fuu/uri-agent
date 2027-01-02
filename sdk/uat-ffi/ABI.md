@@ -68,6 +68,7 @@ Optional fields:
 | `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch` and tools declared in `custom_tools`. `"code_exec"` is also allowed only when `explicit_mcp` is set. `mcp` itself is never selectable. |
 | `explicit_mcp` | Optional map from server names to UAT `mcp.json` server entries. Omit it or use null to disable MCP. Only this map supplies servers. Calling them requires `code_exec` in `tools`. |
 | `custom_tools` | Array of host tool declarations, default `[]`. Declaration alone never enables a tool. |
+| `project_instructions` | Boolean, default true. Set false to skip automatic reads of `cwd/AGENTS.md` without changing tool access. Resume requires the same setting and reuses the frozen prompt. |
 | `system_prompt` | `{"mode":"inherit"}` (default), `{"mode":"append","content":"..."}` or `{"mode":"replace","content":"..."}`. The session freezes the prompt. |
 | `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai` |
 | `provider`, `thinking` | Provider string (default `custom`); `off` (default), `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |

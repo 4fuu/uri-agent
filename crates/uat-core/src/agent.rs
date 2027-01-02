@@ -334,6 +334,7 @@ struct AgentHostInner {
     tool_authorizer: Option<crate::plugin::ToolAuthorizer>,
     extra_plugins: PluginRegistry,
     builtin_plugins: bool,
+    project_instructions: bool,
     local_tools_only: bool,
     #[cfg(feature = "mcp")]
     mcp_enabled: bool,
@@ -979,12 +980,17 @@ impl AgentHost {
         if !self.inner.builtin_plugins {
             return PluginRegistry::new();
         }
+        let mut plugins = PluginRegistry::new();
+        let cwd = &self.inner.cwd;
+        if self.inner.project_instructions {
+            plugins.add(crate::builtins::project_instructions_plugin(cwd));
+        }
         #[cfg(feature = "mcp")]
         if self.inner.mcp_enabled {
             if let Some(explicit) = &self.inner.explicit_mcp {
-                let mut plugins = crate::builtins::plugins_without_mcp(&self.inner.cwd);
+                crate::builtins::add_workspace_tools(&mut plugins, cwd);
                 plugins.add(crate::builtins::mcp::explicit_mcp_plugin(
-                    &self.inner.cwd,
+                    cwd,
                     explicit,
                     #[cfg(unix)]
                     self.inner.mcp_guard.clone(),
@@ -993,15 +999,16 @@ impl AgentHost {
             }
             let mut servers = self.inner.extra_mcp.clone();
             servers.extend(options.extra_mcp.clone());
-            return crate::builtins::plugins_with_mcp(
-                &self.inner.cwd,
+            plugins.add(crate::builtins::mcp::mcp_plugin(
+                cwd,
                 &self.inner.config_dir,
                 &servers,
-            );
+            ));
         }
         #[cfg(not(feature = "mcp"))]
         let _ = options;
-        crate::builtins::plugins_without_mcp(&self.inner.cwd)
+        crate::builtins::add_workspace_tools(&mut plugins, cwd);
+        plugins
     }
 
     async fn build_services(

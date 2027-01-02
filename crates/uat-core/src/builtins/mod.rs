@@ -125,17 +125,20 @@ pub fn plugins_with_mcp(
     let mut plugins = PluginRegistry::new();
     plugins.add(project::ProjectInstructions::new(cwd));
     plugins.add(mcp::mcp_plugin(cwd, config_directory, extra_mcp));
-    plugins.add(apply_patch::ApplyPatchTool::new(cwd));
-    plugins.add(traditional::TraditionalToolsPlugin::new(cwd));
+    add_workspace_tools(&mut plugins, cwd);
     plugins
 }
 
 pub(crate) fn plugins_without_mcp(cwd: &Path) -> PluginRegistry {
     let mut plugins = PluginRegistry::new();
     plugins.add(project::ProjectInstructions::new(cwd));
+    add_workspace_tools(&mut plugins, cwd);
+    plugins
+}
+
+pub(crate) fn add_workspace_tools(plugins: &mut PluginRegistry, cwd: &Path) {
     plugins.add(apply_patch::ApplyPatchTool::new(cwd));
     plugins.add(traditional::TraditionalToolsPlugin::new(cwd));
-    plugins
 }
 
 #[cfg(feature = "serve")]
