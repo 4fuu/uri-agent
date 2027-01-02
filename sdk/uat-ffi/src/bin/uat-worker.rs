@@ -2,6 +2,8 @@
 mod protocol;
 #[path = "uat-worker/read.rs"]
 mod read;
+#[path = "uat-worker/v3.rs"]
+mod v3;
 
 use anyhow::{Result, ensure};
 use protocol::*;
@@ -143,7 +145,7 @@ fn lock(data: &Path) -> Result<File> {
 async fn main() -> Result<()> {
     let (mut input, mut socket) = transport()?;
     socket.write_all(HELLO)?;
-    let req: Request = decode(&mut input)?;
+    let open: Open = decode(&mut input)?;
     let (tx, commands) = mpsc::channel(2);
     std::thread::spawn(move || {
         while let Ok(command) = decode(&mut input) {
@@ -155,8 +157,12 @@ async fn main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(5));
         std::process::exit(1);
     });
-    let data = Path::new(&req.data);
-    if req.resume.is_some() {
+    let (data, cwd, resume) = match &open {
+        Open::Legacy(req) => (&req.data, &req.cwd, &req.resume),
+        Open::Agent { v3 } => (&v3.data, &v3.cwd, &v3.resume),
+    };
+    let data = Path::new(data);
+    if resume.is_some() {
         ensure!(data.join("sessions.db").is_file(), "missing store");
     } else {
         let mut builder = fs::DirBuilder::new();
@@ -166,24 +172,26 @@ async fn main() -> Result<()> {
     }
     ensure!(data.is_dir(), "expected data directory");
     let _ownership = lock(data)?;
-    let read = read::SessionRead::new(req.cwd.clone().into(), data.into())?;
+    let read = read::SessionRead::new(cwd.into(), data.into())?;
+    let req = match open {
+        Open::Agent { v3 } => return v3::serve(*v3, read, socket, commands).await,
+        Open::Legacy(req) => req,
+    };
     let binding =
         serde_json::json!({"endpoint_sha256": Sha256::digest(req.endpoint.as_bytes()).as_slice()});
     let backend = DirectModelBuilder::new(&req.model, req.endpoint, req.key)
         .build()
         .await?;
     let limits = backend.limits().clone();
-    let host = AgentHost::builder()
+    let builder = AgentHost::builder()
         .working_directory(&req.cwd)
         .data_directory(req.data)
         .builtin_plugins(false)
         .local_tools_only(true)
-        .plugin(read)
-        .model_backend(Arc::new(backend), limits)
-        .build()
-        .await?;
-    let spec = AgentSpec::root("custom", req.model, Default::default(), &req.cwd)
-        .with_tools(req.read.then_some("read"));
+        .model_backend(Arc::new(backend), limits);
+    let spec = AgentSpec::root("custom", req.model, Default::default(), &req.cwd);
+    let host = builder.plugin(read).build().await?;
+    let spec = spec.with_tools(req.read.then_some("read"));
     let agent = if req.persistent {
         host.open_bound_root(req.resume.as_deref(), spec, "uat-ffi/2", binding)
             .await?

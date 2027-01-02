@@ -17,6 +17,7 @@ pub use macos::Child;
 use macos::launch;
 
 const ENV: [&str; 3] = ["HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+const AGENT_PATH: &str = "/usr/bin:/bin:/usr/local/bin";
 
 pub struct Socket(pub UnixStream);
 
@@ -61,7 +62,7 @@ fn transfer(
     }
 }
 
-pub fn spawn() -> io::Result<(Child, Socket)> {
+pub fn spawn(v3: bool) -> io::Result<(Child, Socket)> {
     static ANCHOR: u8 = 0;
     let mut info = std::mem::MaybeUninit::uninit();
     // Resolve our own image, never the host executable, cwd or PATH.
@@ -102,11 +103,11 @@ pub fn spawn() -> io::Result<(Child, Socket)> {
     }
     socket.set_read_timeout(Some(TICK))?;
     socket.set_write_timeout(Some(TICK))?;
-    Ok((launch(&worker, peer)?, Socket(socket)))
+    Ok((launch(&worker, peer, v3)?, Socket(socket)))
 }
 
 #[cfg(target_os = "linux")]
-fn launch(worker: &Path, peer: UnixStream) -> io::Result<Child> {
+fn launch(worker: &Path, peer: UnixStream, v3: bool) -> io::Result<Child> {
     use std::os::{fd::OwnedFd, unix::process::CommandExt};
     use std::process::{Command, Stdio};
     let mut command = Command::new(worker);
@@ -116,6 +117,9 @@ fn launch(worker: &Path, peer: UnixStream) -> io::Result<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    if v3 {
+        command.env("PATH", AGENT_PATH);
+    }
     for key in ENV {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);

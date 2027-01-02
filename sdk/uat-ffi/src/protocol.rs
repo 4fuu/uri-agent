@@ -1,5 +1,31 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
+use uat_core::types::{PromptContent, SystemPromptSelection, ThinkingLevel};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentOptions {
+    pub model: String,
+    pub endpoint: String,
+    pub key: String,
+    pub cwd: String,
+    pub data: String,
+    pub resume: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub system_prompt: SystemPromptSelection,
+    pub api: Option<String>,
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub thinking: ThinkingLevel,
+    pub context_window: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub image_input: bool,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Request {
@@ -14,15 +40,44 @@ pub struct Request {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Open {
+    Agent { v3: Box<AgentOptions> },
+    Legacy(Request),
+}
+
+#[derive(Serialize, Deserialize)]
 pub enum Control {
-    Submit { id: u64, prompt: String },
+    Submit {
+        id: u64,
+        prompt: String,
+    },
+    Input {
+        id: u64,
+        content: Vec<PromptContent>,
+    },
     Cancel(u64),
+    Decide {
+        id: u64,
+        request: u64,
+        allow: bool,
+    },
     Close,
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     Ready(String),
+    ReadyV3(String),
+    Update {
+        id: u64,
+        json: String,
+    },
+    Approval {
+        id: u64,
+        request: u64,
+        json: String,
+    },
     Settled {
         id: u64,
         result: Result<String, i32>,
