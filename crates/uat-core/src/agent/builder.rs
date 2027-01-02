@@ -35,6 +35,8 @@ pub struct AgentHostBuilder {
     disable_builtins: bool,
     disable_mcp: bool,
     extra_mcp: BTreeMap<String, Value>,
+    #[cfg(feature = "mcp")]
+    explicit_mcp: Option<BTreeMap<String, Value>>,
     local_tools_only: bool,
 }
 
@@ -120,6 +122,14 @@ impl AgentHostBuilder {
         self
     }
 
+    /// Explicit-only MCP server map used when MCP is enabled via `.mcp(true)`.
+    /// Ignores global/project `mcp.json` and `extra_mcp`; `.mcp(false)` disables all MCP.
+    #[cfg(feature = "mcp")]
+    pub fn explicit_mcp(mut self, servers: BTreeMap<String, Value>) -> Self {
+        self.explicit_mcp = Some(servers);
+        self
+    }
+
     /// Skip remote executor routing for workspace tools (default false).
     pub fn local_tools_only(mut self, enabled: bool) -> Self {
         self.local_tools_only = enabled;
@@ -152,8 +162,8 @@ impl AgentHostBuilder {
 
     /// Open the host. Without custom storage, sessions use the CLI database and configuration
     /// defaults to the user config directory. Custom storage or a backend selects an in-memory
-    /// environment instead of loading `environment.json`. Injected backends use an offline
-    /// catalog by default and only load settings and credentials on factory fallback.
+    /// environment instead of loading `environment.json`. Injected backends only need a
+    /// disk catalog, settings and credentials on factory fallback.
     pub async fn build(self) -> Result<AgentHost> {
         let cwd = self.cwd.map_or_else(std::env::current_dir, Ok)?;
         let cwd = cwd
@@ -191,8 +201,10 @@ impl AgentHostBuilder {
             None => Arc::new(AgentEnvironment::load(&config_dir).await?),
         };
         let catalog = match self.catalog {
-            Some(catalog) => catalog,
-            None => Arc::new(ModelCatalog::load(&config_dir, self.factory.is_some()).await?),
+            None if self.factory.is_none() => {
+                Some(Arc::new(ModelCatalog::load(&config_dir, false).await?))
+            }
+            catalog => catalog,
         };
         let control = match self.control {
             Some(control) => control,
@@ -204,7 +216,7 @@ impl AgentHostBuilder {
                 manager: OnceCell::new_with(self.manager),
                 config_dir,
                 environment,
-                catalog,
+                catalog: OnceCell::new_with(catalog),
                 control,
                 cwd,
                 database_path,
@@ -216,6 +228,8 @@ impl AgentHostBuilder {
                 mcp_enabled: !self.disable_mcp,
                 #[cfg(feature = "mcp")]
                 extra_mcp: self.extra_mcp,
+                #[cfg(feature = "mcp")]
+                explicit_mcp: self.explicit_mcp,
                 local_tools_only: self.local_tools_only,
                 active: Default::default(),
                 open_lock: Default::default(),

@@ -367,8 +367,9 @@ Key builder and handle contracts:
     fallback `config/` to its sibling directory.
   - When a model backend (or backend factory returning `Some`) is supplied and
     `.environment(...)` is not set, plugins get `AgentEnvironment::in_memory()`
-    and no `environment.json` is written. Catalog loading in that mode is
-    offline and read-only.
+    and no `environment.json` is written. These sessions skip disk model catalogs.
+    If a factory falls back to configured models, the host uses the supplied
+    `.catalog(...)` or loads the offline catalog on first fallback.
   - For custom session discovery on a host, use `host.sessions()`,
     `host.session_database_path()`, and `host.persisted_session_spec(&id)`
     instead of the global-path associated functions `Session::list_for` and
@@ -428,6 +429,84 @@ Key builder and handle contracts:
   - Context rollover replaces model replay with the bounded handoff without
     deleting append-only session events; `retrieval` is only needed for
     semantic/hybrid record search.
+
+### Explicit MCP servers with `AgentHostBuilder::explicit_mcp`
+
+With features `["agent", "code-exec", "mcp"]`, `.mcp(true).explicit_mcp(servers)`
+configures MCP for sessions from only the `BTreeMap<String, serde_json::Value>` you
+pass, without reading global `<config>/mcp.json` or project `<cwd>/.agents/mcp.json`:
+
+```rust
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use serde_json::{json, Value};
+use uat_core::agent::AgentHost;
+use uat_core::catalog::ModelLimits;
+use uat_core::model::ModelBackend;
+
+async fn build_host(
+    project_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+    backend: Arc<dyn ModelBackend>,
+    limits: ModelLimits,
+    literal_token: &str,
+) -> anyhow::Result<AgentHost> {
+    let servers = BTreeMap::<String, Value>::from([("docs".into(), json!({
+        "description": "Documentation search",
+        "transport": "stdio",
+        "command": "python3",
+        "args": ["-m", "docs_mcp_server"],
+        "environment": {"DOCS_TOKEN": literal_token},
+    }))]);
+    AgentHost::builder()
+        .working_directory(project_dir)
+        .data_directory(data_dir)
+        .model_backend(backend, limits)
+        .mcp(true)
+        .explicit_mcp(servers)
+        .tool_authorizer(|call| async move {
+            match call.name.as_str() {
+                "code_exec" => Ok(true),
+                "mcp" => Ok(call.arguments["server"] == "docs"),
+                _ => Ok(false),
+            }
+        })
+        .build()
+        .await
+}
+```
+
+- **Only the supplied map, per-session instance**: when `explicit_mcp` is set,
+  sessions use only that map for MCP — neither `mcp.json` files (even same-name
+  or corrupt ones) nor `extra_mcp` (builder or `AgentOpenOptions`) is merged or
+  spawned, and `mcp.list_servers` and call-time resolution never re-read files.
+  Explicit stores also reject config-file management calls and file OAuth paths.
+  MCP must be enabled with `.mcp(true)` for `explicit_mcp` to apply: `mcp(false)` is
+  the master switch and disables all MCP, including an `explicit_mcp` map. The
+  `explicit_mcp` builder method exists only with the `mcp` cargo feature. Stdio
+  `cwd` defaults to the host working directory and relative `cwd` resolves
+  against it.
+- **Literal values, no user auth inheritance**: `environment` and `headers`
+  strings are literal (no `${NAME}` lookup in `AgentEnvironment` or
+  `environment.json`). Stdio children get only non-secret OS defaults (`PATH`,
+  `HOME`, locale/temp) plus their literal `environment`. OAuth uses a fresh
+  in-memory credential store per connection, never `<config>/mcp-oauth` files.
+- **Script-only, per-call approval**: server tools and `mcp.*` operations are
+  `script_only` script calls (`server.tool(...)`, `mcp.list_servers()`, etc.) with
+  no extra direct tools. Once running, every nested `mcp` dispatch, including
+  `mcp.list_servers` and `mcp.list_tools`, is checked individually by
+  `tool_authorizer` (`call.name == "mcp"`, payload `op`/`server`/`tool`/`arguments`).
+  Denied calls send zero `tools/call` to the server. Note that opening a session
+  still freezes its catalog first, which starts enabled explicit stdio servers
+  and lists their tools before approval; `enabled: false` entries never start.
+- **Lifecycle and bounded timeouts**: `builtin_plugins` creates a fresh plugin and
+  `McpRuntime` for each session, so each session owns its own stdio processes.
+  Closing session A (`AgentHandle::close().await`) closes and reaps only A's server
+  processes; B's processes and in-flight calls continue unaffected, and closing B
+  reaps B's processes. Initialization is bounded by `MCP_CONNECTION_TIMEOUT` (30s;
+  on timeout the child process tree is killed and reaped) and connection close is
+  bounded by `MCP_CLOSE_TIMEOUT` (5s), with process-group termination as fallback.
+  Local stdio servers still run with your OS user's filesystem permissions.
 
 ## Runtime requirements
 

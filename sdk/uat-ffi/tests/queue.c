@@ -11,7 +11,7 @@ int main(void) {
     const char *sid;
     uint8_t tokens[128][32];
     unsigned count = 0;
-    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
     assert(fgets(line, sizeof line, stdin));
     int rc = uat_v3_open(line, &session, &sid);
     printf("%d %s\n", rc, sid ? sid : "");

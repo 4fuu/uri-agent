@@ -93,10 +93,14 @@ on an error rather than retrying an uncertain submission.
 through close. `None` persists a fresh root with a private owner record. An
 explicit ID must match an existing inactive root, its restored spec in the
 host project and the owner record. It rejects `latest`, archived sessions,
-pending input and unfinished turns before starting services. It accepts initial
-context, a finished turn or an error whose sequence matches a private clean
-cancellation record. Only a typed cancellation that added exactly one error
-and left no pending input writes that record. It never drains pending work.
+pending input and unfinished turns before starting services. For sessions
+without the task-session marker, trailing `SessionArchived` archive/unarchive
+events are skipped and it accepts a real clean execution boundary beneath
+them: initial context, a finished turn or an error whose sequence matches a
+private clean cancellation record. A task-marked session opened through
+ordinary `open_bound_root` keeps the strict literal tail check. Only a typed
+cancellation that added exactly one error and left no pending input writes
+that record. It never drains pending work.
 Binding data is stored as JSON, so keep secrets out of it.
 
 ## Task budgets
@@ -258,8 +262,10 @@ additionally requires an empty durable pending queue, no unfinished rows in
 `task_records`, and a clean execution boundary beneath any trailing
 `SessionArchived` archive/unarchive events (`SessionContext`, `TurnFinished`, or
 an `Error` whose sequence matches the `CLEAN_CANCEL` private record). Merely
-unarchiving a dirty or unfinished turn does not make it clean. Legacy
-`open_bound_root` keeps its existing tail check unchanged.
+unarchiving a dirty or unfinished turn does not make it clean.
+`open_bound_root` strictly checks the literal tail for task-marked sessions opened
+via ordinary open; a non-task-marked ordinary bound root skips trailing
+archive/unarchive events and checks the real execution boundary beneath them.
 
 On a task-mode runtime (including a task session reopened through `open_root` or
 `open_bound_root`), non-task submission methods and `start_exclusive` reject new
@@ -283,7 +289,9 @@ Durable task queries read committed SQLite rows rather than `broadcast` channels
   Each `TaskRecord` is self-contained: rows with `absorbed_by` resolve `text`,
   `reason`, `budget`, and `cause` from their main task row in SQL, while those
   fields are stored only on the main row so large answers and costs are never
-  duplicated. `TaskRecord` also carries the immutable per-task `output_schema`,
+  duplicated. `structured` reports whether the task producing the answer has
+  an output schema. For an absorbed steer this follows its main task, even if
+  the steer requested a different format. `TaskRecord` also carries the immutable per-task `output_schema`,
   `start_sequence` / `end_sequence` sequence bounds, and `cause`
   (`TaskFailureKind`). `orphaned` is computed at query time: `true` for a
   non-terminal record that no live managed worker in this runtime currently owns.
@@ -465,6 +473,104 @@ to terminal states. It never runs implicitly on open or query (there is no `star
   managed queue entries and live-ownership markers are cleared, `task_reconcile_required` is
   set to `false`, and waiters are notified. No worker is started and no old prompt is replayed;
   subsequent `submit_task` requests see model `history` with paired tool calls and results.
+
+## Offline SDK session management
+
+`OfflineSessionManager` (re-exported from `uat_core::session` and defined in
+`session::management`) manages persisted SDK sessions in `<data_dir>/sessions.db`
+without model credentials, `AgentHost`, `AgentSpec`, model backends, or network
+access. `OfflineSessionManager::for_data_directory(data_dir)` targets
+`<data_dir>/sessions.db`; `OfflineSessionManager::from_database_path(path)` targets
+an explicit `sessions.db` file. The constructor is synchronous and does not open or
+touch the database; every query and mutation method is `pub async fn` running SQLite
+work on `tokio-rusqlite` worker threads rather than blocking the caller's executor.
+
+The caller must hold the exclusive data-directory lock for the entire lifetime of
+the manager. The manager never locks the directory itself and never coordinates with
+or attaches to an open online runtime.
+
+Scoping and return conventions shared by all methods:
+
+- Every call takes `project_directory: &Path` and `allowed_owners`. Project keys are
+  canonicalized identically to `Session` (`canonicalize` with path fallback, lossy
+  string) and matched against `sessions.cwd` with `depth = 1`. `allowed_owners` must
+  be non-empty and contain only non-empty, trimmed strings; core does not hardcode
+  owner strings (SDK callers pass `["uat-ffi/2", "uat-ffi/3", "uat-ffi/3/queue"]`).
+- Only sessions with a `session_private_records` row whose `owner` is in
+  `allowed_owners` match. `ManagedSessionSummary.owner` is the first matching key in
+  `allowed_owners` order. Queries never select, decode, or return
+  `session_private_records.payload_json` (binding content), and `ManagedSessionSummary`
+  (`Clone, Debug, PartialEq, Serialize, Deserialize`) serializes only its nine summary
+  fields (`id`, `owner`, `name`, `updated_at`, `provider`, `model`, `thinking`,
+  `preview`, `archived`).
+- Methods accept only exact session IDs (`[A-Za-z0-9_-]+`, rejecting `"latest"` with
+  `Err`) and use equality SQL lookups (prefixes never match). `Err` is returned for
+  invalid arguments (`latest`, invalid ID characters, invalid `allowed_owners`,
+  out-of-range page `limit`), missing database files, non-UAT SQLite files, or SQLite
+  errors. Well-formed exact IDs that do not exist, belong to a different project, or
+  lack an allowed owner return `Ok(None)` on `get`, `history_page`, `rename`, and
+  `set_archived`, with zero writes on mutations.
+
+Methods on `OfflineSessionManager`:
+
+- `list(project_directory, allowed_owners) -> Result<Vec<ManagedSessionSummary>>` and
+  `get(project_directory, id, allowed_owners) -> Result<Option<ManagedSessionSummary>>`
+  are strictly read-only: they open `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`
+  connections with `PRAGMA query_only = ON` and never use `Session::open_at_database`
+  or `open_database`. They never create directories or a missing `sessions.db` file,
+  change permissions, run DDL or WAL pragmas, write resume indexes, bump `updated_at`,
+  or append events or WAL frames. As with standard SQLite `mode=ro` opens on a
+  writable directory, SQLite itself may open or create `-shm` / empty `-wal` reader
+  coordination files on a WAL database; main database bytes, WAL frames, and table
+  rows remain unchanged. `list` filters by project and owner and orders `updated_at DESC,
+  id DESC`. `preview` is truncated in SQL with
+  `substr(json_extract(payload_json, '$.text'), 1, 200)` (`MANAGEMENT_PREVIEW_MAX_CHARS`
+  = 200 Unicode scalars; `"empty session"` when no user text exists) so large user
+  prompts are not materialized into Rust strings. `name` comes from
+  `collaboration_identities`.
+- `history_page(project_directory, id, allowed_owners, after, limit) -> Result<Option<ManagedEventPage>>`
+  is read-only on the same strict connection. `limit` must be `1..=512` (`MAX_EVENT_PAGE`).
+  `after` is the exclusive last-seen sequence; `None` starts at the very first event,
+  which on persisted UAT sessions has `sequence = 0` (callers must use `None`, not
+  `Some(0)`, to start from the beginning). `ManagedEventPage { events, next_after, has_more }`
+  sets `next_after` to `Some(events.last().sequence)` only when `has_more` is true and
+  `None` on the last page. Out-of-range `after` values above `i64::MAX` return an empty
+  non-`has_more` page. Pages read `events` directly by SQL; no `session_resume_index`
+  is written.
+- `rename(project_directory, id, allowed_owners, requested_name) -> Result<Option<String>>`
+  validates and normalizes names with the exact online
+  `validate_collaboration_name` / `normalize_collaboration_name` rules and upserts
+  `collaboration_identities` inside one `IMMEDIATE` transaction, without appending
+  events or bumping `sessions.updated_at`. Uniqueness matches online
+  non-archived session naming within the same project: non-archived root sessions in
+  `project_directory` (excluding the target session itself; archived sessions and
+  other projects do not conflict) collide when another session's ID equals the
+  normalized candidate ignoring ASCII case or another session's normalized name
+  equals the candidate. Conflicts take `name`, then `name 2`, `name 3`, ... exactly as
+  online `AgentHost` naming; each candidate passes `validate_collaboration_name` so an
+  over-length suffixed candidate fails and rolls back the transaction. Returns the
+  stored candidate string, or `Ok(None)` when the target is out of scope (non-SDK and
+  cross-project identity rows are never written).
+- `set_archived(project_directory, id, allowed_owners, archived) -> Result<Option<bool>>`
+  mirrors `Session::set_archived` in one `IMMEDIATE` transaction: if the session is
+  already in the requested state it is a no-op returning `Ok(Some(archived))` (no
+  duplicate event and no `updated_at` change); otherwise it inserts
+  `SessionArchived { archived }` at `head_sequence + 1` and updates
+  `sessions.updated_at`, `head_sequence`, and `archived` with the same SQL as online
+  event appends. Returns `Ok(None)` without any write when the ID is out of scope.
+
+Archive/unarchive never touches `pending_inputs`, `task_records`, private owner
+records, or `session_resume_index`, and never starts a worker, `resume_pending`,
+model calls, or tool execution. Offline archive/unarchive does not implicitly resume
+sessions either. Because `open_task_root` skips trailing `SessionArchived` events to
+check the underlying clean boundary, a clean task session archived and restored
+offline passes `open_task_root` and can accept new `submit_task` calls; an interrupted
+task session remains unclean beneath its archive events, still fails `open_task_root`,
+and still requires `open_task_root_for_reconcile` plus explicit `reconcile_tasks`.
+`open_bound_root` keeps its existing tail check only for ordinary opens of
+task-marked sessions; an ordinary bound root without the task-session marker skips
+trailing archive/unarchive events on resume, but still requires a clean execution
+boundary beneath them.
 
 ## Context
 

@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::builtins::collaboration::CollaborationState;
 use crate::builtins::context::ContextState;
-use crate::catalog::ModelLimits;
+use crate::catalog::{ModelCatalog, ModelLimits};
 use crate::config::AgentEnvironment;
 use crate::config::ConfigManager;
 use crate::model::configured_backend;
@@ -53,27 +53,13 @@ async fn has_task_session_marker(session: &Session) -> bool {
         == Some(&crate::runtime::tasks::task_session_marker_value())
 }
 
-async fn is_clean_session_tail(session: &Session) -> Result<bool> {
-    let tail = session.tail_events(1).await?;
-    Ok(match tail.last() {
-        Some(event) => match event.kind {
-            EventKind::SessionContext { .. } | EventKind::TurnFinished => true,
-            EventKind::Error { .. } => {
-                session.private_record(CLEAN_CANCEL).await == Some(event.sequence.into())
-            }
-            _ => false,
-        },
-        None => false,
-    })
-}
-
-/// Task-session clean check: skip trailing archive/unarchive events, then require a
-/// genuinely clean execution boundary beneath them and current non-archived state.
-async fn is_clean_task_session_tail(session: &Session) -> Result<bool> {
-    if session.is_archived().await {
-        return Ok(false);
-    }
-    let Some(event) = session.last_non_archive_event().await? else {
+async fn is_clean_session_tail(session: &Session, skip_archive: bool) -> Result<bool> {
+    let tail = if skip_archive {
+        session.last_non_archive_event().await?
+    } else {
+        session.tail_events(1).await?.pop()
+    };
+    let Some(event) = tail else {
         return Ok(false);
     };
     Ok(match event.kind {
@@ -353,8 +339,10 @@ struct AgentHostInner {
     mcp_enabled: bool,
     #[cfg(feature = "mcp")]
     extra_mcp: BTreeMap<String, serde_json::Value>,
+    #[cfg(feature = "mcp")]
+    explicit_mcp: Option<BTreeMap<String, serde_json::Value>>,
     environment: Arc<AgentEnvironment>,
-    catalog: Arc<crate::catalog::ModelCatalog>,
+    catalog: tokio::sync::OnceCell<Arc<ModelCatalog>>,
     control: Arc<ControlPlane>,
     cwd: PathBuf,
     active: Mutex<HashMap<String, Weak<AgentInstance>>>,
@@ -421,7 +409,7 @@ impl AgentHost {
         Session::persisted_spec_at_database(self.session_database_path(), id, &self.inner.cwd).await
     }
 
-    async fn manager(&self) -> Result<&Arc<ConfigManager>> {
+    async fn manager(&self, catalog: &Arc<ModelCatalog>) -> Result<&Arc<ConfigManager>> {
         self.inner
             .manager
             .get_or_try_init(|| async {
@@ -429,7 +417,7 @@ impl AgentHost {
                 ConfigManager::load(
                     self.inner.config_dir.clone(),
                     &self.inner.cwd,
-                    self.inner.catalog.clone(),
+                    catalog.clone(),
                     Default::default(),
                 )
                 .await
@@ -635,10 +623,12 @@ impl AgentHost {
         }
         if let Some((owner, value)) = binding {
             if requested.is_some() {
-                let clean = match task_policy {
-                    TaskOpenPolicy::Clean => is_clean_task_session_tail(&session).await?,
-                    _ => is_clean_session_tail(&session).await?,
-                };
+                let marked = has_task_session_marker(&session).await;
+                let clean = is_clean_session_tail(
+                    &session,
+                    !marked || matches!(task_policy, TaskOpenPolicy::Clean),
+                )
+                .await?;
                 let common_valid = !session.is_new()
                     && !session.is_archived().await
                     && expected.as_ref() == Some(&restored)
@@ -653,7 +643,7 @@ impl AgentHost {
                     TaskOpenPolicy::Clean => {
                         anyhow::ensure!(
                             common_valid
-                                && has_task_session_marker(&session).await
+                                && marked
                                 && session.pending_inputs().await?.is_empty()
                                 && clean
                                 && !session.has_unfinished_task_records().await?,
@@ -662,7 +652,7 @@ impl AgentHost {
                     }
                     TaskOpenPolicy::Reconcile => {
                         anyhow::ensure!(
-                            common_valid && has_task_session_marker(&session).await,
+                            common_valid && marked,
                             "session unavailable or incompatible"
                         );
                     }
@@ -989,6 +979,14 @@ impl AgentHost {
         }
         #[cfg(feature = "mcp")]
         if self.inner.mcp_enabled {
+            if let Some(explicit) = &self.inner.explicit_mcp {
+                let mut plugins = crate::builtins::plugins_without_mcp(&self.inner.cwd);
+                plugins.add(crate::builtins::mcp::explicit_mcp_plugin(
+                    &self.inner.cwd,
+                    explicit,
+                ));
+                return plugins;
+            }
             let mut servers = self.inner.extra_mcp.clone();
             servers.extend(options.extra_mcp.clone());
             return crate::builtins::plugins_with_mcp(
@@ -1016,16 +1014,26 @@ impl AgentHost {
             Some(factory) => factory(spec.clone()).await?,
             None => None,
         };
-        let mut startup_notices = self.inner.catalog.warnings().await;
+        let mut startup_notices = Vec::new();
         let (backend, limits, compaction) = if let Some((backend, limits)) = custom {
             (Some(backend), limits, Default::default())
         } else {
-            let manager = self.manager().await?;
+            let catalog = self
+                .inner
+                .catalog
+                .get_or_try_init(|| async {
+                    ModelCatalog::load(&self.inner.config_dir, true)
+                        .await
+                        .map(Arc::new)
+                })
+                .await?;
+            startup_notices = catalog.warnings().await;
+            let manager = self.manager(catalog).await?;
             let active = manager
                 .for_session(&spec.provider, &spec.model, spec.thinking)
                 .await?;
             let (backend, limits, warning) =
-                resolve_session_backend(&active, &self.inner.catalog, session.id(), manager).await;
+                resolve_session_backend(&active, catalog, session.id(), manager).await;
             startup_notices.extend(warning);
             (backend, limits, active.compaction)
         };

@@ -12,6 +12,8 @@ mod project;
 pub(crate) mod tool_search;
 pub(crate) mod traditional;
 
+pub use traditional::guarded_bash_tool;
+
 #[cfg(feature = "mcp")]
 pub use mcp::authorize_oauth;
 #[cfg(feature = "cli")]

@@ -58,8 +58,89 @@ try {
 }
 ```
 
-`dist/index.d.ts` describes `openSession`, `SessionOpenError`, `startTurn` and
-all result types. Sessions support sequential `run`, explicit `submit` IDs,
+### Streaming agent v3
+
+For real-time updates and per-call tool approvals on built-in tools, use
+`startAgentTurn` (one-shot, closes before resolving) or `openAgentSession`
+(multi-turn with strict `resume: session.id`):
+
+```js
+import { startAgentTurn } from '@4fu/uat-sdk';
+
+const result = await startAgentTurn({
+  model, endpoint, key, cwd,
+  data: privateDataDirectoryOutsideCwd,
+  tools: ['read', 'bash'],
+  prompt: 'Run the tests and report the summary.',
+  approve: request => request.name === 'bash' && String(request.arguments.command).startsWith('npm test'),
+});
+```
+
+`tools` is an array of distinct names from built-ins `read`, `write`, `edit`,
+`bash`, `grep`, `apply_patch` or names declared in `customTools` (default `[]`).
+`customTools` entries `{ name, description, parameters, execute }` register async
+host functions (or use `defineCustomTool`): after `approve` permits the call and
+the worker validates schema arguments, `execute(args, { inputId, signal })` runs
+only on a `CALLBACK` frame and returns `{ ok: true, content, images? }` or
+`{ ok: false, message }`. Handler exceptions return a fixed generic error to the
+model (never raw exception text); late replies after cancel/close are ignored;
+`signal` aborts on cancel/close. See `examples/ask-user.mjs` on GitHub.
+
+**Every selected tool call needs a
+decision:** only a resolved literal `true` from `approve` permits execution;
+a missing approver, exceptions, rejections and any non-`true` value deny.
+Set `imageInput: true` and pass `[{ type: 'text', text }, { type: 'image', mimeType, data }]`
+to send images. Approval arguments are deeply frozen and independently cloned
+per recipient; `stream()` and native TSFN update queues are bounded (excess
+updates coalesce into `gap`; approvals, callbacks and `final` are never dropped).
+`onEvent` or `session.stream()` deliver real-time `update`
+(`persisted`, `transient` or `gap`), `approval` and `final` events. Per-input
+`outputSchema` (omit or `null` for text) returns `{ status: 'completed', text, value }`
+on validated success, or `'invalid_schema'` (`FINAL.status` 7, no model call) /
+`'invalid_output'` (`FINAL.status` 6) as non-call, non-poisoning final statuses
+that are never auto-retried. Per-task `budget` (`maxModelCalls`/`maxTokens` safe integers >= 0,
+finite nonneg `maxCostUsd`/`pricing` rates, `'auto'|'unknown'` or explicit four rates;
+omit/`null` restores unlimited auto-pricing) exposes `result.budget` (plus `update:'budget'`
+event) and independent `budget_exceeded` (`FINAL.status` 8) status, all preserved under
+slow reads and never auto-retried. Opt-in `hooks: { beforeInput, beforeModel, timeoutMs }`
+registers independent async gates per open handle (explicit `true` only; never mixed with
+`approve`), yielding `hook_denied` (9) or `hook_timeout` (10) on `FINAL.status`, `cancelled` (3)
+on cancel, and requiring explicit `hooks` on reopen. `hooks` must be a plain object with
+only `beforeInput`, `beforeModel`, `timeoutMs` keys: unknown keys (such as `before_model`
+or `beforeModle`) or non-plain records throw `TypeError` before opening any session or
+making a model request. Opt-in `queue: true` opens a task-queue session
+(`AgentQueueSession` with `submit`/`run` with `mode: 'prompt'|'steer'`, `getTask`/`waitTask`/
+`listTasks`/`cancelTask`/`reconcile`, `shutdown`) using one persistent `next_ex` reader,
+`opId` routing and exact decimal-string 64-bit IDs (`interrupted` and `unexecuted` stay
+distinct from `failed` and are never auto-retried); `reconcileOnly: true` (with `resume`)
+opens inspection/reconcile-only handles. `queue: true` runs against the durable task
+ledger in bundled `uat-worker` from native revision `59851f0`+ (earlier workers reject
+`queue: true` at open with `SessionOpenError('failed')` and clean teardown); default
+`queue: false` is unchanged. On real workers, targeted cancellation lets the next queued
+task run while a failed turn leaves skipped tasks `'unexecuted'` (distinct from
+`'failed'`), and unclean sessions require `reconcileOnly` + `reconcile()` before a clean
+`queue: true` resume.
+Offline `manageSessions({ cwd, data, command })` directly links `uat_v3_manage` from
+the paired library and runs it on a dedicated background thread (request JSON has
+only `cwd`, `data`, `command`; buffers freed once via `uat_v3_free`): `list`/`history`
+paginate with string `after`/`next_after` and `limit` 1..100 (default 50; first history
+event `sequence: 0`), `rename` returns `{ name }` and `archive`/`restore` return
+`{ archived }`. Close all sessions on the same `data` directory before calling;
+directory lock conflicts and other store errors return `FAILED (2)` (`ManageError`
+`code: 'failed'`, `statusCode: 2`) and invalid syntax returns `INVALID (1)`; after
+`UNKNOWN` read back state first. Errors are never automatically retried.
+Cancel via
+`submission.cancel()`, `cancelTask({opId}|{inputId})`, `command({op:'cancel',...})` or `AbortSignal`
+(default mode: scoped to that input ID; queue mode: scoped to that handle-local `opId` or exact durable
+`inputId`). On queue handles every accepted cancel synchronously voids pending host tokens, aborts
+in-flight callback/hook signals and blocks late `decide`/`respond` without touching neighbor tasks or
+an absorbed steer's main task; `cancelTask` rejects extra keys (`op`, `input_id`, etc.) with `TypeError`
+before FFI. An `'unknown'`
+turn poisons the session — close and reconcile history, never auto-retry.
+`dist/index.d.ts` and the source `README.md` on GitHub describe all v3 types.
+
+`dist/index.d.ts` describes `openSession`, `SessionOpenError`, `startTurn`,
+`startAgentTurn`, `openAgentSession` and all result types. v2 `Session` supports sequential `run`, explicit `submit` IDs,
 `AbortSignal` cancellation and strict `resume: session.id`. One outstanding turn
 is allowed per handle; use distinct data directories for parallel sessions.
 Strict resume requires matching cwd/model/tools/endpoint, an idle compatible
@@ -93,6 +174,10 @@ text, timeouts or worker death.
   denied by Unix device/inode or Windows volume/file ID. Reads use checked
   regular-file handles. Use an appropriately isolated process and a trusted
   endpoint. Default tools are none; inherited properties do not opt in.
+- Tool approval on v3 is not a sandbox: shell commands and file tools reach
+  anything the worker can access, including paths outside `cwd`. Unselected
+  tools are refused; selected tools run only after your `approve` returns
+  literal `true`. Updates, replay and model text never grant permission.
 - Use the Node main thread only. `worker_threads` may import the package but
   cannot open sessions or start turns. For containment, use separate OS
   processes. `startTurn` uses libuv pool threads; bound concurrent v1 turns.

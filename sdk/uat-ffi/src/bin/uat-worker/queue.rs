@@ -41,6 +41,7 @@ fn record(task: &TaskRecord) -> Value {
     json!({"input_id":Id(task.input_id),"kind":task.kind,"state":task.state.as_str(),
         "status":status(task),"absorbed_by":task.absorbed_by.map(Id),"text":task.text,
         "reason":task.reason,"budget":task.budget.as_ref().map(budget_json),
+        "structured":task.structured,
         "output_schema":task.output_schema,"start_sequence":task.start_sequence,
         "end_sequence":task.end_sequence,"orphaned":task.orphaned})
 }

@@ -172,7 +172,40 @@ pub struct Request {
 #[serde(untagged)]
 pub enum Open {
     Agent { v3: Box<AgentOptions> },
+    Manage { manage: Management },
     Legacy(Request),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Management {
+    pub cwd: String,
+    pub data: String,
+    pub command: SessionCommand,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionCommand {
+    List {
+        after: Option<String>,
+        limit: Option<usize>,
+    },
+    History {
+        session_id: String,
+        after: Option<String>,
+        limit: Option<usize>,
+    },
+    Rename {
+        session_id: String,
+        name: String,
+    },
+    Archive {
+        session_id: String,
+    },
+    Restore {
+        session_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

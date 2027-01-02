@@ -25,7 +25,7 @@ from npm or `uat-sdk` from PyPI. Python imports `uat`. No Python sdist is publis
 
 ## Run the Linux fixture
 
-From `sdk/uat-ffi` with stable Rust, a C11 compiler and Python 3, build with the SDK's lockfile. With those dependencies cached:
+From `sdk/uat-ffi` with stable Rust, a C11 compiler and Python 3 with `psutil`, build with the SDK's lockfile. With those dependencies cached:
 
 ```sh
 cargo build --locked --offline
@@ -37,9 +37,23 @@ python3 tests/v3.py
 python3 tests/callback.py
 python3 tests/queue_transport.py
 python3 tests/task_queue.py
+python3 tests/management.py target/debug
 ```
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
+
+## Offline session management
+
+Close sessions using the data directory first. `uat_v3_manage(request_json, &bytes, &len)` uses a short-lived worker and the same exclusive directory lock as an agent. It needs no model, credentials, or open handle. Supply absolute `cwd` and `data` and a `command` object, for example `{"cwd":"/work/project","data":"/private/app","command":{"op":"list","limit":10}}`. Only SDK roots for that project are visible. The caller must isolate tenants in separate private data directories.
+
+| Command | JSON result |
+| --- | --- |
+| `{"op":"list"}` | `sessions`, `has_more`, `next_after`. Each summary includes `id`, `name`, `archived` and `owner` (`uat-ffi/2`, `uat-ffi/3` or `uat-ffi/3/queue`). |
+| `{"op":"history","session_id":"..."}` | `events` in sequence order, `has_more`, `next_after`. Events include sensitive prompts and tool data. Do not execute replayed events. |
+| `{"op":"rename","session_id":"...","name":"Review"}` | `name` as stored, including a suffix for conflicts. |
+| `{"op":"archive","session_id":"..."}` or `{"op":"restore","session_id":"..."}` | `archived` after the change. Restore does not run pending work or repair interrupted turns. |
+
+Use exact IDs. For list and history, `limit` defaults to 50 (1 through 100). Pass the returned string `next_after` as `after` while `has_more` is true. Each call reads the current store. Restart pagination after changes. Free a successful result exactly once with `uat_v3_free(bytes,len)`. Invalid request syntax returns `INVALID`. An unavailable store, ownership conflict, inaccessible session or oversized record returns `FAILED`. After `UNKNOWN`, read back the state before retrying a mutation.
 
 ## Streaming agent v3
 
@@ -112,8 +126,10 @@ Targeted cancellation lets the next queued task run. A queued task cancelled bef
 
 Example task record (nullable fields use JSON null). `status` follows the v3 terminal codes and is null until terminal. `unexecuted` and `interrupted` use `FAILED`. `budget` is null or an object with `usage` and `exceeded` as in [task budgets](#task-budgets). Sequence bounds are inclusive.
 
+Decode successful `text` as JSON when `structured` is true. This flag follows the main task for an absorbed steer. `output_schema` always preserves the individual input's requested schema.
+
 ```json
-{"input_id":"42","kind":"prompt","state":"completed","status":0,"absorbed_by":null,"text":"Done","reason":null,"budget":null,"output_schema":null,"start_sequence":8,"end_sequence":12,"orphaned":false}
+{"input_id":"42","kind":"prompt","state":"completed","status":0,"absorbed_by":null,"text":"Done","reason":null,"budget":null,"structured":false,"output_schema":null,"start_sequence":8,"end_sequence":12,"orphaned":false}
 ```
 
 `uat_v3_shutdown` stops admission, cancels outstanding work and wakes an idle reader. Drain through `CLOSED` before exclusive `close`, or close exclusively to discard unread frames. A transport failure leaves outcomes uncertain. **Never resubmit automatically.** Reopening does not run pending tasks. For an unclean session open with `queue:true`, `reconcile_only:true` and `resume`, inspect `get`, `wait` or `list`, and explicitly `reconcile`. Orphaned `running` and `absorbed` tasks become `interrupted` because their outcomes are unknown. Queued tasks become `unexecuted`. Cancelled tasks stay `cancelled`. Close and reopen normally before submitting again.
@@ -212,8 +228,14 @@ SQLite runs there, not in the host proxy. There is no in-process fallback.
   disabled. Local named pipes have non-inheritable endpoints and mutual PID
   checks; `UAT_WORKER_PIPE` in the child environment carries their generated
   name, not credentials. Blocked pipe I/O uses helper threads.
-  Termination uses `TerminateProcess`, not a Job Object or a descendant-tree
-  containment guarantee. Private paths reject reparse points and linked or
+  The host terminates the worker with `TerminateProcess`. The v3 `bash` tool
+  starts `WindowsPowerShell\v1.0\powershell.exe` under `GetSystemDirectoryW()`
+  without searching `PATH` or the working directory. The worker assigns the
+  shell to a kill-on-close Job Object after spawn and before sending the script.
+  This leaves a startup window before assignment. After approval the SDK loads
+  the Utility and Management modules from their manifests under `$PSHOME`
+  before sending the approved text. This avoids slow command discovery with
+  a cold module analysis cache. Private paths reject reparse points and linked or
   nonregular private files. Read protection compares local-volume identity
   (volume serial and file ID); network/UNC redirectors are not supported.
   `read` reads the checked regular-file handle directly.
@@ -226,6 +248,16 @@ On Unix, hosts must allow child spawning/reaping, must not ignore `SIGCHLD` or
 reap SDK children, and must not fork and retain copies of live handle sockets.
 Linux containers need an init that reaps orphans. On every platform the host
 must preserve SDK ownership of the child and transport handles.
+
+When v3 enables `bash` on Unix, a separate supervisor starts the shell in
+the supervisor's own session and process group. It kills that group when
+the shell exits or the worker closes its control socket, including on
+timeout, cancellation and worker death. Background jobs in that group
+cannot be used as persistent services. Cleanup is asynchronous. A terminal
+frame does not certify that every child has been reaped. An init that does
+not reap orphans can accumulate zombies. Processes that leave the group
+escape this cleanup, and a command can interfere with its supervisor.
+This is not a sandbox.
 
 The ABI waits for a matching protocol hello before sending request bytes
 (including credentials) over private IPC (Unix worker fd 0; Windows named pipes).
@@ -284,7 +316,7 @@ Use valid aligned pointers, disjoint writable outputs and ordinary native thread
 
 `uat_v2_open` uses the same inputs as start, replacing prompt with a nullable resume ID. NULL creates and persists a fresh root before readiness. Copy the returned NUL-terminated session ID before close. A non-null ID must identify an existing unarchived v2 root with the same working directory, model, tools and exact endpoint string. Only an endpoint digest goes in the binding. Credentials can rotate; the host must enforce tenant identity and endpoint trust. The digest is neither authentication nor a guarantee of the same upstream account.
 
-Resume never selects `latest`, creates a missing session or replays pending input. It rejects pending work and any tail except initial context, a finished turn or a specifically recorded clean cancellation. Core checks that the persisted event sequence advanced beyond the pre-submit head, matches this submission's reply and has no pending input. When a typed cancellation added only a single error before delivery, core records its exact sequence privately before acknowledging it. A missing or stale marker cannot authorize a trailing error. A crash before that write can still block resume. A failed open can initialize store metadata or leave a created session if readiness was lost. This is not crash recovery.
+Resume never selects `latest`, creates a missing session or replays pending input. It rejects pending work. After skipping trailing archive and restore events, the last event must be initial context, a finished turn or a specifically recorded clean cancellation. Core checks that the persisted event sequence advanced beyond the pre-submit head, matches this submission's reply and has no pending input. When a typed cancellation added only a single error before delivery, core records its exact sequence privately before acknowledging it. A missing or stale marker cannot authorize a trailing error. A crash before that write can still block resume. A failed open can initialize store metadata or leave a created session if readiness was lost. This is not crash recovery.
 
 1. `uat_v2_submit` copies a nonempty prompt and returns a handle-local increasing ID once sent. This does not confirm durable acceptance. Only one submission may be outstanding until wait consumes it. Competing submissions return `BUSY`. A new handle starts its IDs over.
 2. Submit, wait and cancel may overlap. `uat_v2_cancel` latches only for the outstanding ID. Late cancellation cannot change a settled result or interrupt the next submission. A stale ID or duplicate waiter returns `INVALID`.
