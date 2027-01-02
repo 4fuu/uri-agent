@@ -204,6 +204,10 @@ pub enum SessionCommand {
         after: Option<String>,
         limit: Option<usize>,
     },
+    Fork {
+        session_id: String,
+        through: Id,
+    },
     Rename {
         session_id: String,
         name: String,

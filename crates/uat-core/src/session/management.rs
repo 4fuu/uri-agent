@@ -195,6 +195,86 @@ impl OfflineSessionManager {
             .context("cannot read managed session history read-only")
     }
 
+    /// Create an independent root from a complete prefix of a bound session.
+    /// The caller supplies only owners whose binding is valid on a new root.
+    pub async fn fork(
+        &self,
+        project_directory: &Path,
+        id: &str,
+        allowed_owners: &[impl AsRef<str>],
+        through: u64,
+    ) -> Result<Option<String>> {
+        use crate::runtime::tasks::TASK_SESSION_MARKER;
+        validate_exact_id(id)?;
+        let owners = validate_allowed_owners(allowed_owners)?;
+        let project = project_key(project_directory)?;
+        let id = id.to_owned();
+        let through = i64::try_from(through)?;
+        let connection = self.open_writable().await?;
+        connection
+            .call(move |db| {
+                with_immediate_transaction(db, |tx| {
+                    let Some((_, head)) = load_scoped_archive_state(&tx, &project, &id, &owners)?
+                    else {
+                        return Ok(None);
+                    };
+                    if through < 1 || through > head {
+                        return Ok(None);
+                    }
+                    let mut records = tx.prepare(
+                    "SELECT owner, payload_json FROM session_private_records WHERE session_id=?1",
+                )?.query_map([&id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                    .collect::<SqlResult<Vec<_>>>()?;
+                    records.retain(|(owner, _)| {
+                        owner == TASK_SESSION_MARKER || owners.contains(owner)
+                    });
+                    if records
+                        .iter()
+                        .filter(|(owner, _)| owner != TASK_SESSION_MARKER)
+                        .count()
+                        != 1
+                    {
+                        return Ok(None);
+                    }
+                    let Some(spec) = fork_spec(&tx, &id, through)? else {
+                        return Ok(None);
+                    };
+                    let new_id = super::new_session_id();
+                    records.push((
+                        "uat-core/fork/v1".into(),
+                        serde_json::json!({
+                            "session_id":id, "through":through.to_string()
+                        })
+                        .to_string(),
+                    ));
+                    super::insert_prepared_session(
+                        &tx,
+                        &new_id,
+                        &Utc::now().to_rfc3339(),
+                        &project,
+                        &spec,
+                        through,
+                        &[],
+                        &records,
+                        false,
+                    )?;
+                    let copied = tx.execute(
+                        "INSERT INTO events (session_id, sequence, at, kind, payload_json)
+                     SELECT ?1, sequence, at, kind, payload_json FROM events
+                     WHERE session_id=?2 AND sequence<=?3 ORDER BY sequence",
+                        params![new_id, id, through],
+                    )?;
+                    if copied as u64 != through as u64 + 1 {
+                        return Err(SqliteError::StatementChangedRows(copied));
+                    }
+                    tx.commit()?;
+                    Ok(Some(new_id))
+                })
+            })
+            .await
+            .context("cannot fork managed session")
+    }
+
     /// Assign a collaboration name using the same validation, normalization, and
     /// non-archived project-session uniqueness rules (case-insensitive normalized
     /// name or session-ID collision -> `name 2`, `name 3`, ...) as online
@@ -370,6 +450,83 @@ impl OfflineSessionManager {
 }
 
 type SqlResult<T> = std::result::Result<T, SqliteError>;
+
+fn fork_spec(
+    tx: &Transaction<'_>,
+    id: &str,
+    through: i64,
+) -> SqlResult<Option<crate::types::AgentSpec>> {
+    use rig::message::{AssistantContent, Message, UserContent};
+    use std::collections::HashSet;
+    let mut query = tx.prepare(
+        "SELECT sequence, at, payload_json FROM events WHERE session_id=?1 AND sequence<=?2 ORDER BY sequence",
+    )?;
+    let mut spec = None;
+    let mut context = false;
+    let mut calls = HashSet::new();
+    let mut visible = HashSet::new();
+    for (index, row) in query
+        .query_map(params![id, through], stored_event_from_row)?
+        .enumerate()
+    {
+        let event = row?;
+        if event.sequence != index as u64 {
+            return Ok(None);
+        }
+        let last = event.sequence == through as u64;
+        match event.kind {
+            EventKind::SessionCreated { spec: root }
+                if index == 0 && root.parent_session_id.is_none() =>
+            {
+                spec = Some(root)
+            }
+            EventKind::SessionContext { .. } if index == 1 => context = true,
+            EventKind::TurnFinished if calls.is_empty() && visible.is_empty() && context => (),
+            EventKind::SessionCreated { .. }
+            | EventKind::SessionContext { .. }
+            | EventKind::AgentSpecUpdated { .. }
+            | EventKind::TurnFinished => return Ok(None),
+            _ if last => return Ok(None),
+            EventKind::ToolCall { call_id, name, .. } => {
+                if !visible.insert((call_id, name)) {
+                    return Ok(None);
+                }
+            }
+            EventKind::ToolResult { call_id, name, .. } => {
+                if !visible.remove(&(call_id, name)) {
+                    return Ok(None);
+                }
+            }
+            EventKind::ModelMessage {
+                message: Message::Assistant { content, .. },
+            } => {
+                for item in content {
+                    if let AssistantContent::ToolCall(call) = item
+                        && !calls.insert((call.id.to_string(), call.function.name))
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            EventKind::ModelMessage {
+                message: Message::User { content },
+            } => {
+                for item in content {
+                    if let UserContent::ToolResult(result) = item
+                        && !calls.remove(&(result.call.to_string(), result.name))
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+            _ => (),
+        }
+        if last {
+            return Ok(spec);
+        }
+    }
+    Ok(None)
+}
 
 async fn ensure_existing_regular_file(path: &Path) -> Result<()> {
     let metadata = fs::metadata(path)

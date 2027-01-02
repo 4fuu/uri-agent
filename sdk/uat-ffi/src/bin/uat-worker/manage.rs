@@ -84,6 +84,14 @@ pub(super) async fn run(request: &Management) -> Result<Value, i32> {
                 json!({"events": events, "has_more": more, "next_after": cursor.filter(|_| more).map(|n| n.to_string())}),
             )
         }
+        SessionCommand::Fork { session_id, through } => {
+            let id = store
+                .fork(cwd, session_id, OWNERS, through.0)
+                .await
+                .map_err(|_| FAILED)?
+                .ok_or(FAILED)?;
+            Ok(json!({"session_id":id, "source_session_id":session_id, "through":through}))
+        }
         SessionCommand::Rename { session_id, name } => {
             let name = store
                 .rename(cwd, session_id, OWNERS, name)

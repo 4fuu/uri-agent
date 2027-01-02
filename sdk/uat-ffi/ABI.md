@@ -50,6 +50,7 @@ Close sessions using the data directory first. `uat_v3_manage(request_json, &byt
 | --- | --- |
 | `{"op":"list"}` | `sessions`, `has_more`, `next_after`. Each summary includes `id`, `name`, `archived` and `owner` (`uat-ffi/2`, `uat-ffi/3` or `uat-ffi/3/queue`). |
 | `{"op":"history","session_id":"..."}` | `events` in sequence order, `has_more`, `next_after`. Events include sensitive prompts and tool data. Do not execute replayed events. |
+| `{"op":"fork","session_id":"...","through":"12"}` | New `session_id`, `source_session_id` and inclusive `through` sequence as a decimal string. Select the initial `session_context` or a completed `turn_finished` in history. Resume the new root with the original configuration. The frozen prompt and earlier events carry over, but the name, task ledger, pending work and files do not. No tools run and no files are restored. |
 | `{"op":"rename","session_id":"...","name":"Review"}` | `name` as stored, including a suffix for conflicts. |
 | `{"op":"archive","session_id":"..."}` or `{"op":"restore","session_id":"..."}` | `archived` after the change. Restore adds a suffix to the restored name if it conflicts with an active session. It does not run pending work or repair interrupted turns. |
 

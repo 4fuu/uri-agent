@@ -19,6 +19,9 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         messages = request['messages']
+        if question == 'continue branch':
+            assert any(m.get('tool_call_id') == 'call' and 'Wrote' in str(m) for m in messages)
+            assert any(m['role'] == 'assistant' and m.get('content') == '23' for m in messages)
         if question == 'rules':
             assert ('fixture-rule' in str(messages[0])) == enabled
             assert 'changed-rule' not in str(messages[0])
@@ -268,7 +271,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         shutdown()
     print('persistent task identity and cancellation before reading ACCEPTED passed')
 
-    with session(tools=['write']):
+    with session(tools=['write']) as source_id:
         question, answer, structured = 'write a file', None, True
         main = submit(question, budget=dict(max_model_calls=2), output_schema=schema)
         primary = accepted(main)
@@ -297,6 +300,29 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         assert finals[steer][-1]['budget'] == finals[main][-1]['budget']
         shutdown()
     print('approved write and absorbed steer share main answer/budget, child cancel preserved parent')
+
+    end = finals[main][-1]['end_sequence']
+    request = dict(cwd=str(cwd), data=opts['data'], command=dict(op='fork', session_id=source_id, through=str(end)))
+    partial = dict(request, command=dict(request['command'], through=str(end - 1)))
+    assert subprocess.run([exe, 'manage'], input=json.dumps(partial), text=True, timeout=10).returncode == 2
+    branch = json.loads(subprocess.check_output([exe, 'manage'], input=json.dumps(request), text=True, timeout=10))
+    assert branch['source_session_id'] == source_id and branch['through'] == str(end)
+    assert branch['session_id'] != source_id
+    (cwd / 'queue.txt').write_text('later edit')
+    with session(resume=branch['session_id'], tools=['write']):
+        assert command('list')['tasks'] == []
+        question, answer, structured = 'continue branch', 'independent', False
+        op = submit(question)
+        task = accepted(op)
+        expect(op, 4, task)
+        decide(op, 0)
+        server.handle_request()
+        assert expect(op, 0, task)['text'] == answer
+        shutdown()
+    assert (cwd / 'queue.txt').read_text() == 'later edit'
+    with session(resume=source_id, tools=['write']):
+        assert len(command('list')['tasks']) == 2
+        shutdown()
 
     for code in (6, 8, 9, 10):
         with session(hooks=dict(before_model=True, timeout_ms=300 if code == 10 else 5000)):

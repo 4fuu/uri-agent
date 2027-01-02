@@ -103,6 +103,12 @@ cancellation that added exactly one error and left no pending input writes
 that record. It never drains pending work.
 Binding data is stored as JSON, so keep secrets out of it.
 
+`OfflineSessionManager::fork` creates an independent root at the initial
+`SessionContext` or a `TurnFinished` with paired tool calls and results. The
+caller holds the exclusive store lock and supplies the allowed binding owners.
+The new root keeps the original event prefix, frozen prompt and binding, with
+its own ID and empty queue. Forking neither runs tools nor changes project files.
+
 ## Task budgets
 
 Hosts embedding the Rust library can limit model requests, reported token

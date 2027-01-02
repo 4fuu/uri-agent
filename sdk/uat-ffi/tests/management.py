@@ -103,4 +103,13 @@ with tempfile.TemporaryDirectory() as tmp:
     manage('history', expected=2, session_id=ids[0])
     manage('archive', expected=2, session_id=ids[0])
     manage('rename', expected=2, session_id=ids[0], name='Wrong owner')
+    manage('fork', expected=2, session_id=ids[0], through='1')
+    manage('fork', expected=2, project=other, session_id=ids[1], through='1')
+    manage('fork', expected=1, session_id=ids[1], through='01')
+    manage('fork', expected=2, session_id=ids[1], through='2')
+    assert len(manage('list')['sessions']) == 1
+    branch = manage('fork', session_id=ids[1], through='1')['session_id']
+    assert branch not in ids
+    assert manage('history', session_id=branch)['events'] == history[:2]
+    assert session(True, branch) == branch
     print('Offline lists, history, ownership, locking, rename, archive, restore and resume passed')

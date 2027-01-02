@@ -6,13 +6,23 @@
 
 static char line[4 * 1024 * 1024 + 1];
 
-int main(void) {
+int main(int argc, char **argv) {
     uat_v3_session *session;
     const char *sid;
     uint8_t tokens[128][32];
     unsigned count = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     assert(fgets(line, sizeof line, stdin));
+    if (argc == 2 && !strcmp(argv[1], "manage")) {
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        int status = uat_v3_manage(line, &bytes, &len);
+        if (bytes) {
+            fwrite(bytes, 1, len, stdout);
+            uat_v3_free(bytes, len);
+        }
+        return status;
+    }
     int rc = uat_v3_open(line, &session, &sid);
     printf("%d %s\n", rc, sid ? sid : "");
     if (rc) return 0;
