@@ -2,7 +2,7 @@ THIRD-PARTY LICENSES AND ATTRIBUTION INDEX (DRAFT)
 ========================================================================
 Bundle: client-only
 Purpose: Historical Linux client-only linker inspection. This subset cannot cover a distribution package.
-Manifest SHA-256: c58c7760f827e4209370c396dd721929f9cc7332d1366d7ee9796a94c7bd5513
+Manifest SHA-256: 2f8565632db8a80f6c260b43d9c38760baa3a6ae95fe9332d08dc30113e9bfaa
 Notice: Technical draft third-party license and attribution materials generated from hash-pinned sources. This is NOT legal advice; items listed under professional judgment require review by qualified counsel before publication.
 IMPORTANT WARNING: Client .so alone cannot execute turns: src/lib.rs spawns uat-worker beside the resolved .so via dladdr. verify_sdk_licenses.py rejects this bundle when uat-worker or uat.node is present. Use worker-and-client (Python/C) or node-native (Node) for redistributed SDKs.
 
