@@ -618,11 +618,15 @@ See `examples/queue.mjs` for a complete runnable example.
     cooperative work without waiting for worker `RESULT`/`FINAL`). Late resolutions
     of in-flight `approver`/`execute`/hook promises never call `uat_v3_decide` or
     `uat_v3_respond` after cancel. Queue handles never call `uat_v3_cancel`.
-  - **Isolation:** local cancellation only touches the cancelled target's operations:
-    `opId` cancel matches only that `opId`; `inputId` cancel matches only local turns
-    with that exact durable `inputId` string (and latches the target `inputId` so an
-    `ACCEPTED` frame that was already queued in native TSFN unread by JS still marks
-    its `opId` cancelled upon binding, before subsequent host frames run). Neighboring
+  - **Isolation:** local cancellation only touches tasks that already exist at the
+    time of the call: `opId` cancel matches only that `opId`; `inputId` cancel matches
+    local turns that already exist in JS with that exact durable `inputId` string, plus
+    existing local turns whose `ACCEPTED` was still unread at cancel time whose
+    subsequent binding matches that `inputId` (tracked per existing turn and cleared
+    once bound or settled). An `inputId` that has no matching existing task (for
+    example a future ID whose native cancel fails with `FAILED`) is **never latched**,
+    so later submissions or submissions after a failed cancel are never affected and
+    pending tracking never accumulates. Neighboring
     tasks' approvals, callbacks, hooks, `input_id=0` hooks and signals are untouched,
     and cancelling an absorbed steer (by its `opId` or its own durable `inputId`)
     never aborts or cancels the main task it was absorbed into (`absorbed_by`).
