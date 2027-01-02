@@ -590,6 +590,8 @@ export interface AgentTaskRecord {
   readonly reason: unknown;
   readonly budget: TaskBudgetReport | null;
   readonly output_schema: unknown;
+  /** Native ledger flag for schema applicability to result; falls back to submission option when absent. */
+  readonly structured?: boolean;
   readonly start_sequence: number | null;
   readonly end_sequence: number | null;
   readonly orphaned: boolean;
@@ -869,6 +871,7 @@ const HOST_TOOL_INVALID_JSON = '{"ok":false,"message":"Invalid host tool result"
 const HOST_TOOL_REQUEST_INVALID_JSON = '{"ok":false,"message":"Invalid host tool request"}';
 const HOST_TOOL_TOO_LARGE_JSON = '{"ok":false,"message":"Host tool result exceeds size limit"}';
 const HOST_TOOL_IMAGE_DISABLED_JSON = '{"ok":false,"message":"Host tool images require imageInput"}';
+const HOST_TOOL_UNSAFE_ARGS_JSON = '{"ok":false,"message":"Tool arguments contain numbers outside JavaScript safe integer range"}';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -1223,6 +1226,45 @@ interface V3TurnRecord {
   budgetReport: TaskBudgetReport | undefined;
 }
 
+function hasLossyNumbers(jsonText: string): boolean {
+  const len = jsonText.length;
+  let i = 0;
+  while (i < len) {
+    const ch = jsonText.charCodeAt(i);
+    if (ch === 0x22) {
+      i++;
+      while (i < len) {
+        const c = jsonText.charCodeAt(i);
+        if (c === 0x5c) {
+          i += 2;
+          continue;
+        }
+        i++;
+        if (c === 0x22) break;
+      }
+      continue;
+    }
+    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+      const start = i;
+      i++;
+      while (i < len) {
+        const c = jsonText.charCodeAt(i);
+        if ((c >= 0x30 && c <= 0x39) || c === 0x2e || c === 0x65 || c === 0x45 || c === 0x2b || c === 0x2d) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      const num = Number(jsonText.slice(start, i));
+      if (!Number.isFinite(num)) return true;
+      if (Number.isInteger(num) && !Number.isSafeInteger(num)) return true;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
 function normalizeHostResultJson(value: unknown, imageInputEnabled: boolean): string {
   try {
     if (!isPlainRecord(value)) return HOST_TOOL_INVALID_JSON;
@@ -1406,9 +1448,10 @@ function openDefaultAgentSession(options: AgentSessionOptions, optionsJson: stri
     const startApproval = (inputId: number, token: Uint8Array, data: string | undefined, turn: V3TurnRecord) => {
       let parsed: unknown;
       try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+      const lossyArgs = typeof data === 'string' && hasLossyNumbers(data);
 
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
-          !isPlainRecord(parsed.arguments) || closedFlag || turn.settled || cancelledInputs.has(inputId)) {
+          !isPlainRecord(parsed.arguments) || closedFlag || turn.settled || cancelledInputs.has(inputId) || lossyArgs) {
         // Malformed requests never reach user approvers and can never be permitted.
         if (!closedFlag && !cancelledInputs.has(inputId)) {
           try { handle.decide(inputId, token, false); } catch {}
@@ -1457,6 +1500,10 @@ function openDefaultAgentSession(options: AgentSessionOptions, optionsJson: stri
       try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
 
       if (closedFlag || turn.settled) return;
+      if (typeof data === 'string' && hasLossyNumbers(data)) {
+        deliverHostResponse(inputId, token, HOST_TOOL_UNSAFE_ARGS_JSON);
+        return;
+      }
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
           !isPlainRecord(parsed.arguments) || !customPlan.handlers.has(parsed.name)) {
         deliverHostResponse(inputId, token, HOST_TOOL_REQUEST_INVALID_JSON);
@@ -2012,6 +2059,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     const pendingCallbacks = new Set<QueuePendingCallback>();
     const pendingHooks = new Set<QueuePendingHook>();
     const cancelledOps = new Set<string>();
+    const cancelledDurableIds = new Set<string>();
     let closedFlag = false;
     let shutdownFlag = false;
     let streamEndedFlag = false;
@@ -2074,6 +2122,17 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       for (const entry of [...pendingHooks]) disposeHookEntry(entry);
     };
 
+    const markLocalCancelled = (opId: string) => {
+      invalidateApprovalsForOp(opId);
+      invalidateCallbacksForOp(opId);
+      invalidateHooksForOp(opId);
+      const turn = turns.get(opId);
+      if (turn !== undefined && !turn.settled) {
+        turn.cancelRequested = true;
+        cancelledOps.add(opId);
+      }
+    };
+
     const noteTurnInputId = (turn: QueueTurnRecord, inputId: string) => {
       if (!isCanonicalDecimalId(inputId)) return;
       if (turn.inputId !== inputId) {
@@ -2092,20 +2151,11 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
         inputIdToOps.set(inputId, set);
       }
       set.add(turn.opId);
-    };
-
-    const markLocalCancelled = (opId: string) => {
-      invalidateApprovalsForOp(opId);
-      invalidateCallbacksForOp(opId);
-      invalidateHooksForOp(opId);
-      const turn = turns.get(opId);
-      if (turn !== undefined && !turn.settled) {
-        turn.cancelRequested = true;
-        cancelledOps.add(opId);
-      }
+      if (cancelledDurableIds.has(inputId)) markLocalCancelled(turn.opId);
     };
 
     const markLocalCancelledByInputId = (inputId: string) => {
+      cancelledDurableIds.add(inputId);
       const ops = inputIdToOps.get(inputId);
       if (ops === undefined) return;
       for (const opId of [...ops]) markLocalCancelled(opId);
@@ -2134,6 +2184,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     };
 
     const failRemainingWork = (turnStatus: 'cancelled' | 'unknown', commandStatus: number) => {
+      cancelledDurableIds.clear();
       for (const turn of [...turns.values()]) {
         settleTurn(turn, { opId: turn.opId, inputId: turn.inputId, status: turnStatus });
       }
@@ -2166,10 +2217,11 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     const startApproval = (opId: string, inputId: string | null, token: Uint8Array, data: string | undefined, turn: QueueTurnRecord) => {
       let parsed: unknown;
       try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+      const lossyArgs = typeof data === 'string' && hasLossyNumbers(data);
 
       const isCancelled = () => closedFlag || turn.settled || turn.cancelRequested || cancelledOps.has(opId);
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
-          !isPlainRecord(parsed.arguments) || isCancelled()) {
+          !isPlainRecord(parsed.arguments) || isCancelled() || lossyArgs) {
         if (!isCancelled()) sendDecide(opId, token, false);
         return;
       }
@@ -2209,6 +2261,10 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
 
       const isCancelled = () => closedFlag || turn.settled || turn.cancelRequested || cancelledOps.has(opId);
       if (isCancelled()) return;
+      if (typeof data === 'string' && hasLossyNumbers(data)) {
+        sendRespond(opId, token, HOST_TOOL_UNSAFE_ARGS_JSON);
+        return;
+      }
       if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
           !isPlainRecord(parsed.arguments) || !customPlan.handlers.has(parsed.name)) {
         sendRespond(opId, token, HOST_TOOL_REQUEST_INVALID_JSON);
@@ -2341,7 +2397,8 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
 
         if (semanticStatus === 'completed') {
           const text = typeof task.text === 'string' ? task.text : '';
-          if (turn?.structured) {
+          const useStructured = typeof task.structured === 'boolean' ? task.structured : (turn?.structured ?? false);
+          if (useStructured) {
             try {
               const value: unknown = JSON.parse(text);
               return { opId, inputId, status: 'completed', state, text, value, task, ...(budget !== undefined ? { budget } : {}) };

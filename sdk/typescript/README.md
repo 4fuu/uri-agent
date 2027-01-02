@@ -170,7 +170,15 @@ were coalesced. Replay and updates never grant tool permission.
   handler never affect `approve` or observers. Malformed `APPROVAL` frames are
   **denied (`allow=0`) immediately without calling `approve`**; malformed or
   unregistered `CALLBACK` frames never invoke `execute` and receive a fixed safe
-  `ok:false` response.
+  `ok:false` response. **Numerically lossy arguments are rejected before
+  `approve`/`execute` in both default and queue modes:** a string-aware JSON token
+  scanner (skipping string values and keys, so strings/keys containing digits like
+  `"9007199254740993"` never false-trigger) rejects any numeric token that is
+  non-finite or an integer outside `Number.isSafeInteger` (including nested or
+  negative integers and scientific/exponent forms). Lossy `APPROVAL` frames deny
+  via `decide(..., false)` without calling `approve` or emitting rounded argument
+  events; lossy `CALLBACK` frames never call `execute` and reply with a fixed
+  `ok:false` business error instead of operating on a rounded ID.
 
 ### Host tools (`customTools`)
 
@@ -571,8 +579,11 @@ See `examples/queue.mjs` for a complete runnable example.
   - `result` (`AgentQueueTaskResult`) resolves with `{ opId, inputId, status, ... }`:
     - `'completed'`: `text` (from task record `text` only on success), `task` (verbatim
       deep-frozen ledger record with string `input_id`, all keys unchanged), and `value`
-      when `outputSchema` was supplied and the answer parsed; `budget` from task record
-      when present.
+      when the result uses structured output; `budget` from task record when present.
+      Structured decoding uses native task record `structured` (boolean schema-applies
+      flag, which for an absorbed steer reflects the main task's schema rather than the
+      steer's own `output_schema`) and falls back to the turn's submitted `outputSchema`
+      presence only when `structured` is absent (older native or stubs).
     - Non-`completed` statuses keep `task` (and `state`, `budget`) when a task record was
       supplied. `status` is mapped **by `task.state` first**, never by merging on
       numeric `status`/`FINAL.status`:
@@ -609,10 +620,12 @@ See `examples/queue.mjs` for a complete runnable example.
     `uat_v3_respond` after cancel. Queue handles never call `uat_v3_cancel`.
   - **Isolation:** local cancellation only touches the cancelled target's operations:
     `opId` cancel matches only that `opId`; `inputId` cancel matches only local turns
-    with that exact durable `inputId` string. Neighboring tasks' approvals, callbacks,
-    hooks, `input_id=0` hooks and signals are untouched, and cancelling an absorbed
-    steer (by its `opId` or its own durable `inputId`) never aborts or cancels the
-    main task it was absorbed into (`absorbed_by`).
+    with that exact durable `inputId` string (and latches the target `inputId` so an
+    `ACCEPTED` frame that was already queued in native TSFN unread by JS still marks
+    its `opId` cancelled upon binding, before subsequent host frames run). Neighboring
+    tasks' approvals, callbacks, hooks, `input_id=0` hooks and signals are untouched,
+    and cancelling an absorbed steer (by its `opId` or its own durable `inputId`)
+    never aborts or cancels the main task it was absorbed into (`absorbed_by`).
   - Local cancel does **not** pre-resolve `sub.result` with `'cancelled'`: actual
     outcome still comes from native `FINAL`/ledger because persistence or completion
     can win the race. `OK` on a command confirms transmission only.
