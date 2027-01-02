@@ -197,6 +197,7 @@ pub struct TaskRecord {
     pub reason: Option<String>,
     pub budget: Option<TaskBudgetReport>,
     pub output_schema: Option<Value>,
+    pub structured: bool,
     pub cause: Option<TaskFailureKind>,
     pub start_sequence: Option<u64>,
     pub end_sequence: Option<u64>,
@@ -242,6 +243,7 @@ pub(crate) fn task_record_from_raw(raw: RawTaskRecord, orphaned: bool) -> Result
         reason: raw.reason,
         budget,
         output_schema,
+        structured: raw.structured,
         cause: raw.cause.as_deref().map(TaskFailureKind::from_sql),
         start_sequence: raw
             .start_sequence
@@ -1181,12 +1183,15 @@ mod tests {
         main.end_sequence = SeqSpec::Value(77);
         let mut absorbed = TaskLedgerUpsert::insert(21, SubmitKind::Steer, "completed");
         absorbed.absorbed_by = Some(20);
+        absorbed.output_schema_json = Some(json!({"type":"null"}).to_string());
         runtime
             .session()
             .append_batch_with_tasks(vec![], vec![], vec![main, absorbed])
             .await?;
         let absorbed_view = runtime.task_result(21).await?.unwrap();
         assert_eq!(absorbed_view.absorbed_by, Some(20));
+        assert!(absorbed_view.output_schema.is_some());
+        assert!(!absorbed_view.structured);
         assert_eq!(absorbed_view.text.as_deref(), Some("shared answer"));
         assert_eq!(absorbed_view.budget, Some(budget_report));
         assert_eq!(absorbed_view.cause, Some(TaskFailureKind::ModelTimeout));

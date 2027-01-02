@@ -246,7 +246,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         decide(main, 0)
         server.handle_request()
         assert expect(main, 2, primary)['name'] == 'write'
-        steer = submit('adjust', mode='steer', budget=dict(max_model_calls=0), output_schema=dict(type='null'))
+        steer = submit('adjust', mode='steer', budget=dict(max_model_calls=0))
         adjustment = accepted(steer, 'steer')
         assert not (cwd / 'queue.txt').exists()
         decide(main, 1)
@@ -261,6 +261,8 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         assert finals[main][:4] == (main, primary, 0, 0)
         assert finals[steer][:4] == (steer, adjustment, 0, 0)
         assert finals[steer][-1]['absorbed_by'] == primary
+        assert finals[steer][-1]['structured'] is True and finals[steer][-1]['output_schema'] is None
+        assert command('get', input_id=adjustment) == finals[steer][-1]
         assert finals[steer][-1]['text'] == finals[main][-1]['text'] == '23'
         assert finals[steer][-1]['budget'] == finals[main][-1]['budget']
         shutdown()
