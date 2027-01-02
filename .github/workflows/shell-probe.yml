@@ -21,19 +21,20 @@ jobs:
               minimal = {k:os.environ[k] for k in ['SYSTEMROOT','TEMP','TMP','USERPROFILE']}
               minimal['PATH'] = cwd
               options = ['WINDIR','COMSPEC','PATHEXT','APPDATA','LOCALAPPDATA','PSMODULEPATH','PROGRAMFILES','PROGRAMDATA','HOMEDRIVE','HOMEPATH','PUBLIC','USERNAME','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','OS','SYSTEMDRIVE']
-              def check(case):
+              options += ['PATH','PROGRAMFILES(X86)','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','COMMONPROGRAMW6432','PROGRAMW6432','COMPUTERNAME','USERDOMAIN','ALLUSERSPROFILE','LOGONSERVER','USERDOMAIN_ROAMINGPROFILE','PROCESSOR_IDENTIFIER','PROCESSOR_LEVEL','PROCESSOR_REVISION','PSExecutionPolicyPreference']
+              def check(pair):
+                  case, mode = pair
                   env = minimal.copy()
-                  if case == 'system': env['PATH'] = str(system)
-                  elif case == 'psdir': env['PATH'] = str(exe.parent)
-                  elif case in ['all','all-path','all-windir']: env.update({k:os.environ[k] for k in options if k in os.environ})
+                  if case == 'normal': env = None
+                  elif case == 'standard': env.update({k:os.environ[k] for k in options if k in os.environ})
+                  elif case == 'case': env['SystemRoot'] = env.pop('SYSTEMROOT')
                   elif case != 'original': env[case] = os.environ.get(case,'')
-                  if case == 'all-windir': env.pop('WINDIR',None)
-                  if case == 'all-path': env['PATH'] = str(system)
+                  args, data = {'direct':([*base,src.decode()],None),'stdin':([*base,'-'],src),'crlf':([*base,'-'],src+b'\r\n'),'version':([exe,'-NoProfile','-NonInteractive','-Command','exit 17'],None)}[mode]
                   t = time.monotonic()
                   try:
-                      p = sp.run([*base,'-'],input=src,env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW,capture_output=True,timeout=7)
-                      print(case,round(time.monotonic()-t,2),p.returncode,p.stdout[:60],len(p.stderr),flush=True)
+                      p = sp.run(args,input=data,env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW,capture_output=True,timeout=8)
+                      print(case,mode,round(time.monotonic()-t,2),p.returncode,p.stdout[:60],len(p.stderr),flush=True)
                   except sp.TimeoutExpired:
-                      print(case,'timeout',flush=True)
+                      print(case,mode,'timeout',flush=True)
               with concurrent.futures.ThreadPoolExecutor(4) as pool:
-                  list(pool.map(check,['original','all','system','psdir','all-windir','all-path',*options]))
+                  list(pool.map(check,[(case,mode) for case in ['normal','standard','original','case','PATH','PROGRAMFILES(X86)','PROGRAMW6432'] for mode in ['direct','stdin','crlf','version']]))
