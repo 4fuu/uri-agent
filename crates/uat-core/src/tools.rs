@@ -1,5 +1,5 @@
 #[cfg(feature = "mcp")]
-pub use crate::builtins::mcp::{mcp_explicit_plugin, mcp_plugin};
+pub use crate::builtins::mcp::mcp_plugin;
 pub use crate::builtins::tool_search::ToolSearchTool;
 pub use crate::builtins::traditional::ReadArguments;
 pub use crate::builtins::{apply_patch_plugin, project_instructions_plugin};
