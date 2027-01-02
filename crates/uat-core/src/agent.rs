@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::builtins::collaboration::CollaborationState;
 use crate::builtins::context::ContextState;
-use crate::catalog::ModelLimits;
+use crate::catalog::{ModelCatalog, ModelLimits};
 use crate::config::AgentEnvironment;
 use crate::config::ConfigManager;
 use crate::model::configured_backend;
@@ -354,7 +354,7 @@ struct AgentHostInner {
     #[cfg(feature = "mcp")]
     extra_mcp: BTreeMap<String, serde_json::Value>,
     environment: Arc<AgentEnvironment>,
-    catalog: Arc<crate::catalog::ModelCatalog>,
+    catalog: tokio::sync::OnceCell<Arc<ModelCatalog>>,
     control: Arc<ControlPlane>,
     cwd: PathBuf,
     active: Mutex<HashMap<String, Weak<AgentInstance>>>,
@@ -421,7 +421,7 @@ impl AgentHost {
         Session::persisted_spec_at_database(self.session_database_path(), id, &self.inner.cwd).await
     }
 
-    async fn manager(&self) -> Result<&Arc<ConfigManager>> {
+    async fn manager(&self, catalog: &Arc<ModelCatalog>) -> Result<&Arc<ConfigManager>> {
         self.inner
             .manager
             .get_or_try_init(|| async {
@@ -429,7 +429,7 @@ impl AgentHost {
                 ConfigManager::load(
                     self.inner.config_dir.clone(),
                     &self.inner.cwd,
-                    self.inner.catalog.clone(),
+                    catalog.clone(),
                     Default::default(),
                 )
                 .await
@@ -1016,16 +1016,26 @@ impl AgentHost {
             Some(factory) => factory(spec.clone()).await?,
             None => None,
         };
-        let mut startup_notices = self.inner.catalog.warnings().await;
+        let mut startup_notices = Vec::new();
         let (backend, limits, compaction) = if let Some((backend, limits)) = custom {
             (Some(backend), limits, Default::default())
         } else {
-            let manager = self.manager().await?;
+            let catalog = self
+                .inner
+                .catalog
+                .get_or_try_init(|| async {
+                    ModelCatalog::load(&self.inner.config_dir, true)
+                        .await
+                        .map(Arc::new)
+                })
+                .await?;
+            startup_notices = catalog.warnings().await;
+            let manager = self.manager(catalog).await?;
             let active = manager
                 .for_session(&spec.provider, &spec.model, spec.thinking)
                 .await?;
             let (backend, limits, warning) =
-                resolve_session_backend(&active, &self.inner.catalog, session.id(), manager).await;
+                resolve_session_backend(&active, catalog, session.id(), manager).await;
             startup_notices.extend(warning);
             (backend, limits, active.compaction)
         };

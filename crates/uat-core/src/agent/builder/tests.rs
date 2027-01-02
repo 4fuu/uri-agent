@@ -327,6 +327,9 @@ async fn isolated_tool_turn_and_resume() -> Result<()> {
     handle.close().await;
     drop(handle);
     drop(host);
+    assert!(!data.join("config").exists());
+    std::fs::create_dir(data.join("config"))?;
+    std::fs::write(data.join("config/models.json"), "invalid JSON")?;
     let host = builder().build().await?;
     assert_eq!(
         host.persisted_session_spec(&result.session_id).await?,
@@ -340,7 +343,7 @@ async fn isolated_tool_turn_and_resume() -> Result<()> {
     resumed.close().await;
     assert_eq!(cwd.read_dir()?.count(), 0);
     assert_eq!(storage.path().read_dir()?.count(), 1);
-    assert!(!data.join("config").exists());
+    assert_eq!(data.join("config").read_dir()?.count(), 1);
     Ok(())
 }
 
@@ -400,6 +403,10 @@ async fn factory_fallback_uses_database_parent_for_config() -> Result<()> {
     assert!(db.exists());
     let config = root.path().join("store/config");
     assert!(!config.exists());
+    std::fs::create_dir(&config)?;
+    std::fs::write(config.join("models.json"), "invalid JSON")?;
+    assert!(host.open_root(None, spec(root.path())).await.is_err());
+    std::fs::remove_file(config.join("models.json"))?;
     let handle = host.open_root(None, spec(root.path())).await?;
     assert!(config.join("settings.json").is_file());
     assert!(config.join("auth.json").is_file());
