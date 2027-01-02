@@ -559,6 +559,86 @@ class OfflineBundleTests(unittest.TestCase):
         res3 = vs.verify_entries(e3, "c-prefix", "auto", MANIFEST, LOCK, None, True, False, False)
         self.assertFalse(res3["ok"])
 
+        # Negative merged: omit new MCP/code-exec attribution markers enforced via required_markers
+        for marker in (b"Copyright (c) 2019 Jason Williams", b"Copyright 2018 Ulf Adams", b"Copyright (c) 2024-2025 Model Context Protocol"):
+            stripped = merged.replace(marker, b"")
+            self.assertNotEqual(stripped, merged)
+            em = dict(e)
+            em["THIRD_PARTY_LICENSES.txt"] = (stripped, 0o644)
+            resm = vs.verify_entries(em, "c-prefix", "auto", MANIFEST, LOCK, None, True, False, False)
+            self.assertFalse(resm["ok"], f"merged removal of {marker!r} was not rejected")
+
+    def test_11_mcp_code_exec_baseline_sources_and_selections(self):
+        base = MANIFEST["baseline"]
+        self.assertEqual(sha((REPO_ROOT / "sdk/uat-ffi/Cargo.lock").read_bytes()), base["seeded_lockfile_sha256"])
+        self.assertEqual(sha((REPO_ROOT / "sdk/uat-ffi/Cargo.toml").read_bytes()), base["sdk_uat_ffi_cargo_toml_sha256"])
+        expected_targets = {
+            "x86_64-unknown-linux-gnu": (286, "356ecaec28e60f6f0388db08417b5eb617236124c75ce6f49fb68303fe00ae11"),
+            "aarch64-apple-darwin": (289, "684e6da0b68b7ad0cb79cc1e0d49658e0a7c9dce9740ae4daea0e48472b8679e"),
+            "x86_64-pc-windows-msvc": (286, "fab2724e141a9b37bcac2d49114079bcbf2c76b261a91502d4a2c7ab92488624"),
+        }
+        self.assertEqual(len(MANIFEST["crates"]), 299)
+        self.assertEqual(base["target_candidate_count"], 299)
+        self.assertEqual(base["target_candidate_set_sha256"], "f429f925b553c03407068731a8c197902d863e950d2b5df776a608c22d552ea1")
+        for t, (count, digest) in expected_targets.items():
+            rec = base["targets"][t]
+            self.assertEqual((rec["count"], rec["sha256"]), (count, digest))
+            tset = set(MANIFEST["crates"]) - set(rec["excluded_from_union"])
+            self.assertEqual(len(tset), count)
+            self.assertEqual(sha(("\n".join(sorted(tset)) + "\n").encode()), digest)
+        for bname in ("worker-and-client", "node-native"):
+            self.assertEqual(set(MANIFEST["bundles"][bname]["crates"]), set(MANIFEST["crates"]))
+
+        def doc_blobs(ck):
+            out = []
+            for did in MANIFEST["crates"][ck]["documents"]:
+                fn = MANIFEST["documents"][did]["output_name"]
+                out.append(BUNDLES["worker-and-client"][f"third-party-licenses/{fn}"])
+            return out
+
+        boa = ["boa_ast@0.22.0", "boa_engine@0.22.0", "boa_gc@0.22.0", "boa_interner@0.22.0",
+               "boa_parser@0.22.0", "boa_string@0.22.0", "small_btree@0.1.0", "tag_ptr@0.1.0"]
+        boa_dids = {d for ck in boa for d in MANIFEST["crates"][ck]["documents"]}
+        self.assertEqual(len(boa_dids), 1)
+        for ck in boa:
+            self.assertEqual(MANIFEST["crates"][ck]["chosen_leaves"], ["MIT"])
+            self.assertEqual([b for b in doc_blobs(ck)][0], doc_blobs(boa[0])[0])
+        boa_doc = MANIFEST["documents"][next(iter(boa_dids))]
+        self.assertEqual(boa_doc["sha256"], "60d7cf4b66cef6bab24701e25f87829c4ce01fb734def53c41e5ed79ab434cb3")
+        for skey, commit in (("url:boa-LICENSE-MIT", "337a3668a0dc86dd401ea20906e782249a64a228"),
+                             ("url:boa-utils-LICENSE-MIT", "ad8739f5e0b51d20faf7a2cce98afa5c40121438")):
+            s = MANIFEST["sources"][skey]
+            self.assertEqual(s["sha256"], boa_doc["sha256"])
+            self.assertIn(commit, s["url"])
+
+        oauth_docs = doc_blobs("oauth2@5.1.0")
+        self.assertEqual([sha(b) for b in oauth_docs], ["378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397"])
+        oauth_did = MANIFEST["crates"]["oauth2@5.1.0"]["documents"][0]
+        prov_sources = {p["source"] for p in MANIFEST["documents"][oauth_did]["provenance"]}
+        self.assertIn("url:oauth2-LICENSE-MIT", prov_sources)
+        self.assertIn("d46526774e61db79fcec231b7cce75cef194cd79", MANIFEST["sources"]["url:oauth2-LICENSE-MIT"]["url"])
+
+        for ck in ("futures-lite@2.7.0", "parking@2.2.1"):
+            members = [MANIFEST["documents"][d].get("member") or "" for d in MANIFEST["crates"][ck]["documents"]]
+            self.assertTrue(any(m.endswith("LICENSE-THIRD-PARTY") for m in members), (ck, members))
+
+        un_c = MANIFEST["crates"]["unicode-normalization@0.1.26"]
+        self.assertEqual(un_c["chosen_leaves"], ["MIT", "Unicode-3.0"])
+        un_shas = {sha(b) for b in doc_blobs("unicode-normalization@0.1.26")}
+        self.assertIn("f7db81051789", {s[:12] for s in un_shas})
+        self.assertIn("7b63ecd5f190", {s[:12] for s in un_shas})
+
+        self.assertEqual(MANIFEST["crates"]["ryu-js@1.0.4"]["chosen_leaves"], ["Apache-2.0"])
+        self.assertIn(b"Copyright 2018 Ulf Adams", b"\n".join(doc_blobs("ryu-js@1.0.4")))
+        self.assertIn(b"Copyright 2020 Amari Robinson", b"\n".join(doc_blobs("intrusive-collections@0.10.3")))
+
+        rmcp_c = MANIFEST["crates"]["rmcp@3.12.0"]
+        self.assertTrue(rmcp_c["needs_counsel"])
+        self.assertIn("LR-09", {i["id"] for i in MANIFEST["legal_review_items"]})
+        rmcp_text = b"\n".join(doc_blobs("rmcp@3.12.0"))
+        for marker in (b"Apache License", b"MIT License", b"Copyright (c) 2024-2025 Model Context Protocol", b"CC-BY-4.0"):
+            self.assertIn(marker, rmcp_text)
+
 
 @unittest.skipUnless(RUN_GENERATOR, "pass --generator to run pinned source fetch/cache generation tests")
 class GeneratorSourceTests(unittest.TestCase):

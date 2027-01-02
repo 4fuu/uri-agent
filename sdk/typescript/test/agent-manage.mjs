@@ -193,13 +193,14 @@ test('real uat_v3_manage: main thread event loop stays live during blocking C ca
   assert.throws(() => manageSessions({ cwd: '/tmp', data: '/tmp', command: { op: 'list', after: 123 } }), TypeError);
   assert.throws(() => manageSessions({ cwd: '/tmp', data: '/tmp', command: { op: 'history', sessionId: 's' } }), TypeError);
 
+  const { sessions } = await manageSessions({ cwd, data, command: { op: 'list' } });
   const tSync0 = performance.now();
-  const p = manageSessions({ cwd, data, command: { op: 'history', session_id: (await manageSessions({ cwd, data, command: { op: 'list' } })).sessions[0].id, limit: 10 } });
+  const p = manageSessions({ cwd, data, command: { op: 'history', session_id: sessions[0].id, limit: 10 } });
   const syncMs = performance.now() - tSync0;
   let timerFired = false;
-  setTimeout(() => { timerFired = true; }, 1);
+  const immediate = setImmediate(() => { timerFired = true; });
   const out = await withTimeout(p, 8000, 'real manage on busy main check');
-  await new Promise(r => setTimeout(r, 20));
+  clearImmediate(immediate);
   assert.ok(timerFired, 'timers fired while manage awaited');
   assert.ok(syncMs < 100, `manageSessions JS call must return immediately (syncMs=${syncMs})`);
   assert.ok(out.events.length > 0);

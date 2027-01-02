@@ -72,6 +72,8 @@ pub struct AgentOptions {
     pub tools: Vec<String>,
     #[serde(default)]
     pub custom_tools: Vec<CustomTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_mcp: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     #[serde(default)]
     pub system_prompt: SystemPromptSelection,
     pub api: Option<String>,

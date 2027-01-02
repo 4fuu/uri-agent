@@ -21,7 +21,7 @@ serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-uat-core = { path = "../../crates/uat-core", default-features = false, features = ["agent"] }
+uat-core = { path = "../../crates/uat-core", default-features = false, features = ["agent", "code-exec", "mcp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [

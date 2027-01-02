@@ -492,10 +492,18 @@ or attaches to an open online runtime.
 Scoping and return conventions shared by all methods:
 
 - Every call takes `project_directory: &Path` and `allowed_owners`. Project keys are
-  canonicalized identically to `Session` (`canonicalize` with path fallback, lossy
-  string) and matched against `sessions.cwd` with `depth = 1`. `allowed_owners` must
-  be non-empty and contain only non-empty, trimmed strings; core does not hardcode
-  owner strings (SDK callers pass `["uat-ffi/2", "uat-ffi/3", "uat-ffi/3/queue"]`).
+  canonicalized identically to `Session` (`canonicalize` with path fallback) and
+  must convert to UTF-8 losslessly via `Path::to_str`; matched against `sessions.cwd`
+  with `depth = 1`. If the canonical project path cannot convert losslessly to
+  UTF-8, the operation returns `Err` before opening or creating any database file
+  or directory. This lossless-UTF-8 rule is shared by session creation, session
+  resume/open (`Session::open_at_database` and all `AgentHost` opens), session list
+  (`Session::list_at_database` / `list_for`), persisted spec and private-record
+  queries (`persisted_spec_at_database` and `persisted_private_record`), and all
+  management methods, so lossy conversion can never alias a literal U+FFFD path
+  with a non-UTF-8 byte path pointing to different directories. `allowed_owners`
+  must be non-empty and contain only non-empty, trimmed strings; core does not
+  hardcode owner strings (SDK callers pass `["uat-ffi/2", "uat-ffi/3", "uat-ffi/3/queue"]`).
 - Only sessions with a `session_private_records` row whose `owner` is in
   `allowed_owners` match. `ManagedSessionSummary.owner` is the first matching key in
   `allowed_owners` order. Queries never select, decode, or return
@@ -548,7 +556,11 @@ Methods on `OfflineSessionManager`:
   normalized candidate ignoring ASCII case or another session's normalized name
   equals the candidate. Conflicts take `name`, then `name 2`, `name 3`, ... exactly as
   online `AgentHost` naming; each candidate passes `validate_collaboration_name` so an
-  over-length suffixed candidate fails and rolls back the transaction. Returns the
+  over-length suffixed candidate fails and rolls back the transaction. The shared
+  identity upsert (`upsert_collaboration_identity`, also used by online
+  `Session::set_collaboration_name`) requires exactly one changed SQLite row;
+  an ignored write from a `BEFORE INSERT` or `BEFORE UPDATE` `RAISE(IGNORE)` trigger
+  (zero changed rows) returns `Err` and rolls back the transaction. Returns the
   stored candidate string, or `Ok(None)` when the target is out of scope (non-SDK and
   cross-project identity rows are never written).
 - `set_archived(project_directory, id, allowed_owners, archived) -> Result<Option<bool>>`
@@ -557,7 +569,15 @@ Methods on `OfflineSessionManager`:
   duplicate event and no `updated_at` change); otherwise it inserts
   `SessionArchived { archived }` at `head_sequence + 1` and updates
   `sessions.updated_at`, `head_sequence`, and `archived` with the same SQL as online
-  event appends. Returns `Ok(None)` without any write when the ID is out of scope.
+  event appends. When unarchiving a session that has a collaboration name, the same
+  transaction also ensures that name is unique among non-archived root sessions in
+  the project: if a conflicting holder (for example B took A's name while A was
+  archived) holds it, A receives the first free online-style candidate from its
+  current stored name (`name`, then `name N` suffix appended to that current name,
+  matching online `assign_session_name`) and B's name is never modified. If A's identity write fails or affects zero rows (such as
+  a `RAISE(IGNORE)` trigger), the entire restore transaction rolls back — A stays
+  archived with no appended `SessionArchived` event and no name changes. Returns
+  `Ok(None)` without any write when the ID is out of scope.
 
 Archive/unarchive never touches `pending_inputs`, `task_records`, private owner
 records, or `session_resume_index`, and never starts a worker, `resume_pending`,

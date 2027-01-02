@@ -1,0 +1,3 @@
+tinyvec 1.13.3 LICENSE-MIT.md contains MIT permission text without a copyright line. Author from hash-pinned Cargo.toml package.authors below.
+
+tinyvec Cargo.toml authors: Lokathor <zefria@gmail.com>

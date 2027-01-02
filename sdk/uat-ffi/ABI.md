@@ -51,7 +51,9 @@ Close sessions using the data directory first. `uat_v3_manage(request_json, &byt
 | `{"op":"list"}` | `sessions`, `has_more`, `next_after`. Each summary includes `id`, `name`, `archived` and `owner` (`uat-ffi/2`, `uat-ffi/3` or `uat-ffi/3/queue`). |
 | `{"op":"history","session_id":"..."}` | `events` in sequence order, `has_more`, `next_after`. Events include sensitive prompts and tool data. Do not execute replayed events. |
 | `{"op":"rename","session_id":"...","name":"Review"}` | `name` as stored, including a suffix for conflicts. |
-| `{"op":"archive","session_id":"..."}` or `{"op":"restore","session_id":"..."}` | `archived` after the change. Restore does not run pending work or repair interrupted turns. |
+| `{"op":"archive","session_id":"..."}` or `{"op":"restore","session_id":"..."}` | `archived` after the change. Restore adds a suffix to the restored name if it conflicts with an active session. It does not run pending work or repair interrupted turns. |
+
+The resolved project path must be valid UTF-8. A link to a directory whose name cannot be represented in UTF-8 fails with `FAILED`, even when the link name itself is valid UTF-8.
 
 Use exact IDs. For list and history, `limit` defaults to 50 (1 through 100). Pass the returned string `next_after` as `after` while `has_more` is true. Each call reads the current store. Restart pagination after changes. Free a successful result exactly once with `uat_v3_free(bytes,len)`. Invalid request syntax returns `INVALID`. An unavailable store, ownership conflict, inaccessible session or oversized record returns `FAILED`. After `UNKNOWN`, read back the state before retrying a mutation.
 
@@ -63,7 +65,8 @@ Optional fields:
 
 | Field | JSON value |
 | --- | --- |
-| `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch` and tools declared in `custom_tools`. No MCP or script execution. |
+| `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch` and tools declared in `custom_tools`. `"code_exec"` is also allowed only when `explicit_mcp` is set. `mcp` itself is never selectable. |
+| `explicit_mcp` | Optional map from server names to UAT `mcp.json` server entries. Omit it or use null to disable MCP. Only this map supplies servers. Calling them requires `code_exec` in `tools`. |
 | `custom_tools` | Array of host tool declarations, default `[]`. Declaration alone never enables a tool. |
 | `system_prompt` | `{"mode":"inherit"}` (default), `{"mode":"append","content":"..."}` or `{"mode":"replace","content":"..."}`. The session freezes the prompt. |
 | `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai` |
@@ -73,7 +76,7 @@ Optional fields:
 | `image_input` | Boolean, default false. Enable only for a model that accepts images. |
 | `hooks` | Optional lifecycle gates, disabled by default. Configure again on resume. |
 | `queue` | Boolean, default false. Set true for the [task queue](#task-queue) and `uat_v3_next_ex`. |
-| `reconcile_only` | Boolean, default false. Requires `queue:true` and an exact `resume` ID. Open for inspection and explicit reconciliation only. |
+| `reconcile_only` | Boolean, default false. Requires `queue:true` and an exact `resume` ID. Open for inspection and explicit reconciliation only. Supply the original MCP configuration for identity checks. The worker does not start or contact these servers during reconciliation. |
 
 `uat_v3_submit` takes a JSON object such as `{"content":[{"type":"text","text":"Inspect this"},{"type":"image","mimeType":"image/png","data":"..."}]}`. Supply ordered text and/or inline base64 image blocks. It returns a nonzero handle-local operation ID on send, not proof of persistence. Default mode admits one input at a time and returns `BUSY` for competing submissions. Read the default stream with `uat_v3_next`; idle or concurrent reads return `INVALID` immediately. The following table describes default mode, where `frame.input_id` equals the operation ID.
 
@@ -88,6 +91,10 @@ Optional fields:
 The call status is separate from the frame status. Free each non-null buffer exactly once with `uat_v3_free(bytes,len)` even after close. Buffers are length-delimited, may contain NUL and have no trailing terminator. Output slots must be writable, disjoint and may be uninitialized. Inputs and encoded IPC payloads are limited to 4 MiB including JSON overhead. Invalid or oversized inputs return `INVALID` (1) before sending. Startup failure returns `FAILED`. Transport loss, oversized replies or uncertain completion return `UNKNOWN` (5); close the poisoned handle and reconcile history rather than retrying automatically.
 
 **Every selected tool requires authorization.** Only `APPROVAL` frames request permission; updates, model text and replay never authorize or invoke a tool. An accepted decision means permission was sent, not that execution succeeded. This is not a sandbox. Commands and file tools can reach anything accessible to the worker, including private storage. Isolate the worker and inspect arguments before approving. Treat event payloads, including tool output and provider errors, as sensitive.
+
+**Configure only trusted MCP servers.** Opening a session can start enabled servers and list their tools before any approval, even when `code_exec` is absent. Stdio servers run with the host user's filesystem permissions. A changed server map requires a new session.
+
+Server tools run through `code_exec` (`server.tool(...)` or `mcp.*` inside the script). Each eligible nested `mcp` call sends its own `APPROVAL` frame with `{"name":"mcp","arguments":{"op":"call","server":"...","tool":"...","arguments":{...}}}`. Denying it prevents the server receiving `tools/call`. The worker rejects unselected tools and unknown servers before approval. `mcp.list_servers` needs no server name. Closing the session stops its servers.
 
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 

@@ -530,6 +530,24 @@ test('inputId cancel before any submit fails FAILED(2) on real worker and never 
   assert.deepEqual(await s.close(), { status: 'closed' });
 });
 
+test('failed cancellation during beforeInput leaves the next admitted task runnable', async t => {
+  const f = await makeFixture(t, (_, res) => replyText(res, 'done'));
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  const s = await f.open({ queue: true, hooks: {
+    timeoutMs: 2000,
+    beforeInput() { entered.resolve(); return gate.promise; },
+    beforeModel() { calls++; return true; },
+  } });
+  const turn = s.submit('first');
+  await withTimeout(entered.promise, 5000, 'beforeInput');
+  await assert.rejects(s.cancelTask({ inputId: '1' }), err => err instanceof AgentCommandError && err.statusCode === 2);
+  gate.resolve(true);
+  const result = await withTimeout(turn.result, 8000, 'admitted task');
+  assert.deepEqual([result.status, result.inputId, calls, f.requests.length], ['completed', '1', 1, 1]);
+});
+
 async function pollUntilLocal(cond, timeoutMs, label) {
   const end = Date.now() + timeoutMs;
   for (;;) {

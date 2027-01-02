@@ -1971,7 +1971,6 @@ function openDefaultAgentSession(options: AgentSessionOptions, optionsJson: stri
 interface QueueTurnRecord {
   opId: string;
   inputId: string | null;
-  pendingInputCancels?: Set<string>;
   deferred: PromiseWithResolvers<AgentQueueTaskResult>;
   settled: boolean;
   cancelRequested: boolean;
@@ -2054,6 +2053,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     if (opened.status !== 'ok') throw new SessionOpenError(opened.status);
     const handle = opened.session;
     const turns = new Map<string, QueueTurnRecord>();
+    const pendingInputCancels = new Map<string, { inputId: string; candidates: Set<string> }>();
     const commandWaiters = new Map<string, PromiseWithResolvers<{ status: number; data?: string }>>();
     const pendingApprovals = new Set<QueuePendingBase>();
     const pendingCallbacks = new Set<QueuePendingCallback>();
@@ -2135,20 +2135,26 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
     const noteTurnInputId = (turn: QueueTurnRecord, inputId: string) => {
       if (!isCanonicalDecimalId(inputId) || turn.inputId === inputId) return;
       turn.inputId = inputId;
-      const matchesPendingCancel = turn.pendingInputCancels?.has(inputId);
-      delete turn.pendingInputCancels;
-      if (matchesPendingCancel) markLocalCancelled(turn.opId);
+      for (const cancel of pendingInputCancels.values()) {
+        if (cancel.inputId === inputId && cancel.candidates.has(turn.opId)) {
+          markLocalCancelled(turn.opId);
+          break;
+        }
+      }
     };
 
-    const trackPendingInputCancel = (inputId: string) => {
+    const trackPendingInputCancel = (commandId: string, inputId: string) => {
+      const candidates = new Set<string>();
       for (const turn of [...turns.values()]) {
         if (turn.settled) continue;
         if (turn.inputId === inputId) {
           markLocalCancelled(turn.opId);
+          return;
         } else if (turn.inputId === null) {
-          (turn.pendingInputCancels ??= new Set()).add(inputId);
+          candidates.add(turn.opId);
         }
       }
+      if (candidates.size) pendingInputCancels.set(commandId, { inputId, candidates });
     };
 
     const settleTurn = (turn: QueueTurnRecord, result: AgentQueueTaskResult) => {
@@ -2163,7 +2169,6 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
       turns.delete(turn.opId);
       cancelledOps.delete(turn.opId);
-      delete turn.pendingInputCancels;
       turn.deferred.resolve(deepFreeze(result));
     };
 
@@ -2173,6 +2178,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
       const waiters = [...commandWaiters.values()];
       commandWaiters.clear();
+      pendingInputCancels.clear();
       for (const waiter of waiters) {
         waiter.resolve({ status: commandStatus });
       }
@@ -2430,6 +2436,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
         }
 
         if (frame.kind === 'result') {
+          pendingInputCancels.delete(frame.opId);
           const waiter = commandWaiters.get(frame.opId);
           if (waiter !== undefined) {
             commandWaiters.delete(frame.opId);
@@ -2547,7 +2554,7 @@ function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: s
       }
       if (payload.op === 'cancel') {
         if (typeof payload.op_id === 'string') markLocalCancelled(payload.op_id);
-        else if (typeof payload.input_id === 'string') trackPendingInputCancel(payload.input_id);
+        else if (typeof payload.input_id === 'string') trackPendingInputCancel(nativeRes.opId, payload.input_id);
       }
       const waiter = Promise.withResolvers<{ status: number; data?: string }>();
       commandWaiters.set(nativeRes.opId, waiter);
