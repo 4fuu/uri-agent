@@ -1,51 +1,39 @@
-name: Windows shell pipe probe
+name: Windows shell environment probe
 on:
   push:
     branches: [sdk-agent-win-probe]
 permissions:
   contents: read
 jobs:
-  probe:
+  environment:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 4
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Compare stdin variants
-        shell: python
+      - shell: python
         run: |
-          import os, subprocess as sp, pathlib, base64, tempfile
-          exe = pathlib.Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          import os, subprocess as sp, pathlib, tempfile, time, concurrent.futures
+          root = pathlib.Path(os.environ['SystemRoot'])
+          system = root / 'System32'
+          exe = system / 'WindowsPowerShell/v1.0/powershell.exe'
           base = [exe, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command']
           src = b'Write-Output out; exit 17'
-          bootstrap = pathlib.Path('crates/uat-core/src/process.rs').read_text().split('PWSH_STDIN_BOOTSTRAP: &str = "')[1].split('";')[0]
           with tempfile.TemporaryDirectory() as cwd:
-              env = {k:os.environ[k] for k in ['SYSTEMROOT','TEMP','TMP','USERPROFILE']}
-              env['PATH'] = cwd
-              for arg, payload in [('-',src),('-',src+b'\r\n'),(bootstrap,base64.b64encode(src)),('Write-Output out; exit 17',b'')]:
-                  for hidden in [True,False]:
-                      try:
-                          p = sp.run([*base,arg],input=payload,env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW if hidden else 0,capture_output=True,timeout=5)
-                          print(arg[:12],len(payload),hidden,p.returncode,p.stdout[:90],p.stderr[:120])
-                      except sp.TimeoutExpired as e:
-                          print(arg[:12],len(payload),hidden,'timeout',e.stdout,e.stderr)
-      - name: Build actual SDK
-        working-directory: sdk/uat-ffi
-        env:
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_INCREMENTAL: '0'
-        run: |
-          python -m pip install psutil
-          cargo build --locked
-      - name: Compare SDK variants
-        working-directory: sdk/uat-ffi
-        run: |
-          foreach ($mode in 'original','crlf','bootstrap','direct') {
-            $env:VARIANT=$mode
-            Write-Host $mode
-            python -Bu tests/command_tree.py target/debug exit
-            Write-Host "exit test rc $LASTEXITCODE"
-          }
-          $env:VARIANT='bootstrap'
-          python -Bu tests/command_tree.py target/debug
+              minimal = {k:os.environ[k] for k in ['SYSTEMROOT','TEMP','TMP','USERPROFILE']}
+              minimal['PATH'] = cwd
+              options = ['WINDIR','COMSPEC','PATHEXT','APPDATA','LOCALAPPDATA','PSMODULEPATH','PROGRAMFILES','PROGRAMDATA','HOMEDRIVE','HOMEPATH','PUBLIC','USERNAME','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','OS','SYSTEMDRIVE']
+              def check(case):
+                  env = minimal.copy()
+                  if case == 'system': env['PATH'] = str(system)
+                  elif case == 'psdir': env['PATH'] = str(exe.parent)
+                  elif case in ['all','all-path','all-windir']: env.update({k:os.environ[k] for k in options if k in os.environ})
+                  elif case != 'original': env[case] = os.environ.get(case,'')
+                  if case == 'all-windir': env.pop('WINDIR',None)
+                  if case == 'all-path': env['PATH'] = str(system)
+                  t = time.monotonic()
+                  try:
+                      p = sp.run([*base,'-'],input=src,env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW,capture_output=True,timeout=7)
+                      print(case,round(time.monotonic()-t,2),p.returncode,p.stdout[:60],len(p.stderr),flush=True)
+                  except sp.TimeoutExpired:
+                      print(case,'timeout',flush=True)
+              with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                  list(pool.map(check,['original','all','system','psdir','all-windir','all-path',*options]))
