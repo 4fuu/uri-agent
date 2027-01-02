@@ -86,6 +86,7 @@ pub enum Control {
     Input {
         id: u64,
         content: Vec<PromptContent>,
+        output_schema: Option<String>,
     },
     Cancel(u64),
     Answer {
@@ -120,6 +121,8 @@ pub enum Reply {
 pub const HELLO: &[u8] = b"UAT/2\n";
 pub const FAILED: i32 = 2;
 pub const CANCELLED: i32 = 3;
+pub const INVALID_OUTPUT: i32 = 6;
+pub const INVALID_SCHEMA: i32 = 7;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 pub fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {

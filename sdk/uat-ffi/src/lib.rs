@@ -229,6 +229,10 @@ impl Turn {
             reply = decode(&mut reader);
         }
         match reply {
+            Ok(Reply::Settled {
+                id: actual,
+                result: Err(INVALID_OUTPUT | INVALID_SCHEMA),
+            }) if self.v3 && actual == id => Err(FAILED),
             Ok(Reply::Settled { id: actual, result })
                 if actual == id && matches!(result, Ok(_) | Err(FAILED | CANCELLED)) =>
             {

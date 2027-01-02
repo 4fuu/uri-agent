@@ -56,6 +56,8 @@ int32_t uat_v2_close(uat_v2_session *session);
 
 typedef struct uat_v3_session uat_v3_session;
 enum { UAT_V3_OK, UAT_V3_INVALID, UAT_V3_FAILED, UAT_V3_CANCELLED, UAT_V3_BUSY, UAT_V3_UNKNOWN };
+/* FINAL.status only, for submissions with output_schema. */
+enum { UAT_V3_INVALID_OUTPUT = 6, UAT_V3_INVALID_SCHEMA = 7 };
 enum { UAT_V3_FINAL, UAT_V3_UPDATE, UAT_V3_APPROVAL, UAT_V3_CALLBACK };
 typedef struct {
     uint64_t input_id;

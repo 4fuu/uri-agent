@@ -3,6 +3,7 @@ import ctypes
 import json
 import os
 import select
+import sqlite3
 import subprocess
 import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -21,6 +22,9 @@ expected = {'ticket': 'Open #42', 'invalid': 'invalid arguments for lookup_ticke
             'deny': 'tool authorization denied: lookup_ticket', 'error': 'Unknown ticket',
             'ask': 'staging', 'image': 'chart', 'hidden': 'unknown model tool: unselected'}
 requests = {}
+answers = {'valid': '{ "open": true }', 'wrong': '{"open":"yes"}', 'malformed': 'plain text'}
+output_schema = {'title': 'TicketOutcome42', 'type': 'object', 'required': ['open'],
+                 'properties': {'open': {'$ref': '#/$defs/flag'}}, '$defs': {'flag': {'type': 'boolean'}}}
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -32,7 +36,18 @@ class Provider(BaseHTTPRequestHandler):
             desc = tools[item['name']]
             assert desc['description'] == item['description'] and desc['parameters'] == item['parameters']
         messages = body['messages']
-        if mode not in requests:
+        structured = mode in answers or mode in ('interrupt', 'failure')
+        assert ('TicketOutcome42' in str(messages[0]['content'])) == structured
+        assert 'TicketOutcome42' not in str(messages[1:])
+        if structured:
+            assert messages[0]['role'] == 'system' and 'JSON Schema' in str(messages[0]['content'])
+        if mode == 'failure':
+            self.send_error(400, 'fixture failure')
+            return
+        if mode.startswith('ordinary'):
+            assert mode in str(messages[-1]['content'])
+            delta, reason = {'content': mode}, 'stop'
+        elif mode not in requests:
             assert mode in str(messages[-1]['content'])
             name = {'ask': 'ask_user', 'hidden': 'unselected'}.get(mode, 'lookup_ticket')
             args = {'question': 'Which environment?'} if mode == 'ask' else {'id': 0 if mode == 'invalid' else 42}
@@ -44,8 +59,8 @@ class Provider(BaseHTTPRequestHandler):
             if mode == 'image':
                 assert 'data:image/png;base64,iVBORw0KGgo=' in str(result['content'])
                 result = messages[-2]
-            assert result['tool_call_id'] == mode and expected[mode] in str(result['content']), result
-            delta, reason = {'content': mode}, 'stop'
+            assert result['tool_call_id'] == mode and expected.get(mode, 'Open #42') in str(result['content']), result
+            delta, reason = {'content': answers.get(mode, mode)}, 'stop'
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -131,3 +146,45 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         check('reject', dict(resume, custom_tools=[modified, ask, hidden]))
     assert check('resume', resume).strip() == 'session ' + sid
     print('resume accepted reordered object keys, rejected changed description and schema')
+
+    deep = {}
+    for _ in range(125):
+        deep = {'extra': deep}
+    deep['type'] = 'unknown'
+    cases = [('deep', deep, 7), ('bad-schema', {'type': 'unknown'}, 7), ('file', {'$ref': schema.as_uri()}, 7),
+             ('network', {'$ref': endpoint + '/schema.json'}, 7), ('ordinary0', None, 0)]
+    for index, (name, status) in enumerate([('valid', 0), ('wrong', 6), ('malformed', 6),
+                                            ('interrupt', 3), ('failure', 2)], 1):
+        cases.extend([(name, output_schema, status), ('ordinary' + str(index), None, 0)])
+    watch = libc.inotify_init1(os.O_NONBLOCK)
+    assert watch >= 0 and libc.inotify_add_watch(watch, os.fsencode(schema), 0x20) >= 0
+    with subprocess.Popen([exe, 'structured'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            child.stdin.write(json.dumps(opts) + '\n')
+            for mode, shape, status in cases:
+                value = dict(content=[dict(type='text', text=mode)], output_schema=shape)
+                child.stdin.write(f'{status} {json.dumps(value)}\n')
+                child.stdin.flush()
+                if status != 7:
+                    server.handle_request()
+                if mode in answers:
+                    server.handle_request()
+            child.stdin.close()
+            assert child.wait(timeout=5) == 0
+            sid = child.stdout.readline().split()[1]
+            for mode, shape, status in cases:
+                calls = int(mode in answers or mode == 'interrupt')
+                text = answers.get(mode, mode) if not status else ''
+                assert child.stdout.readline() == f'{status} {calls} {text}\n', mode
+            assert not select.select([watch, server], [], [], 0)[0]
+        finally:
+            os.close(watch)
+            if child.poll() is None:
+                child.kill()
+    with sqlite3.connect(f"file:{opts['data']}/sessions.db?mode=ro", uri=True) as db:
+        rows = db.execute('SELECT kind, payload_json FROM events WHERE session_id=? ORDER BY sequence', (sid,)).fetchall()
+        assert 'TicketOutcome42' not in str(rows)
+        assert [json.loads(p)['text'] for k, p in rows if k == 'user'] == [n for n, _, s in cases if s != 7]
+        assert [json.loads(p)['text'] for k, p in rows if k == 'assistant_text'] == [
+            answers.get(n, n) for n, _, s in cases if s in (0, 6)]
+    print('structured FINAL statuses:', [(n, s) for n, _, s in cases])
