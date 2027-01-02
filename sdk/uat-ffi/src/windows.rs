@@ -256,7 +256,10 @@ pub fn spawn(v3: bool) -> io::Result<(Child, Socket)> {
         "USERPROFILE",
     ] {
         let value = match key {
-            "PATH" if v3 => Some(path.parent().unwrap().as_os_str().to_owned()),
+            "PATH" if v3 => Some(
+                std::env::join_paths([path.parent().unwrap()])
+                    .map_err(|_| io::ErrorKind::InvalidInput)?,
+            ),
             "PATH" => None,
             "UAT_WORKER_PIPE" => Some(OsString::from(&name)),
             _ => std::env::var_os(key),

@@ -14,6 +14,8 @@ pub struct AgentOptions {
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
+    pub custom_tools: Vec<CustomTool>,
+    #[serde(default)]
     pub system_prompt: SystemPromptSelection,
     pub api: Option<String>,
     pub provider: Option<String>,
@@ -25,6 +27,35 @@ pub struct AgentOptions {
     pub headers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub image_input: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomTool {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Image {
+    pub mime_type: String,
+    pub data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Answer {
+    Decision(bool),
+    Success { content: String, images: Vec<Image> },
+    Error(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum RequestKind {
+    Approval = 2,
+    Callback = 3,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,10 +88,10 @@ pub enum Control {
         content: Vec<PromptContent>,
     },
     Cancel(u64),
-    Decide {
+    Answer {
         id: u64,
         request: u64,
-        allow: bool,
+        answer: Answer,
     },
     Close,
 }
@@ -73,9 +104,10 @@ pub enum Reply {
         id: u64,
         json: String,
     },
-    Approval {
+    Request {
         id: u64,
         request: u64,
+        kind: RequestKind,
         json: String,
     },
     Settled {
