@@ -3,16 +3,231 @@
 Run `npm install @4fu/uat-sdk`, or download `4fu-uat-sdk-<version>.tgz`
 from regular [GitHub SDK releases](https://github.com/4fuu/uri-agent/releases?q=sdk-v)
 (`sdk-v<version>` tags). Follow the [installation guide](packaging/PACKAGE-README.md).
-Use `openSession` for multi-turn sessions or `startTurn` for single turns.
+Use `startAgentTurn` or `openAgentSession` for Streaming agent v3 (real-time
+updates, tool approvals and multi-tool sessions). `openSession` (v2) and
+`startTurn` (v1) remain available with their existing contracts.
 
 The ESM-only universal package supports Node.js **>=26.15.1 <27**, Linux x86_64
 (glibc 2.39+), macOS 14+ on Apple Silicon, and Windows x64 (MSVC). Its native
 triples live under `dist/{linux-x64,darwin-arm64,win32-x64}`; the loader selects
 `process.platform`/`process.arch`, not every OS/CPU combination in npm metadata.
 Each session runs in an isolated worker. Keep its matching library/worker
-together. There is no browser/CommonJS build, cross-release ABI guarantee,
-streaming or custom tool callback support. Windows storage inherits ACLs;
-read the [native platform limits](../uat-ffi/ABI.md#native-platform-limits).
+together. There is no browser/CommonJS build or cross-release ABI guarantee.
+Windows storage inherits ACLs; read the
+[native platform limits](../uat-ffi/ABI.md#native-platform-limits).
+
+## Streaming agent v3 (`startAgentTurn`, `openAgentSession`)
+
+Streaming agent v3 talks to the `uat_v3_*` C ABI (`uat.h` / `ABI.md` "Streaming
+agent v3"). It supports built-in workspace tools (`read`, `write`, `edit`,
+`bash`, `grep`, `apply_patch`) with **per-call host approval**, live persisted
+and transient session updates, inline text + base64 image input, strict resume
+of persistent roots, input-ID cancellation and bounded close. MCP and script
+execution (`code_exec`) are not enabled on v3. Runnable examples live in
+[`examples/`](examples) (`one-shot.mjs`, `session.mjs`, `image-input.mjs`).
+
+### One-shot call
+
+```ts
+import { startAgentTurn } from '@4fu/uat-sdk';
+
+const result = await startAgentTurn({
+  model: process.env.MODEL!,
+  endpoint: process.env.OPENAI_BASE_URL!, // includes API prefix, e.g. /v1
+  key: process.env.OPENAI_API_KEY!,
+  cwd: '/absolute/project',
+  data: '/absolute/private-data',        // outside cwd, dedicated to one worker
+  tools: ['read', 'bash'],
+  prompt: 'Run the tests and report the failure summary.',
+  approve: request => request.name === 'bash' && String(request.arguments.command).startsWith('npm test'),
+  onEvent: event => { /* optional real-time observer */ },
+});
+if (result.status === 'completed') console.log(result.text);
+```
+
+`startAgentTurn` opens a persistent v3 session, runs one input to its final
+result and **closes and reaps the worker before resolving**. Pass `input`
+(string, block array or `{ content }`) or `prompt` (text shorthand), never both.
+`signal` (pre-aborted -> `{ id: null, status: 'cancelled' }` without spawning a
+worker), `approve` and `onEvent` apply to that turn. Malformed options reject
+with `TypeError`; open failures reject with `SessionOpenError` (`'invalid'` or
+`'failed'`). If the turn completed but close did not report `'closed'`, the
+result status is `'close_failed'`.
+
+### Session and strict resume
+
+`openAgentSession(options): Promise<AgentSession>` validates synchronously
+(throws `TypeError`) and resolves with an `AgentSession` or rejects with
+`SessionOpenError` (`status` `'invalid'` or `'failed'`):
+
+- `session.id` — durable v3 session ID (safe to read after close).
+- `session.closed` — `true` immediately once `close()` is called.
+- `session.submit(input, options?)` — synchronous submission. Returns
+  `{ status: 'submitted', id, result, cancel }` or
+  `{ status: 'busy' | 'cancelled' | 'invalid' | 'unknown' | 'failed' }`.
+  Handle-local IDs start at 1 and increase per accepted input on that handle.
+- `session.run(input, options?)` — resolves `Promise<AgentTurnResult>` with
+  `{ id, status: 'completed', text }` or `{ id, status }`. When no input starts,
+  `id` is `null` and `status` is the non-submission status. Precedence matches v2:
+  `TypeError` validation first -> closed session `'invalid'` -> poisoned session
+  `'unknown'` -> pre-aborted `signal` `'cancelled'` -> submit.
+- `session.stream(input, options?)` — returns an `AgentEventStream`
+  (`AsyncIterable<AgentEvent>` with `id`, `status`, `result`, `cancel()`). The
+  stream yields real-time events in order, always ends with one `final` event and
+  then completes. Breaking out early detaches that iterator without cancelling
+  the native input (`stream.result` still settles; call `cancel()` to cancel).
+- `session.close()` — idempotent; repeated/concurrent calls return the same
+  promise and status.
+
+`options` for v3 open/one-shot:
+
+| Field | Meaning |
+| --- | --- |
+| `model`, `endpoint`, `key`, `cwd`, `data` | Required non-empty strings; `cwd` and `data` absolute. |
+| `resume` | Omit or `null` for a fresh persistent root. Exact idle v3 ID to resume; `'latest'` is rejected. |
+| `tools` | Own-property array of distinct names from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch`. Default `[]`. Inherited `tools` is ignored. Ordered selection is frozen on the session. |
+| `systemPrompt` | `{ mode: 'inherit' }` (default), `{ mode: 'append', content }` or `{ mode: 'replace', content }`. Frozen on session. |
+| `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai`. |
+| `provider`, `thinking` | `provider` default `'custom'`; `thinking` in `off` (default), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
+| `contextWindow`, `maxOutputTokens` | Positive safe integers (omit for provider defaults). |
+| `headers` | Plain object mapping non-empty header names to string values. |
+| `imageInput` | Boolean, default `false`. Must be `true` to submit image blocks; image blocks without it are rejected as `'invalid'`. |
+| `approve` | Session default `ToolApprover` (`(request) => boolean \| Promise<boolean>`). Omit to **deny** all approval requests. |
+| `onEvent` | Session-level `(event: AgentEvent) => void` observer. Exceptions are isolated; listeners never authorize tools. |
+
+Strict `resume` requires an existing unarchived v3 root with the **same**
+`cwd`, `endpoint`, `model`, provider/model settings, `systemPrompt`, **ordered**
+`tools`, `api`, `contextWindow` and `imageInput`, a clean idle tail (same
+clean-boundary rules as v2), no pending inputs and no other live worker owning
+`data`. Mismatches and non-clean tails reject with `SessionOpenError('failed')`;
+`resume: ''` or relative `data`/`cwd` reject with `SessionOpenError('invalid')`.
+Credentials and `headers` may rotate; the caller owns tenant identity.
+
+### Text, image and size rules
+
+`input` accepts:
+- a string (converted to one text block);
+- an array of blocks, or `{ content: blocks }`, with ordered blocks:
+  `{ type: 'text', text }` and `{ type: 'image', mimeType, data }` (`data` is
+  base64 without a `data:` prefix; `imageBlock(bytesOrBase64, mimeType)` builds
+  this block for you).
+
+Malformed JS types, NUL characters and lone UTF-16 surrogates throw `TypeError`
+synchronously (or reject `run`/`startAgentTurn`). Semantic input rejections —
+empty content, whitespace-only text without an image, invalid base64, unsupported
+MIME type, image without `imageInput: true`, or JSON input over **4 MiB** — return
+`{ status: 'invalid' }` before any provider request. Buffers and `text` are
+length-delimited UTF-8 and may contain NUL.
+
+### Real-time events and gap handling
+
+`AgentEvent` is a discriminated union on `type`:
+- `{ type: 'update', inputId, update }` — `update` is the native `SessionUpdate`
+  JSON or gap marker:
+  - `{ update: 'persisted', event: { sequence, at, kind, ... } }`
+  - `{ update: 'transient', event: { kind, ... } }`
+  - `{ update: 'gap', after }`
+- `{ type: 'approval', inputId, request: { inputId, name, arguments } }` —
+  observability only; emitted whether or not an approver is configured.
+- `{ type: 'final', inputId, result }` — terminal outcome of that input.
+
+Persisted `assistant_text` text replaces provisional `transient` deltas. When a
+`gap` marker arrives, discard provisional progress since sequence `after`: the
+worker replays persisted events in sequence before delivering another approval
+or the final result. Replay and updates never grant tool permission.
+
+### Async tool approval (fail closed)
+
+**Every selected tool call requires a decision.** `approve(request)` receives
+`{ inputId, name, arguments }`. Only a resolved literal **`true`** sends
+`allow = 1`:
+
+| Approver behavior | Decision |
+| --- | --- |
+| `approve` omitted | **deny** (`0`) |
+| returns/resolves `true` | permit (`1`) — permission sent, not proof of execution |
+| returns/resolves `false`, `undefined`, `null`, `0`, `'yes'`, `{ allow: true }` or any non-`true` value | **deny** (`0`) |
+| throws synchronously or rejects its promise | **deny** (`0`) |
+
+Unselected tools are rejected by `uat-core` tool selection before approval (the
+model receives `Error: unknown model tool: ...` and the turn continues). Denied
+selected tools produce an `Error:` tool result and the turn continues.
+
+Tokens are 32-byte single-use secrets kept in native memory, never exposed on
+public `ToolApprovalRequest` objects. Cancellation, turn completion, `close()`
+or session reopen invalidates outstanding tokens: pending `approve` promises are
+marked void locally and **late resolutions never call `uat_v3_decide`**.
+Tool execution is not sandboxed: commands and file tools can reach anything the
+worker can access, including outside `cwd`. Inspect `name` and `arguments`
+carefully, isolate the worker, treat event/tool/error payloads as sensitive and
+never log `options` (it contains `key`).
+
+### Cancellation, close, errors and native threading
+
+- **Input-scoped cancellation:** `submission.cancel()` (or `AbortSignal` abort
+  during `run`/`submit`) cancels only that input ID. Repeated calls are
+  idempotent; stale or late cancels never touch later inputs. Native `uat_v3_cancel`
+  starts one 3-second deadline for reading the outcome; `uat_v3_next` skips queued
+  approvals after cancellation and continues to the actual terminal frame
+  (`completed` if cancellation lost the race, `cancelled` or `failed`). On normal
+  cancellation/failure the session accepts further submissions.
+- **Close:** `close()` sets `closed` immediately, voids pending approvals,
+  cancels any active native input and **joins the native reader thread before
+  calling exclusive `uat_v3_close`** on a background thread. Native close drains
+  unread frames within its own deadline and consumes the handle even on failure.
+  Turn `result` promises settle (they never wait for user `approve` promises or
+  slow `stream()` consumers). Close statuses: `UAT_V3_OK` -> `'closed'`,
+  `UAT_V3_INVALID` -> `'invalid'`, `UAT_V3_UNKNOWN` -> `'unknown'`, otherwise
+  `'failed'` (a session poisoned by `UNKNOWN` also reports close `'unknown'`).
+  Close after cancelling an active turn on a healthy session reports `'closed'`.
+- **UNKNOWN poisons the session:** transport loss, oversized replies, worker
+  death before response or uncertain completion surfaces as turn `'unknown'`
+  and poisons the session: later `submit`/`run` return `'unknown'` **without
+  calling `uat_v3_submit` or contacting the provider**. Close the session and
+  reconcile `sessions.db` from a separate process. Never automatically retry an
+  `'unknown'` turn; an HTTP 400 body containing "cancelled" is `'failed'`, not
+  `'cancelled'`.
+- **Threads and non-blocking reader:** `uat_v3_open` (`uat-v3-open`), blocking
+  `uat_v3_next` loops (`uat-v3-next`) and exclusive `uat_v3_close` (`uat-v3-close`)
+  run on dedicated `std::thread`s, never on libuv's pool. `submit`, `cancel` and
+  `decide` run on the main thread under a mutex (`submit` has native bounded send
+  budget). The native reader thread hands frames to the main thread through an
+  unbounded TSFN with `napi_tsfn_nonblocking`: **it never waits for JS callbacks
+  or slow consumers**. Every non-null `uat_v3_next` buffer is freed once with
+  `uat_v3_free`; terminal items are preallocated on the main thread so heap
+  exhaustion on the reader cannot strand a turn. Open/close `DeferredSlot` and
+  TSFN handoff cleanup mirror v2's delivery-failure protections.
+- **Main thread only & abandonment:** `openAgentSession` throws synchronously
+  with `/main thread/` in `worker_threads` Workers (they do not load the native
+  addon); async `startAgentTurn` rejects with the same error. GC of an abandoned
+  wrapper triggers background `dispose()` via `FinalizationRegistry` (native
+  callback routing uses `WeakRef`/`WeakMap` so it does not root the wrapper).
+  Always `await session.close()` deterministically; do not rely on GC timing.
+
+### Tests and shared acceptance fixture
+
+From `sdk/typescript` (with `libuat_ffi.so` and `uat-worker` built by the same
+`cargo build --locked` into the same directory — pass `CARGO_TARGET_DIR` to both
+cargo and `npm test`/`build.sh` when overriding it):
+
+```sh
+CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+  cargo build --locked --offline --manifest-path ../uat-ffi/Cargo.toml
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../uat-ffi/target}" npm test
+```
+
+In addition to the unchanged v1/v2 suites and `test:fault`, `test/*.mjs` runs
+`agent-v3.mjs`, `agent-approval.mjs`, `agent-lifecycle.mjs`, `agent-protocol-shim.mjs`
+(Linux LD_PRELOAD test-only shim verifying non-blocking native reader, exact
+`uat_v3_free` pairing, gap/replay ordering, exclusive close ordering and buffer
+frees) and `agent-fixture.mjs` (shared RunSpec acceptance via `test/adapter/agent-adapter.mjs`,
+kept in a subdirectory so `test/*.mjs` does not execute it directly).
+`agent-fixture.mjs` locates the Python fixture via `UAT_AGENT_FIXTURE_DIR`,
+`sdk/tests/agent/run_fixture.py` in the checkout, or `git archive` of fixture
+commit `892141395d7f7d5f4ef78ac991588dcd551916de` into a temporary directory, and
+runs both `--search bash` and `--search both` (real fix, unseen checks and write
+refusal). Host tools on v3 are a separate contract and are not enabled in v3's
+default tool selection.
 
 ## Linux developer checks
 

@@ -58,8 +58,37 @@ try {
 }
 ```
 
-`dist/index.d.ts` describes `openSession`, `SessionOpenError`, `startTurn` and
-all result types. Sessions support sequential `run`, explicit `submit` IDs,
+### Streaming agent v3
+
+For real-time updates and per-call tool approvals on built-in tools, use
+`startAgentTurn` (one-shot, closes before resolving) or `openAgentSession`
+(multi-turn with strict `resume: session.id`):
+
+```js
+import { startAgentTurn } from '@4fu/uat-sdk';
+
+const result = await startAgentTurn({
+  model, endpoint, key, cwd,
+  data: privateDataDirectoryOutsideCwd,
+  tools: ['read', 'bash'],
+  prompt: 'Run the tests and report the summary.',
+  approve: request => request.name === 'bash' && String(request.arguments.command).startsWith('npm test'),
+});
+```
+
+`tools` is an array of distinct names from `read`, `write`, `edit`, `bash`,
+`grep`, `apply_patch` (default `[]`). **Every selected tool call needs a
+decision:** only a resolved literal `true` from `approve` permits execution;
+a missing approver, exceptions, rejections and any non-`true` value deny.
+Set `imageInput: true` and pass `[{ type: 'text', text }, { type: 'image', mimeType, data }]`
+to send images. `onEvent` or `session.stream()` deliver real-time `update`
+(`persisted`, `transient` or `gap`), `approval` and `final` events. Cancel via
+`submission.cancel()` or `AbortSignal` (scoped to that input ID); an `'unknown'`
+turn poisons the session — close and reconcile history, never auto-retry.
+`dist/index.d.ts` and the source `README.md` on GitHub describe all v3 types.
+
+`dist/index.d.ts` describes `openSession`, `SessionOpenError`, `startTurn`,
+`startAgentTurn`, `openAgentSession` and all result types. v2 `Session` supports sequential `run`, explicit `submit` IDs,
 `AbortSignal` cancellation and strict `resume: session.id`. One outstanding turn
 is allowed per handle; use distinct data directories for parallel sessions.
 Strict resume requires matching cwd/model/tools/endpoint, an idle compatible
@@ -93,6 +122,10 @@ text, timeouts or worker death.
   denied by Unix device/inode or Windows volume/file ID. Reads use checked
   regular-file handles. Use an appropriately isolated process and a trusted
   endpoint. Default tools are none; inherited properties do not opt in.
+- Tool approval on v3 is not a sandbox: shell commands and file tools reach
+  anything the worker can access, including paths outside `cwd`. Unselected
+  tools are refused; selected tools run only after your `approve` returns
+  literal `true`. Updates, replay and model text never grant permission.
 - Use the Node main thread only. `worker_threads` may import the package but
   cannot open sessions or start turns. For containment, use separate OS
   processes. `startTurn` uses libuv pool threads; bound concurrent v1 turns.

@@ -2,7 +2,9 @@
 #include <uat.h>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <new>
 #include <memory>
 #include <mutex>
 #ifdef __linux__
@@ -697,6 +699,848 @@ Napi::Value OpenSession(const Napi::CallbackInfo& args) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Streaming agent v3 bridge (uat_v3_*).
+// v1/v2 state machines above are intentionally left untouched.
+//
+// Concurrency invariants:
+// - One native reader thread per active input, started only after uat_v3_submit OK.
+// - The reader never holds core->mutex inside uat_v3_next and never blocks on JS:
+//   frames are handed to main thread via an unbounded TSFN with napi_tsfn_nonblocking.
+// - submit/decide/cancel run on main thread under core->mutex and check closing/raw.
+// - close sets closing under core->mutex first (blocking new submit/decide/cancel),
+//   cancels the active input so a blocked uat_v3_next observes its native deadline,
+//   waits for readers_alive == 0, then detaches raw and calls exclusive uat_v3_close.
+// - Buffers from a successful uat_v3_next are freed exactly once with uat_v3_free.
+// - A preallocated terminal V3StreamItem guarantees the JS turn settles even on OOM.
+// ---------------------------------------------------------------------------
+
+constexpr size_t V3_MAX_JSON_BYTES = 4 * 1024 * 1024;
+
+struct V3FrameHandlerSlot {
+    Napi::FunctionReference on_frame;
+};
+
+struct V3Core {
+    std::mutex mutex;
+    std::condition_variable cv;
+    uat_v3_session* raw = nullptr;
+    bool closing = false;
+    bool close_done = false;
+    int32_t close_status = UAT_V3_UNKNOWN;
+    bool poisoned = false;
+    uint64_t active_input = 0;
+    uint64_t cancelled_input = 0;
+    int readers_alive = 0;
+    std::vector<DeferredSlot*> close_waiters;
+    V3FrameHandlerSlot* handler = nullptr;
+
+    ~V3Core() {
+        // Only runs after every reader and close thread released its reference.
+        if (raw != nullptr) (void)uat_v3_close(raw);
+    }
+};
+
+struct V3BytesGuard {
+    uint8_t* bytes;
+    size_t len;
+    ~V3BytesGuard() {
+        if (bytes != nullptr) uat_v3_free(bytes, len);
+    }
+};
+
+struct V3StreamItem {
+    std::shared_ptr<V3Core> core;
+    uint64_t input_id = 0;
+    uint32_t kind = UAT_V3_FINAL;
+    int32_t status = UAT_V3_OK;
+    uint8_t token[32]{};
+    bool has_text = false;
+    std::string payload;
+};
+
+Napi::Object MakeV3StatusObject(napi_env env, const char* status) {
+    Napi::Object obj = Napi::Object::New(env);
+    obj.Set("status", Napi::String::New(env, status));
+    return obj;
+}
+
+const char* V3CloseStatusName(int32_t status) {
+    switch (status) {
+        case UAT_V3_OK: return "closed";
+        case UAT_V3_INVALID: return "invalid";
+        case UAT_V3_UNKNOWN: return "unknown";
+        default: return "failed";
+    }
+}
+
+const char* V3SubmitStatusName(int32_t status) {
+    switch (status) {
+        case UAT_V3_INVALID: return "invalid";
+        case UAT_V3_BUSY: return "busy";
+        case UAT_V3_UNKNOWN: return "unknown";
+        default: return "failed";
+    }
+}
+
+V3StreamItem* MakeV3FrameItem(std::shared_ptr<V3Core>& core, const uat_v3_frame& frame) noexcept {
+    V3StreamItem* item = nullptr;
+    try {
+        item = new V3StreamItem();
+        item->core = core;
+        item->input_id = frame.input_id;
+        item->kind = frame.kind;
+        item->status = frame.status;
+        if (frame.kind == UAT_V3_APPROVAL) std::memcpy(item->token, frame.token, 32);
+        if (frame.bytes != nullptr && frame.len > 0) {
+            item->payload.assign(reinterpret_cast<const char*>(frame.bytes), frame.len);
+        }
+        return item;
+    } catch (...) {
+        delete item;
+        return nullptr;
+    }
+}
+
+void V3StreamCallJs(napi_env env, napi_value, void*, void* data) {
+    std::unique_ptr<V3StreamItem> item(static_cast<V3StreamItem*>(data));
+    if (!item || env == nullptr) return;
+
+    V3FrameHandlerSlot* handler = nullptr;
+    {
+        std::lock_guard lock(item->core->mutex);
+        handler = item->core->handler;
+    }
+    if (handler == nullptr) return;
+
+    try {
+        Napi::HandleScope scope(env);
+        Napi::Object obj = Napi::Object::New(env);
+        const char* kind = item->kind == UAT_V3_UPDATE ? "update"
+                         : (item->kind == UAT_V3_APPROVAL ? "approval" : "final");
+        obj.Set("kind", Napi::String::New(env, kind));
+        obj.Set("inputId", Napi::Number::New(env, static_cast<double>(item->input_id)));
+        if (item->kind == UAT_V3_UPDATE) {
+            obj.Set("data", Napi::String::New(env, item->payload.data(), item->payload.size()));
+        } else if (item->kind == UAT_V3_APPROVAL) {
+            Napi::Uint8Array token = Napi::Uint8Array::New(env, 32);
+            std::memcpy(token.Data(), item->token, 32);
+            obj.Set("token", token);
+            obj.Set("data", Napi::String::New(env, item->payload.data(), item->payload.size()));
+        } else {
+            obj.Set("status", Napi::Number::New(env, item->status));
+            if (item->has_text && item->status == UAT_V3_OK) {
+                obj.Set("text", Napi::String::New(env, item->payload.data(), item->payload.size()));
+            }
+        }
+        try {
+            handler->on_frame.Call({ obj });
+        } catch (...) {
+            // JS listener errors are isolated from native stream delivery.
+        }
+    } catch (...) {
+        // Failing to construct a native frame object leaves stream state uncertain.
+        std::lock_guard lock(item->core->mutex);
+        item->core->poisoned = true;
+    }
+}
+
+napi_threadsafe_function MakeV3StreamTsfn(napi_env env) {
+    Napi::Function noop = Napi::Function::New(env, [](const Napi::CallbackInfo& info) {
+        return info.Env().Undefined();
+    }, "uat.v3.stream.noop");
+    napi_threadsafe_function tsfn = nullptr;
+    napi_status status = napi_create_threadsafe_function(
+        env, noop, Napi::Object::New(env), Napi::String::New(env, "uat.v3.stream"),
+        0 /* unbounded queue: native reader never blocks on JS */, 1, nullptr, nullptr,
+        nullptr, V3StreamCallJs, &tsfn);
+    if (status != napi_ok || tsfn == nullptr) throw Napi::Error::New(env, "Failed to create v3 stream dispatcher");
+    return tsfn;
+}
+
+struct V3ReaderArgs {
+    std::shared_ptr<V3Core> core;
+    uat_v3_session* raw;
+    uint64_t input_id;
+    napi_threadsafe_function tsfn;
+    V3StreamItem* terminal; // preallocated on main thread; sole owner is this reader
+};
+
+void RunV3Reader(V3ReaderArgs* raw_args) {
+    std::unique_ptr<V3ReaderArgs> args(raw_args);
+    std::shared_ptr<V3Core> core = args->core;
+    uat_v3_session* raw = args->raw;
+    const uint64_t input_id = args->input_id;
+    napi_threadsafe_function tsfn = args->tsfn;
+    std::unique_ptr<V3StreamItem> terminal(args->terminal);
+    args.reset();
+
+    bool tsfn_live = true;
+    auto send_item = [&](V3StreamItem* item) noexcept {
+        if (item == nullptr) return;
+        if (!tsfn_live) {
+            delete item;
+            return;
+        }
+        napi_status st = napi_call_threadsafe_function(tsfn, item, napi_tsfn_nonblocking);
+        if (st == napi_closing) {
+            tsfn_live = false;
+            delete item;
+        } else if (st != napi_ok) {
+            delete item;
+            std::lock_guard lock(core->mutex);
+            core->poisoned = true;
+        }
+    };
+
+    NameCurrentThread("uat-v3-next");
+    bool terminal_sent = false;
+    int32_t synth_status = UAT_V3_CANCELLED;
+
+    for (;;) {
+        {
+            std::lock_guard lock(core->mutex);
+            if (core->closing || core->raw != raw) {
+                synth_status = core->poisoned ? UAT_V3_UNKNOWN : UAT_V3_CANCELLED;
+                break;
+            }
+        }
+
+        uat_v3_frame frame{};
+        int32_t rc = uat_v3_next(raw, &frame);
+        V3BytesGuard bytes_guard{frame.bytes, frame.len};
+
+        bool closing_now = false;
+        {
+            std::lock_guard lock(core->mutex);
+            closing_now = core->closing || core->raw != raw;
+        }
+
+        if (rc == UAT_V3_OK && frame.kind == UAT_V3_FINAL) {
+            terminal->kind = UAT_V3_FINAL;
+            terminal->input_id = input_id;
+            terminal->status = frame.status;
+            terminal->has_text = (frame.status == UAT_V3_OK);
+            terminal->payload.clear();
+            if (terminal->has_text && frame.bytes != nullptr && frame.len > 0) {
+                try {
+                    terminal->payload.assign(reinterpret_cast<const char*>(frame.bytes), frame.len);
+                } catch (...) {
+                    terminal->status = UAT_V3_UNKNOWN;
+                    terminal->has_text = false;
+                    std::lock_guard lock(core->mutex);
+                    core->poisoned = true;
+                }
+            }
+            {
+                std::lock_guard lock(core->mutex);
+                if (core->active_input == input_id) core->active_input = 0;
+                core->readers_alive -= 1;
+                core->cv.notify_all();
+            }
+            terminal_sent = true;
+            send_item(terminal.release());
+            break;
+        }
+
+        if (rc == UAT_V3_OK && !closing_now &&
+            (frame.kind == UAT_V3_UPDATE || frame.kind == UAT_V3_APPROVAL)) {
+            V3StreamItem* item = MakeV3FrameItem(core, frame);
+            if (item == nullptr) {
+                {
+                    std::lock_guard lock(core->mutex);
+                    core->poisoned = true;
+                }
+                synth_status = UAT_V3_UNKNOWN;
+                break;
+            }
+            send_item(item);
+            continue;
+        }
+
+        if (rc != UAT_V3_OK) {
+            synth_status = UAT_V3_UNKNOWN;
+            std::lock_guard lock(core->mutex);
+            core->poisoned = true;
+        } else if (closing_now) {
+            synth_status = core->poisoned ? UAT_V3_UNKNOWN : UAT_V3_CANCELLED;
+        } else {
+            synth_status = UAT_V3_UNKNOWN;
+            std::lock_guard lock(core->mutex);
+            core->poisoned = true;
+        }
+        break;
+    }
+
+    if (!terminal_sent) {
+        {
+            std::lock_guard lock(core->mutex);
+            if (core->active_input == input_id) core->active_input = 0;
+            core->readers_alive -= 1;
+            core->cv.notify_all();
+        }
+        terminal->kind = UAT_V3_FINAL;
+        terminal->input_id = input_id;
+        terminal->status = synth_status;
+        terminal->has_text = false;
+        terminal->payload.clear();
+        send_item(terminal.release());
+    }
+
+    if (tsfn_live) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+}
+
+struct V3CloseTask {
+    std::shared_ptr<V3Core> core;
+    DeferredSlot* slot;
+    int32_t status = UAT_V3_FAILED;
+
+    V3CloseTask(std::shared_ptr<V3Core> c, DeferredSlot* s) noexcept
+        : core(std::move(c)), slot(s) {}
+};
+
+void ResolveV3CloseSlots(std::vector<DeferredSlot*>& slots, napi_env env, int32_t status) noexcept {
+    for (DeferredSlot* s : slots) {
+        SlotCleanup cleanup{s};
+        if (s == nullptr) continue;
+        try {
+            s->deferred.Resolve(MakeV3StatusObject(env, V3CloseStatusName(status)));
+        } catch (...) {
+        }
+    }
+    slots.clear();
+}
+
+void V3FailCloseOffThread(V3CloseTask* task, int32_t status) noexcept {
+    if (task == nullptr || task->core == nullptr) return;
+    try {
+        std::vector<DeferredSlot*> waiters;
+        uat_v3_session* handle = nullptr;
+        {
+            std::lock_guard lock(task->core->mutex);
+            task->core->close_done = true;
+            task->core->close_status = status;
+            waiters.swap(task->core->close_waiters);
+            handle = task->core->raw;
+            task->core->raw = nullptr;
+        }
+        if (handle != nullptr) (void)uat_v3_close(handle);
+        for (DeferredSlot* s : waiters) {
+            if (s != nullptr) s->DisposeOffThread();
+        }
+    } catch (...) {
+    }
+}
+
+void V3CloseCleanupOffThread(V3CloseTask* task) noexcept {
+    if (task == nullptr) return;
+    try {
+        V3FailCloseOffThread(task, task->status);
+        if (task->slot != nullptr) {
+            task->slot->DisposeOffThread();
+            task->slot = nullptr;
+        }
+        delete task;
+    } catch (...) {
+    }
+}
+
+void V3CloseCallJs(napi_env env, napi_value, void*, void* data) {
+    V3CloseTask* task = static_cast<V3CloseTask*>(data);
+    if (task == nullptr) return;
+    if (env == nullptr) {
+        V3CloseCleanupOffThread(task);
+        return;
+    }
+    std::unique_ptr<V3CloseTask> owner(task);
+    DeferredSlot* slot = task->slot;
+    task->slot = nullptr;
+    SlotCleanup slotCleanup{slot};
+    try {
+        Napi::HandleScope scope(env);
+        std::vector<DeferredSlot*> waiters;
+        {
+            std::lock_guard lock(task->core->mutex);
+            task->core->close_done = true;
+            task->core->close_status = task->status;
+            waiters.swap(task->core->close_waiters);
+        }
+        if (slot != nullptr) {
+            try {
+                slot->deferred.Resolve(MakeV3StatusObject(env, V3CloseStatusName(task->status)));
+            } catch (...) {
+            }
+        }
+        ResolveV3CloseSlots(waiters, env, task->status);
+    } catch (...) {
+    }
+}
+
+napi_threadsafe_function MakeV3CloseTsfn(napi_env env) {
+    Napi::Function noop = Napi::Function::New(env, [](const Napi::CallbackInfo& info) {
+        return info.Env().Undefined();
+    }, "uat.v3.close.noop");
+    napi_threadsafe_function tsfn = nullptr;
+    napi_status status = napi_create_threadsafe_function(
+        env, noop, Napi::Object::New(env), Napi::String::New(env, "uat.v3.close"),
+        0, 1, nullptr, nullptr, nullptr, V3CloseCallJs, &tsfn);
+    if (status != napi_ok || tsfn == nullptr) throw Napi::Error::New(env, "Failed to create v3 close dispatcher");
+    return tsfn;
+}
+
+void V3HandoffClose(napi_threadsafe_function& tsfn, V3CloseTask*& task) noexcept {
+    napi_threadsafe_function t = tsfn;
+    tsfn = nullptr;
+    V3CloseTask* p = task;
+    task = nullptr;
+
+    napi_status st = napi_generic_failure;
+    if (t != nullptr && p != nullptr) {
+        st = napi_call_threadsafe_function(t, p, napi_tsfn_blocking);
+        if (st != napi_ok && st != napi_closing) {
+            st = napi_call_threadsafe_function(t, p, napi_tsfn_blocking);
+        }
+    }
+    if (st != napi_closing && t != nullptr) napi_release_threadsafe_function(t, napi_tsfn_release);
+    if (st != napi_ok) V3CloseCleanupOffThread(p);
+}
+
+void BeginV3Close(std::shared_ptr<V3Core> core, DeferredSlot* slot, napi_env env) {
+    {
+        std::unique_lock lock(core->mutex);
+        if (core->closing) {
+            if (slot == nullptr) return;
+            if (!core->close_done) {
+                core->close_waiters.push_back(slot);
+                return;
+            }
+            int32_t status = core->close_status;
+            lock.unlock();
+            std::vector<DeferredSlot*> one{slot};
+            ResolveV3CloseSlots(one, env, status);
+            return;
+        }
+        if (slot != nullptr) core->close_waiters.push_back(slot);
+        core->closing = true;
+    }
+
+    V3CloseTask* task = nullptr;
+    napi_threadsafe_function tsfn = nullptr;
+    try {
+        task = new V3CloseTask(core, nullptr);
+        tsfn = MakeV3CloseTsfn(env);
+        std::thread([task, tsfn]() mutable {
+            NameCurrentThread("uat-v3-close");
+            int32_t status = UAT_V3_UNKNOWN;
+            try {
+                {
+                    std::lock_guard lock(task->core->mutex);
+                    uint64_t cancel_id = task->core->active_input;
+                    if (cancel_id != 0 && task->core->cancelled_input != cancel_id &&
+                        task->core->raw != nullptr) {
+                        task->core->cancelled_input = cancel_id;
+                        (void)uat_v3_cancel(task->core->raw, cancel_id);
+                    }
+                }
+                {
+                    std::unique_lock lock(task->core->mutex);
+                    task->core->cv.wait(lock, [&task] { return task->core->readers_alive == 0; });
+                }
+                uat_v3_session* handle = nullptr;
+                bool poisoned = false;
+                {
+                    std::lock_guard lock(task->core->mutex);
+                    handle = task->core->raw;
+                    task->core->raw = nullptr;
+                    poisoned = task->core->poisoned;
+                }
+                status = handle != nullptr ? uat_v3_close(handle) : UAT_V3_INVALID;
+                if (poisoned) status = UAT_V3_UNKNOWN;
+            } catch (...) {
+                status = UAT_V3_UNKNOWN;
+            }
+            task->status = status;
+            V3HandoffClose(tsfn, task);
+        }).detach();
+        task = nullptr;
+        tsfn = nullptr;
+    } catch (...) {
+        if (tsfn != nullptr) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+        delete task;
+        std::vector<DeferredSlot*> slots;
+        {
+            std::lock_guard lock(core->mutex);
+            core->closing = false;
+            slots.swap(core->close_waiters);
+        }
+        ResolveV3CloseSlots(slots, env, UAT_V3_FAILED);
+    }
+}
+
+Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
+    auto session = Napi::Object::New(env);
+
+    session.Set("submit", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
+        napi_env nenv = args.Env();
+        if (!args[0].IsString()) throw Napi::TypeError::New(nenv, "Expected JSON input string");
+        std::string json = args[0].As<Napi::String>().Utf8Value();
+        if (json.empty() || json.size() > V3_MAX_JSON_BYTES || json.find('\0') != std::string::npos) {
+            return MakeV3StatusObject(nenv, "invalid");
+        }
+
+        uat_v3_session* raw = nullptr;
+        uint64_t input_id = 0;
+        {
+            std::lock_guard lock(core->mutex);
+            if (core->closing || core->raw == nullptr) return MakeV3StatusObject(nenv, "invalid");
+            if (core->poisoned) return MakeV3StatusObject(nenv, "unknown");
+            if (core->active_input != 0 || core->readers_alive != 0) return MakeV3StatusObject(nenv, "busy");
+            int32_t st = uat_v3_submit(core->raw, json.c_str(), &input_id);
+            if (st != UAT_V3_OK || input_id == 0) {
+                if (st == UAT_V3_UNKNOWN) core->poisoned = true;
+                return MakeV3StatusObject(nenv, V3SubmitStatusName(st));
+            }
+            core->active_input = input_id;
+            core->cancelled_input = 0;
+            core->readers_alive += 1;
+            raw = core->raw;
+        }
+
+        std::unique_ptr<V3StreamItem> terminal;
+        V3ReaderArgs* rargs = nullptr;
+        napi_threadsafe_function tsfn = nullptr;
+        bool spawned = false;
+        try {
+            terminal.reset(new V3StreamItem());
+            terminal->core = core;
+            tsfn = MakeV3StreamTsfn(nenv);
+            rargs = new V3ReaderArgs{core, raw, input_id, tsfn, terminal.get()};
+            std::thread(RunV3Reader, rargs).detach();
+            spawned = true;
+            terminal.release();
+            rargs = nullptr;
+            tsfn = nullptr;
+        } catch (...) {
+        }
+
+        if (!spawned) {
+            delete rargs;
+            if (tsfn != nullptr) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+            {
+                std::lock_guard lock(core->mutex);
+                core->active_input = 0;
+                core->readers_alive -= 1;
+                core->poisoned = true;
+                if (!core->closing) (void)uat_v3_cancel(raw, input_id);
+            }
+            return MakeV3StatusObject(nenv, "unknown");
+        }
+
+        Napi::Object out = Napi::Object::New(nenv);
+        out.Set("status", Napi::String::New(nenv, "submitted"));
+        out.Set("id", Napi::Number::New(nenv, static_cast<double>(input_id)));
+        return out;
+    }, "v3.submit"));
+
+    session.Set("cancel", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
+        napi_env nenv = args.Env();
+        if (args.Length() < 1 || !args[0].IsNumber()) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        int64_t raw_id = args[0].As<Napi::Number>().Int64Value();
+        if (raw_id <= 0) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        uint64_t id = static_cast<uint64_t>(raw_id);
+        std::lock_guard lock(core->mutex);
+        if (core->closing || core->raw == nullptr) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        if (core->active_input == 0 || core->active_input != id) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        if (core->cancelled_input == id) return Napi::Number::New(nenv, UAT_V3_OK);
+        int32_t st = uat_v3_cancel(core->raw, id);
+        if (st == UAT_V3_OK) core->cancelled_input = id;
+        return Napi::Number::New(nenv, st);
+    }, "v3.cancel"));
+
+    session.Set("decide", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
+        napi_env nenv = args.Env();
+        if (args.Length() < 3 || !args[0].IsNumber() || !args[1].IsTypedArray() || !args[2].IsBoolean()) {
+            return Napi::Number::New(nenv, UAT_V3_INVALID);
+        }
+        Napi::TypedArray base = args[1].As<Napi::TypedArray>();
+        if (base.TypedArrayType() != napi_uint8_array || base.ByteLength() != 32) {
+            return Napi::Number::New(nenv, UAT_V3_INVALID);
+        }
+        Napi::Uint8Array arr = args[1].As<Napi::Uint8Array>();
+        uint8_t token[32];
+        std::memcpy(token, arr.Data(), 32);
+        int64_t raw_id = args[0].As<Napi::Number>().Int64Value();
+        if (raw_id <= 0) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        uint64_t id = static_cast<uint64_t>(raw_id);
+        uint32_t allow = args[2].As<Napi::Boolean>().Value() ? 1u : 0u;
+
+        std::lock_guard lock(core->mutex);
+        if (core->closing || core->raw == nullptr) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        if (core->active_input != id || core->cancelled_input == id) {
+            return Napi::Number::New(nenv, UAT_V3_INVALID);
+        }
+        int32_t st = uat_v3_decide(core->raw, id, token, allow);
+        if (st == UAT_V3_UNKNOWN) core->poisoned = true;
+        return Napi::Number::New(nenv, st);
+    }, "v3.decide"));
+
+    session.Set("close", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) {
+        DeferredSlot* slot = new DeferredSlot(args.Env());
+        Napi::Promise promise = slot->deferred.Promise();
+        BeginV3Close(core, slot, args.Env());
+        return promise;
+    }, "v3.close"));
+
+    session.Set("closeStatus", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
+        std::lock_guard lock(core->mutex);
+        if (!core->closing) return args.Env().Null();
+        if (!core->close_done) return args.Env().Undefined();
+        return Napi::String::New(args.Env(), V3CloseStatusName(core->close_status));
+    }, "v3.closeStatus"));
+
+    session.Set("dispose", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) {
+        BeginV3Close(core, nullptr, args.Env());
+        return args.Env().Undefined();
+    }, "v3.dispose"));
+
+    return session;
+}
+
+struct V3HandlerReg {
+    std::shared_ptr<V3Core> core;
+    V3FrameHandlerSlot* slot;
+};
+
+void V3HandlerCleanup(void* data) {
+    V3HandlerReg* reg = static_cast<V3HandlerReg*>(data);
+    if (reg == nullptr) return;
+    if (reg->slot != nullptr) {
+        {
+            std::lock_guard lock(reg->core->mutex);
+            if (reg->core->handler == reg->slot) reg->core->handler = nullptr;
+        }
+        reg->slot->on_frame.Reset();
+        delete reg->slot;
+        reg->slot = nullptr;
+    }
+    delete reg;
+}
+
+struct V3OpenTask {
+    DeferredSlot* slot = nullptr;
+    napi_ref callback_ref = nullptr;
+    std::shared_ptr<V3Core> core;
+    std::string options_json;
+    uat_v3_session* raw = nullptr;
+    const char* sid = nullptr;
+    int32_t status = UAT_V3_FAILED;
+
+    ~V3OpenTask() {
+        if (raw != nullptr) (void)uat_v3_close(raw);
+    }
+};
+
+void V3OpenCleanupOffThread(V3OpenTask* task) noexcept {
+    if (task == nullptr) return;
+    if (task->slot != nullptr) {
+        task->slot->DisposeOffThread();
+        task->slot = nullptr;
+    }
+    // callback_ref belongs to an environment being torn down; do not touch N-API here.
+    delete task;
+}
+
+void V3OpenCallJs(napi_env env, napi_value, void*, void* data) {
+    V3OpenTask* task = static_cast<V3OpenTask*>(data);
+    if (task == nullptr) return;
+    if (env == nullptr) {
+        V3OpenCleanupOffThread(task);
+        return;
+    }
+    std::unique_ptr<V3OpenTask> owner(task);
+    struct RefCleanup {
+        napi_env env;
+        napi_ref ref;
+        ~RefCleanup() { if (env != nullptr && ref != nullptr) (void)napi_delete_reference(env, ref); }
+    } refCleanup{env, task->callback_ref};
+
+    DeferredSlot* slot = task->slot;
+    task->slot = nullptr;
+    SlotCleanup slotCleanup{slot};
+
+    if (task->status != UAT_V3_OK || task->raw == nullptr || task->sid == nullptr) {
+        try {
+            if (slot != nullptr) {
+                slot->deferred.Resolve(MakeV3StatusObject(env, task->status == UAT_V3_INVALID ? "invalid" : "failed"));
+            }
+        } catch (...) {
+        }
+        return;
+    }
+
+    std::shared_ptr<V3Core> openedCore = task->core;
+    V3FrameHandlerSlot* fslot = nullptr;
+    V3HandlerReg* reg = nullptr;
+    try {
+        Napi::HandleScope scope(env);
+        std::string sessionId = task->sid;
+
+        napi_value cbValue = nullptr;
+        if (task->callback_ref == nullptr ||
+            napi_get_reference_value(env, task->callback_ref, &cbValue) != napi_ok || cbValue == nullptr) {
+            throw Napi::Error::New(env, "Missing v3 frame callback");
+        }
+
+        fslot = new V3FrameHandlerSlot();
+        fslot->on_frame.Reset(Napi::Function(env, cbValue), 1);
+
+        {
+            std::lock_guard lock(openedCore->mutex);
+            openedCore->raw = task->raw;
+            task->raw = nullptr;
+            openedCore->handler = fslot;
+        }
+
+        Napi::Object session = MakeV3SessionObject(env, openedCore);
+        Napi::Object result = Napi::Object::New(env);
+        result.Set("status", Napi::String::New(env, "ok"));
+        result.Set("sessionId", Napi::String::New(env, sessionId.data(), sessionId.size()));
+        result.Set("session", session);
+
+        reg = new V3HandlerReg{openedCore, fslot};
+        if (napi_add_env_cleanup_hook(env, V3HandlerCleanup, reg) != napi_ok) {
+            V3HandlerCleanup(reg); // deletes both fslot and reg
+            reg = nullptr;
+            fslot = nullptr;
+            throw Napi::Error::New(env, "Failed to register v3 cleanup hook");
+        }
+        fslot = nullptr; // both are now owned by the env cleanup hook
+        reg = nullptr;
+
+        if (slot != nullptr) slot->deferred.Resolve(result);
+        return;
+    } catch (...) {
+        if (reg != nullptr) {
+            V3HandlerCleanup(reg); // deletes both fslot and reg
+        } else if (fslot != nullptr) {
+            {
+                std::lock_guard lock(openedCore->mutex);
+                if (openedCore->handler == fslot) openedCore->handler = nullptr;
+            }
+            try { fslot->on_frame.Reset(); } catch (...) {}
+            delete fslot;
+        }
+        BeginV3Close(openedCore, nullptr, env);
+        try {
+            if (slot != nullptr) slot->deferred.Resolve(MakeV3StatusObject(env, "failed"));
+        } catch (...) {
+        }
+    }
+}
+
+napi_threadsafe_function MakeV3OpenTsfn(napi_env env) {
+    Napi::Function noop = Napi::Function::New(env, [](const Napi::CallbackInfo& info) {
+        return info.Env().Undefined();
+    }, "uat.v3.open.noop");
+    napi_threadsafe_function tsfn = nullptr;
+    napi_status status = napi_create_threadsafe_function(
+        env, noop, Napi::Object::New(env), Napi::String::New(env, "uat.v3.open"),
+        0, 1, nullptr, nullptr, nullptr, V3OpenCallJs, &tsfn);
+    if (status != napi_ok || tsfn == nullptr) throw Napi::Error::New(env, "Failed to create v3 open dispatcher");
+    return tsfn;
+}
+
+void V3HandoffOpen(napi_threadsafe_function& tsfn, V3OpenTask*& task) noexcept {
+    napi_threadsafe_function t = tsfn;
+    tsfn = nullptr;
+    V3OpenTask* p = task;
+    task = nullptr;
+
+    napi_status st = napi_generic_failure;
+    if (t != nullptr && p != nullptr) {
+        st = napi_call_threadsafe_function(t, p, napi_tsfn_blocking);
+        if (st != napi_ok && st != napi_closing) {
+            st = napi_call_threadsafe_function(t, p, napi_tsfn_blocking);
+        }
+    }
+    if (st != napi_closing && t != nullptr) napi_release_threadsafe_function(t, napi_tsfn_release);
+    if (st != napi_ok) V3OpenCleanupOffThread(p);
+}
+
+Napi::Value OpenV3Session(const Napi::CallbackInfo& args) {
+    napi_env env = args.Env();
+    if (args.Length() < 2 || !args[0].IsString() || !args[1].IsFunction()) {
+        throw Napi::TypeError::New(env, "Expected options JSON string and frame callback");
+    }
+
+    std::string optionsJson = args[0].As<Napi::String>().Utf8Value();
+    if (optionsJson.empty() || optionsJson.size() > V3_MAX_JSON_BYTES ||
+        optionsJson.find('\0') != std::string::npos) {
+        Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+        deferred.Resolve(MakeV3StatusObject(env, "invalid"));
+        return deferred.Promise();
+    }
+
+    Napi::Promise promise;
+    std::unique_ptr<V3OpenTask> task;
+    try {
+        task = std::make_unique<V3OpenTask>();
+        task->options_json = std::move(optionsJson);
+        task->core = std::make_shared<V3Core>();
+        task->slot = new DeferredSlot(env);
+        promise = task->slot->deferred.Promise();
+        if (napi_create_reference(env, args[1], 1, &task->callback_ref) != napi_ok || task->callback_ref == nullptr) {
+            task->callback_ref = nullptr;
+            throw Napi::Error::New(env, "Failed to reference v3 frame callback");
+        }
+
+        napi_threadsafe_function tsfn = MakeV3OpenTsfn(env);
+        V3OpenTask* rawTask = task.get();
+        try {
+            std::thread([rawTask, tsfn]() mutable {
+                NameCurrentThread("uat-v3-open");
+                try {
+                    uat_v3_session* raw = nullptr;
+                    const char* sid = nullptr;
+                    int32_t st = uat_v3_open(rawTask->options_json.c_str(), &raw, &sid);
+                    if (st == UAT_V3_OK && raw != nullptr && sid != nullptr) {
+                        rawTask->raw = raw;
+                        rawTask->sid = sid;
+                        rawTask->status = UAT_V3_OK;
+                    } else {
+                        if (raw != nullptr) (void)uat_v3_close(raw);
+                        rawTask->raw = nullptr;
+                        rawTask->status = (st == UAT_V3_INVALID) ? UAT_V3_INVALID : UAT_V3_FAILED;
+                    }
+                } catch (...) {
+                    rawTask->status = UAT_V3_FAILED;
+                }
+                V3HandoffOpen(tsfn, rawTask);
+            }).detach();
+        } catch (...) {
+            napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+            throw;
+        }
+        task.release(); // owned by thread until handoff to V3OpenCallJs / off-thread cleanup
+        return promise;
+    } catch (...) {
+        if (task != nullptr) {
+            if (task->callback_ref != nullptr) {
+                (void)napi_delete_reference(env, task->callback_ref);
+                task->callback_ref = nullptr;
+            }
+            if (task->slot != nullptr) {
+                DeferredSlot* s = task->slot;
+                task->slot = nullptr;
+                SlotCleanup cleanup{s};
+                try { s->deferred.Resolve(MakeV3StatusObject(env, "failed")); } catch (...) {}
+                return promise;
+            }
+        }
+        throw Napi::Error::New(env, "Failed to allocate v3 session open state");
+    }
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("start", Napi::Function::New(env, [](const Napi::CallbackInfo& args) {
         auto worker = std::make_unique<Turn>(args);
@@ -706,6 +1550,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
         return handle;
     }));
     exports.Set("openSession", Napi::Function::New(env, OpenSession, "openSession"));
+    exports.Set("openAgentSession", Napi::Function::New(env, OpenV3Session, "openAgentSession"));
     return exports;
 }
 } // namespace
