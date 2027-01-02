@@ -91,6 +91,18 @@ with parent, peer:
 
 def live(process):
     try:
+        if windows:
+            import _winapi
+            try:
+                handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, process.pid)
+            except OSError as error:
+                if error.winerror == 87:  # ERROR_INVALID_PARAMETER for a vanished PID
+                    return False
+                raise
+            try:
+                return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            finally:
+                _winapi.CloseHandle(handle)
         return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
         return False
@@ -120,7 +132,7 @@ lib = c.CDLL(str(build / library))
 lib.uat_v3_free.argtypes = [c.c_void_p, c.c_size_t]
 lib.uat_v3_free.restype = None
 with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as server:
-    server.timeout = 8
+    server.timeout = 20 if windows else 8
     for mode in sys.argv[2:] or modes:
         cwd = Path(tmp) / mode
         cwd.mkdir()
@@ -128,9 +140,17 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
                        data=str(cwd) + '-data', cwd=str(cwd), tools=[] if mode == 'unselected' else ['bash'])
         delay = 5 if mode == 'stopped' else 2
         if windows:
-            script = ("$p = Start-Process powershell -PassThru -ArgumentList '-NoProfile -Command "
+            if mode == 'timeout':
+                delay = 8
+            script = ("$ErrorActionPreference = 'Stop'; "
+                      "$p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') "
+                      "-WorkingDirectory $PWD.Path -PassThru -ArgumentList '-NoProfile -NonInteractive "
+                      "-Command Set-Content child_pid $PID; Move-Item child_pid started; "
                       f"Start-Sleep {delay}; Set-Content continued_child yes'; "
-                      f"Set-Content ready $p.Id; Start-Sleep {delay}; Set-Content continued yes")
+                      "while (!(Test-Path started)) { if ($p.HasExited) { exit 1 }; Start-Sleep -Milliseconds 10 }; "
+                      "if ([int](Get-Content started) -ne $p.Id) { exit 2 }; "
+                      "Move-Item started ready; ")
+            script += 'exit 0' if mode == 'background' else f'Start-Sleep {delay}; Set-Content continued yes'
         else:
             script = (f'(sleep {delay}; echo yes > continued_child) & echo $! > ready; '
                       f'sleep {delay}; echo yes > continued; wait')
@@ -140,25 +160,36 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
             script = 'Write-Output out; exit 17' if windows else 'echo out; echo err >&2; exit 17'
             if not windows:
                 expected += '\nout\n[stderr]\nerr'
-        if mode == 'background':
-            script = script.split('; Start-Sleep ')[0] + '; exit 0' if windows else script.split('; sleep ')[0] + '; exit 0'
-        arguments = dict(command=script, timeout_ms=1200 if mode == 'timeout' else 15000)
+        if mode == 'background' and not windows:
+            script = script.split('; sleep ')[0] + '; exit 0'
+        timeout_ms = 6000 if windows else 1200
+        arguments = dict(command=script, timeout_ms=timeout_ms if mode == 'timeout' else 15000)
         handle, sid, op = c.c_void_p(), c.c_char_p(), c.c_uint64()
         assert lib.uat_v3_open(json.dumps(options).encode(), c.byref(handle), c.byref(sid)) == 0
         worker, = [p for p in psutil.Process().children() if p.name() in ('uat-worker', 'uat-worker.exe')]
         try:
+            baseline = worker.children() if windows else []
             assert lib.uat_v3_submit(handle, b'{"content":[{"type":"text","text":"run"}]}', c.byref(op)) == 0
             server.handle_request()
             if mode != 'unselected':
                 read_frame(2)
             descendants = []
             if mode in ('timeout', 'cancel', 'kill', 'stopped'):
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + (12 if windows else 5)
                 while not (cwd / 'ready').exists() or not (cwd / 'ready').stat().st_size:
                     assert time.monotonic() < deadline, mode
                     time.sleep(.01)
-                descendants = worker.children(recursive=True)
-                assert int((cwd / 'ready').read_text().strip()) in [p.pid for p in descendants]
+                descendants = [p for p in worker.children(recursive=True) if p not in baseline and live(p)]
+                pid = int((cwd / 'ready').read_text().strip())
+                assert pid in [p.pid for p in descendants], (mode, pid, descendants)
+                if windows:
+                    shell = psutil.Process(pid)
+                    system = c.create_unicode_buffer(32768)
+                    assert 0 < c.windll.kernel32.GetSystemDirectoryW(system, len(system)) < len(system)
+                    expected_exe = Path(system.value) / 'WindowsPowerShell/v1.0/powershell.exe'
+                    assert Path(shell.exe()).samefile(expected_exe)
+                    assert Path(shell.parent().exe()).samefile(expected_exe)
+                print(mode, 'started child', pid, 'live descendants', len(descendants))
                 assert len(descendants) >= 2
                 if mode == 'kill':
                     worker.kill()
@@ -171,20 +202,26 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
             read_frame(5 if mode in ('kill', 'stopped') else 0, 3 if mode == 'cancel' else 0)
             if mode not in ('kill', 'stopped'):
                 deadline = time.monotonic() + 1
-                while worker.children():
-                    assert time.monotonic() < deadline, (mode, worker.children())
+                while remaining := [p for p in worker.children() if p not in baseline and (not windows or live(p))]:
+                    assert time.monotonic() < deadline, (mode, remaining)
                     time.sleep(.01)
                 assert live(worker)
-                print(mode, 'live worker has no remaining children')
+                print(mode, 'live worker has no remaining command children')
         finally:
             rc = lib.uat_v3_close(handle)
-        assert not worker.is_running()
+        assert not (live(worker) if windows else worker.is_running())
         assert rc == (5 if mode in ('kill', 'stopped') else 0), rc
         if mode in ('deny', 'unselected'):
             assert not (cwd / 'ready').exists()
         if mode in ('background', 'timeout', 'cancel', 'kill', 'stopped'):
-            assert (cwd / 'ready').exists()
-            time.sleep(max(.1, (cwd / 'ready').stat().st_mtime + delay + .35 - time.time()))
+            pid = int((cwd / 'ready').read_text().strip())
+            assert pid > 0
+            if windows and mode == 'background':
+                try:
+                    descendants.append(psutil.Process(pid))
+                except psutil.NoSuchProcess:
+                    pass
+            time.sleep(delay + .35 if windows else max(.1, (cwd / 'ready').stat().st_mtime + delay + .35 - time.time()))
             assert not (cwd / 'continued').exists() and not (cwd / 'continued_child').exists(), mode
             assert not any(map(live, descendants)), mode
         print(mode, 'close', rc, 'live descendants', sum(map(live, descendants)),

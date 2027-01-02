@@ -208,8 +208,11 @@ SQLite runs there, not in the host proxy. There is no in-process fallback.
   disabled. Local named pipes have non-inheritable endpoints and mutual PID
   checks; `UAT_WORKER_PIPE` in the child environment carries their generated
   name, not credentials. Blocked pipe I/O uses helper threads.
-  Termination uses `TerminateProcess`, not a Job Object or a descendant-tree
-  containment guarantee. Private paths reject reparse points and linked or
+  The host terminates the worker with `TerminateProcess`. The v3 `bash` tool
+  starts `WindowsPowerShell\v1.0\powershell.exe` under `GetSystemDirectoryW()`
+  without searching `PATH` or the working directory. The worker assigns the
+  shell to a kill-on-close Job Object after spawn and before sending the script.
+  This leaves a startup window before assignment. Private paths reject reparse points and linked or
   nonregular private files. Read protection compares local-volume identity
   (volume serial and file ID); network/UNC redirectors are not supported.
   `read` reads the checked regular-file handle directly.

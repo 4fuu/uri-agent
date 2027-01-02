@@ -12,7 +12,6 @@ mod project;
 pub(crate) mod tool_search;
 pub(crate) mod traditional;
 
-#[cfg(unix)]
 pub use traditional::guarded_bash_tool;
 
 #[cfg(feature = "mcp")]
