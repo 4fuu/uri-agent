@@ -6,6 +6,7 @@ use uat_core::types::{AgentPrompt, PromptContent, SystemPromptSelection};
 struct Input {
     content: Vec<PromptContent>,
     output_schema: Option<serde_json::Map<String, serde_json::Value>>,
+    budget: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[repr(C)]
@@ -103,6 +104,14 @@ pub unsafe extern "C" fn uat_v3_submit(
         id.write(0);
         let session = session.as_ref().filter(|s| s.v3).ok_or(INVALID)?;
         let input: Input = serde_json::from_str(&text(input)?).map_err(|_| INVALID)?;
+        let budget = input
+            .budget
+            .map(|fields| serde_json::from_value::<Budget>(fields.into()))
+            .transpose()
+            .map_err(|_| INVALID)?;
+        if let Some(budget) = &budget {
+            budget.task().map_err(|_| INVALID)?;
+        }
         if !session.image_input
             && input
                 .content
@@ -117,6 +126,7 @@ pub unsafe extern "C" fn uat_v3_submit(
             Control::Input {
                 id,
                 content: prompt.content,
+                budget,
                 output_schema: input
                     .output_schema
                     .map(|schema| serde_json::Value::Object(schema).to_string()),
@@ -196,7 +206,14 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
                 if target == id
                     && matches!(
                         result,
-                        Ok(_) | Err(FAILED | CANCELLED | INVALID_OUTPUT | INVALID_SCHEMA)
+                        Ok(_)
+                            | Err(FAILED
+                                | CANCELLED
+                                | INVALID_OUTPUT
+                                | INVALID_SCHEMA
+                                | BUDGET_EXCEEDED
+                                | HOOK_DENIED
+                                | HOOK_TIMEOUT)
                     ) =>
             {
                 state.active = false;
@@ -315,7 +332,8 @@ fn answer(session: &Turn, id: u64, token: &[u8; 32], answer: Answer) -> Result<(
     if state.id != id
         || token != &expected
         || session.cancelled.load(Ordering::Acquire)
-        || (kind == RequestKind::Approval) != matches!(answer, Answer::Decision(_))
+        || matches!(kind, RequestKind::Approval | RequestKind::Hook)
+            != matches!(answer, Answer::Decision(_))
     {
         return Err(INVALID);
     }

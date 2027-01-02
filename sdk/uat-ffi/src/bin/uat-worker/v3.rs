@@ -2,16 +2,19 @@ use super::*;
 use anyhow::Context;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot, watch};
+use tokio::time::{Duration, Instant};
 use uat_core::prelude::{
     AgentPrompt, DirectModelBackend, ModelBackend, ModelDelta, ModelRequest, ModelResponse,
     ModelTool, ModelToolDescriptor, ModelToolImage, ModelToolOutput, Plugin, PluginHost,
     estimate_text_tokens,
 };
 use uat_core::session::SessionUpdate;
+use uat_core::types::PromptContent;
 
 struct SessionModel {
     backend: DirectModelBackend,
     instruction: watch::Receiver<String>,
+    before_model: Option<mpsc::Sender<HostRequest>>,
 }
 
 #[async_trait::async_trait]
@@ -32,6 +35,15 @@ impl ModelBackend for SessionModel {
                 .estimated_context
                 .saturating_add(estimate_text_tokens(&instruction));
         }
+        if let Some(requests) = &self.before_model {
+            ensure!(
+                matches!(
+                    ask(requests, HostAction::BeforeModel(request.estimated_context)).await?,
+                    Answer::Decision(true)
+                ),
+                "model request blocked by host hook"
+            );
+        }
         self.backend.complete(request, deltas).await
     }
 
@@ -44,22 +56,24 @@ impl ModelBackend for SessionModel {
     }
 }
 
+enum HostAction {
+    Tool(RequestKind, String),
+    BeforeInput {
+        text_blocks: usize,
+        image_blocks: usize,
+    },
+    BeforeModel(usize),
+}
+
 struct HostRequest {
-    kind: RequestKind,
-    json: String,
+    action: HostAction,
     reply: oneshot::Sender<Answer>,
 }
 
-async fn ask(
-    requests: &mpsc::Sender<HostRequest>,
-    kind: RequestKind,
-    name: &str,
-    arguments: &Value,
-) -> Result<Answer> {
+async fn ask(requests: &mpsc::Sender<HostRequest>, action: HostAction) -> Result<Answer> {
     let (reply, response) = oneshot::channel();
-    let json = json!({"name":name, "arguments":arguments}).to_string();
     requests
-        .send(HostRequest { kind, json, reply })
+        .send(HostRequest { action, reply })
         .await
         .map_err(|_| anyhow::anyhow!("session closed"))?;
     Ok(response.await?)
@@ -85,9 +99,10 @@ impl ModelTool for HostTool {
         );
         match ask(
             &self.requests,
-            RequestKind::Callback,
-            &self.descriptor.name,
-            arguments,
+            HostAction::Tool(
+                RequestKind::Callback,
+                json!({"name":self.descriptor.name,"arguments":arguments}).to_string(),
+            ),
         )
         .await?
         {
@@ -188,6 +203,8 @@ pub async fn serve(
     let limits = backend.limits().clone();
     let (format, instruction) = watch::channel(String::new());
     let (requests, incoming) = mpsc::channel(1);
+    let hooks = opts.hooks.unwrap_or_default();
+    let before_input = hooks.before_input.then(|| requests.clone());
     let host = AgentHost::builder()
         .working_directory(&opts.cwd)
         .data_directory(opts.data)
@@ -203,6 +220,7 @@ pub async fn serve(
             Arc::new(SessionModel {
                 backend,
                 instruction,
+                before_model: hooks.before_model.then(|| requests.clone()),
             }),
             limits,
         )
@@ -212,9 +230,10 @@ pub async fn serve(
                 Ok(matches!(
                     ask(
                         &requests,
-                        RequestKind::Approval,
-                        &call.name,
-                        &call.arguments
+                        HostAction::Tool(
+                            RequestKind::Approval,
+                            json!({"name":call.name,"arguments":call.arguments}).to_string()
+                        ),
                     )
                     .await?,
                     Answer::Decision(true)
@@ -240,7 +259,17 @@ pub async fn serve(
     output
         .send(encode(&Reply::ReadyV3(agent.session_id().into()))?)
         .await?;
-    let result = run(&agent, &output, commands, incoming, format).await;
+    let timeout = Duration::from_millis(hooks.timeout_ms);
+    let result = run(
+        &agent,
+        &output,
+        commands,
+        incoming,
+        format,
+        before_input,
+        timeout,
+    )
+    .await;
     agent.close().await;
     result?;
     output.send(encode(&Reply::Closed)?).await?;
@@ -257,6 +286,8 @@ async fn run(
     mut commands: mpsc::Receiver<Control>,
     mut incoming: mpsc::Receiver<HostRequest>,
     format: watch::Sender<String>,
+    before_input: Option<mpsc::Sender<HostRequest>>,
+    timeout: Duration,
 ) -> Result<()> {
     let mut last = 0;
     let mut request = 0_u64;
@@ -268,14 +299,20 @@ async fn run(
         .context("missing initial event")?
         .sequence;
     while let Some(command) = commands.recv().await {
-        let (id, prompt, output_schema) = match command {
+        let (id, prompt, output_schema, budget) = match command {
             Control::Close => break,
             Control::Cancel(id) | Control::Answer { id, .. } if id <= last => continue,
             Control::Input {
                 id,
                 content,
                 output_schema,
-            } if id > last => (id, AgentPrompt::from_content(content), output_schema),
+                budget,
+            } if id > last => (
+                id,
+                AgentPrompt::from_content(content),
+                output_schema,
+                budget,
+            ),
             _ => anyhow::bail!("unexpected command"),
         };
         last = id;
@@ -306,9 +343,42 @@ async fn run(
             })
         };
         let cancel = CancellationToken::new();
-        let turn = agent.settle_turn(prompt, cancel.clone());
+        let runtime = &agent.services().runtime;
+        runtime.set_task_budget(
+            budget
+                .as_ref()
+                .map(Budget::task)
+                .transpose()?
+                .unwrap_or_default(),
+        )?;
+        let turn = async {
+            if let Some(requests) = &before_input {
+                let image_blocks = prompt
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, PromptContent::Image { .. }))
+                    .count();
+                let action = HostAction::BeforeInput {
+                    text_blocks: prompt.content.len() - image_blocks,
+                    image_blocks,
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(None),
+                    decision = ask(requests, action) => {
+                        if !matches!(decision?, Answer::Decision(true)) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            agent.settle_turn(prompt, cancel.clone()).await.map(Some)
+        };
         tokio::pin!(turn);
         let mut pending: Option<oneshot::Sender<Answer>> = None;
+        let mut attempt = 0_u64;
+        let mut deadline: Option<Instant> = None;
+        let mut blocked = None;
         let mut outgoing = None;
         let mut closing = false;
         let mut settled = None;
@@ -321,14 +391,29 @@ async fn run(
                         closing = true;
                         cancel.cancel();
                     }
-                    Some(Control::Answer { id: target, request: key, answer }) => {
+                    Some(Control::Answer { id: target, request: key, mut answer }) => {
                         if target == id && key == request && !cancel.is_cancelled()
                             && let Some(reply) = pending.take() {
+                            if let Some(end) = deadline.take() {
+                                if Instant::now() >= end {
+                                    blocked = Some(HOOK_TIMEOUT);
+                                    answer = Answer::Decision(false);
+                                } else if !matches!(answer, Answer::Decision(true)) {
+                                    blocked = Some(HOOK_DENIED);
+                                }
+                            }
                             let _ = reply.send(answer);
                         }
                     }
                     _ => anyhow::bail!("unexpected command during submission"),
                 },
+                _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() && !cancel.is_cancelled() => {
+                    deadline = None;
+                    blocked = Some(HOOK_TIMEOUT);
+                    if let Some(reply) = pending.take() {
+                        let _ = reply.send(Answer::Decision(false));
+                    }
+                }
                 slot = output.reserve(), if outgoing.is_some() => slot?.send(outgoing.take().unwrap()),
                 result = &mut turn, if settled.is_none() => settled = Some(result?),
                 (live, page) = async {
@@ -362,9 +447,20 @@ async fn run(
                     }
                     Err(error) => return Err(error.into()),
                 },
-                Some(HostRequest {kind, json, reply}) = incoming.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
+                Some(HostRequest {action, reply}) = incoming.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
                     if reply.is_closed() {
                         continue;
+                    }
+                    let (kind, json) = match action {
+                        HostAction::Tool(kind, json) => (kind, json),
+                        HostAction::BeforeInput {text_blocks, image_blocks} => (RequestKind::Hook, json!({"hook":"before_input", "text_blocks":text_blocks, "image_blocks":image_blocks}).to_string()),
+                        HostAction::BeforeModel(estimated_context) => {
+                            attempt += 1;
+                            (RequestKind::Hook, json!({"hook":"before_model", "attempt":attempt, "estimated_context":estimated_context}).to_string())
+                        }
+                    };
+                    if kind == RequestKind::Hook {
+                        deadline = Some(Instant::now() + timeout);
                     }
                     request = request.checked_add(1).ok_or_else(|| anyhow::anyhow!("request overflow"))?;
                     pending = Some(reply);
@@ -372,9 +468,44 @@ async fn run(
                 }
             }
         }
-        let settled = settled.unwrap();
+        runtime.set_task_budget(Default::default())?;
         format.send_replace(String::new());
+        let Some(settled) = settled.unwrap() else {
+            output
+                .send(encode(&Reply::Settled {
+                    id,
+                    result: Err(blocked.unwrap_or(CANCELLED)),
+                })?)
+                .await?;
+            if closing {
+                break;
+            }
+            continue;
+        };
+        if let Some(report) = &settled.budget {
+            let usage = &report.usage;
+            let json = json!({
+                "update": "budget",
+                "exceeded": report.exceeded.as_ref().map(|e| e.kind.as_str()),
+                "usage": {
+                    "model_calls": usage.model_calls,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "reasoning_tokens": usage.reasoning_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens,
+                    "total_tokens": usage.total_tokens(),
+                    "cost_usd": usage.cost_usd,
+                    "usage_reports": usage.usage_reports,
+                    "unpriced_reports": usage.unpriced_reports,
+                    "unreported_calls": usage.unreported_calls(),
+                }
+            })
+            .to_string();
+            output.send(encode(&Reply::Update { id, json })?).await?;
+        }
         let result = match (settled.outcome, validator) {
+            _ if settled.budget.is_some_and(|report| report.is_exceeded()) => Err(BUDGET_EXCEEDED),
             (TurnOutcome::Completed, Some(validator)) => settled
                 .text
                 .filter(|text| {
@@ -384,7 +515,7 @@ async fn run(
                 .ok_or(INVALID_OUTPUT),
             (TurnOutcome::Completed, None) => settled.text.ok_or(FAILED),
             (TurnOutcome::Cancelled, _) => Err(CANCELLED),
-            _ => Err(FAILED),
+            _ => Err(blocked.unwrap_or(FAILED)),
         };
         output.send(encode(&Reply::Settled { id, result })?).await?;
         if closing {
