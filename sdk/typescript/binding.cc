@@ -16,11 +16,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 namespace {
 struct Cancellation {
@@ -2099,33 +2094,8 @@ Napi::Value OpenV3Session(const Napi::CallbackInfo& args) {
     }
 }
 
-// Offline session management (uat_v3_manage). Resolved dynamically so the addon loads
-// cleanly against native libraries built before the symbol was exported. All C calls
-// run on dedicated detached threads, never on the main JS thread or libuv pool.
-
-using UatV3ManageFn = int32_t (*)(const char*, uint8_t**, size_t*);
-
-UatV3ManageFn ResolveUatV3Manage() noexcept {
-#if defined(_WIN32)
-    HMODULE mod = GetModuleHandleA("uat_ffi.dll");
-    if (mod == nullptr) return nullptr;
-    return reinterpret_cast<UatV3ManageFn>(GetProcAddress(mod, "uat_v3_manage"));
-#else
-    if (void* sym = dlsym(RTLD_DEFAULT, "uat_v3_manage")) {
-        return reinterpret_cast<UatV3ManageFn>(sym);
-    }
-#if defined(__APPLE__)
-    const char* soname = "libuat_ffi.dylib";
-#else
-    const char* soname = "libuat_ffi.so";
-#endif
-    void* handle = dlopen(soname, RTLD_NOW | RTLD_NOLOAD);
-    if (handle == nullptr) return nullptr;
-    void* sym = dlsym(handle, "uat_v3_manage");
-    dlclose(handle);
-    return reinterpret_cast<UatV3ManageFn>(sym);
-#endif
-}
+// Offline session management (uat_v3_manage), linked directly from paired libuat_ffi.
+// Each blocking C call runs on a dedicated detached thread, never on the main JS thread or libuv pool.
 
 struct V3ManageTask {
     DeferredSlot* slot = nullptr;
@@ -2153,7 +2123,6 @@ const char* V3ManageStatusName(int32_t status) noexcept {
         case UAT_V3_CANCELLED: return "cancelled";
         case UAT_V3_BUSY: return "busy";
         case UAT_V3_UNKNOWN: return "unknown";
-        case -1: return "unavailable";
         default: return "failed";
     }
 }
@@ -2241,21 +2210,16 @@ Napi::Value ManageOfflineSessions(const Napi::CallbackInfo& args) {
         std::thread([rawTask, tsfn]() mutable {
             NameCurrentThread("uat-v3-manage");
             try {
-                static UatV3ManageFn fn = ResolveUatV3Manage();
-                if (fn == nullptr) {
-                    rawTask->status = -1;
-                } else {
-                    uint8_t* bytes = nullptr;
-                    size_t len = 0;
-                    int32_t rc = fn(rawTask->request_json.c_str(), &bytes, &len);
-                    V3BytesGuard guard{bytes, len};
-                    rawTask->status = rc;
-                    if (rc == UAT_V3_OK) {
-                        if (bytes != nullptr && len > 0) {
-                            rawTask->response_json.assign(reinterpret_cast<const char*>(bytes), len);
-                        } else {
-                            rawTask->response_json.clear();
-                        }
+                uint8_t* bytes = nullptr;
+                size_t len = 0;
+                int32_t rc = uat_v3_manage(rawTask->request_json.c_str(), &bytes, &len);
+                V3BytesGuard guard{bytes, len};
+                rawTask->status = rc;
+                if (rc == UAT_V3_OK) {
+                    if (bytes != nullptr && len > 0) {
+                        rawTask->response_json.assign(reinterpret_cast<const char*>(bytes), len);
+                    } else {
+                        rawTask->response_json.clear();
                     }
                 }
             } catch (...) {

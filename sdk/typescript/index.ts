@@ -775,7 +775,7 @@ export interface AgentQueueSession {
   close(): Promise<AgentSessionCloseResult>;
 }
 
-export type ManageErrorCode = 'invalid' | 'failed' | 'cancelled' | 'busy' | 'unknown' | 'unavailable';
+export type ManageErrorCode = 'invalid' | 'failed' | 'cancelled' | 'busy' | 'unknown';
 
 /** Offline management failure. `unknown` or mutation `'unknown'` means outcome uncertain: never auto-retry. */
 export class ManageError extends Error {
@@ -2842,11 +2842,12 @@ function checkManageLimit(value: unknown): number {
 }
 
 /**
- * Offline session management via uat_v3_manage (C `int32_t uat_v3_manage(const char*, uint8_t**, size_t*)`).
+ * Offline session management via paired native uat_v3_manage (directly linked).
  * The blocking C call runs on a dedicated background thread and returned buffers are freed once via
  * uat_v3_free. Request JSON to native has exactly three fields: cwd, data and command.
- * Precondition: close every session using the same data directory before calling. Mutating commands
- * (`rename`, `archive`, `restore`) are never automatically retried on `'unknown'` errors.
+ * Precondition: close every session using the same data directory before calling; directory lock
+ * conflicts return FAILED (2) as ManageError code 'failed' statusCode 2. Mutating commands are never
+ * automatically retried on 'unknown' or lock conflict.
  */
 export function manageSessions(options: ManageSessionsOptions<ManageListCommand>): Promise<ManageSessionListResult>;
 export function manageSessions(options: ManageSessionsOptions<ManageHistoryCommand>): Promise<ManageHistoryResult>;
@@ -2912,7 +2913,7 @@ export function manageSessions(options: ManageSessionsOptions): Promise<ManageSe
 
   return native.manageOffline(requestJson).then(res => {
     if (res.status !== 'ok') {
-      const known: ManageErrorCode[] = ['invalid', 'failed', 'cancelled', 'busy', 'unknown', 'unavailable'];
+      const known: ManageErrorCode[] = ['invalid', 'failed', 'cancelled', 'busy', 'unknown'];
       const code = (known.includes(res.status as ManageErrorCode) ? res.status : 'failed') as ManageErrorCode;
       throw new ManageError(code, typeof res.code === 'number' ? res.code : -1);
     }

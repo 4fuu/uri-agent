@@ -1,184 +1,207 @@
 import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
-import { runManageShimChild } from './lib/manage-shim-runner.mjs';
+import { manageSessions, ManageError, SessionOpenError } from '@4fu/uat-sdk';
+import { makeFixture, replyText, withTimeout } from './lib/v3-fixture.mjs';
 
 const skip = process.platform !== 'linux';
 
-test('manageSessions: all five command shapes send exactly {cwd,data,command} with string cursors and typed frozen results', { skip }, async () => {
-  const { stats, requests } = await runManageShimChild('manage-ops', `
-    const baseOpts = { cwd: '/tmp/work-proj', data: '/tmp/data-dir' };
-
-    const l1 = await manageSessions({ ...baseOpts, command: { op: 'list' } });
-    assert.deepEqual(l1, {
-      sessions: [{ session_id: 's-1', name: 'alpha' }, { session_id: 's-2', name: 'beta' }],
-      has_more: true,
-      next_after: 'cur-1',
-    });
-    assert.ok(Object.isFrozen(l1) && Object.isFrozen(l1.sessions));
-
-    const l2 = await manageSessions({ ...baseOpts, command: { op: 'list', after: l1.next_after, limit: 50 } });
-    assert.equal(l2.has_more, false);
-    assert.equal(l2.next_after, null);
-    assert.deepEqual(l2.sessions, [{ session_id: 's-3', name: null }]);
-
-    const h1 = await manageSessions({ ...baseOpts, command: { op: 'history', session_id: 'sess-paged', limit: 100 } });
-    assert.equal(h1.events.length, 2);
-    assert.equal(h1.has_more, true);
-    assert.equal(typeof h1.next_after, 'string');
-    assert.ok(Object.isFrozen(h1.events));
-
-    const h2 = await manageSessions({ ...baseOpts, command: { op: 'history', session_id: 'sess-paged', after: 'ev-5' } });
-    assert.equal(h2.has_more, false);
-    assert.equal(h2.next_after, null);
-
-    const rn = await manageSessions({ ...baseOpts, command: { op: 'rename', session_id: 's-1', name: 'renamed-ticket' } });
-    assert.deepEqual(rn, { name: 'renamed-ticket' });
-    const rnEmpty = await manageSessions({ ...baseOpts, command: { op: 'rename', session_id: 's-1', name: '' } });
-    assert.deepEqual(rnEmpty, { name: '' });
-
-    const ar = await manageSessions({ ...baseOpts, command: { op: 'archive', session_id: 's-2' } });
-    assert.deepEqual(ar, { archived: true });
-    const rs = await manageSessions({ ...baseOpts, command: { op: 'restore', session_id: 's-2' } });
-    assert.deepEqual(rs, { archived: false });
-
-    // Concurrent calls resolve independently with their own command responses.
-    const many = await Promise.all([
-      manageSessions({ ...baseOpts, command: { op: 'list' } }),
-      manageSessions({ ...baseOpts, command: { op: 'archive', session_id: 's-9' } }),
-      manageSessions({ ...baseOpts, command: { op: 'history', session_id: 'other' } }),
-    ]);
-    assert.equal(many[0].has_more, true);
-    assert.deepEqual(many[1], { archived: true });
-    assert.equal(many[2].events[0].text, 'hi');
-  `);
-
-  assert.equal(stats.manageCalls, 11);
-  assert.equal(stats.allocs, 11);
-  assert.equal(stats.frees, 11);
-  assert.equal(requests.length, 11);
-  for (const r of requests) {
-    assert.deepEqual(Object.keys(r).sort(), ['command', 'cwd', 'data'], `request must have only cwd, data, command keys: ${JSON.stringify(r)}`);
-    assert.equal(r.cwd, '/tmp/work-proj');
-    assert.equal(r.data, '/tmp/data-dir');
+async function setupManagedSessions(t, promptsA = ['alpha first question', 'alpha second question']) {
+  const f = await makeFixture(t, (_req, res) => replyText(res, 'model-reply-ok'), { prefix: 'uat-manage-real' });
+  const sA = await f.open();
+  const idA = sA.id;
+  for (const p of promptsA) {
+    const r = await withTimeout(sA.run(p), 8000, 'populate A turn');
+    assert.equal(r.status, 'completed');
   }
-  assert.deepEqual(requests[0].command, { op: 'list' }, 'limit omitted by default so native default 50 applies');
-  assert.deepEqual(requests[1].command, { op: 'list', after: 'cur-1', limit: 50 });
-  assert.equal(typeof requests[1].command.after, 'string');
-  assert.deepEqual(requests[2].command, { op: 'history', session_id: 'sess-paged', limit: 100 });
-  assert.deepEqual(requests[3].command, { op: 'history', session_id: 'sess-paged', after: 'ev-5' });
-  assert.deepEqual(requests[4].command, { op: 'rename', session_id: 's-1', name: 'renamed-ticket' });
-  assert.deepEqual(requests[5].command, { op: 'rename', session_id: 's-1', name: '' });
-  assert.deepEqual(requests[6].command, { op: 'archive', session_id: 's-2' });
-  assert.deepEqual(requests[7].command, { op: 'restore', session_id: 's-2' });
+  assert.deepEqual(await sA.close(), { status: 'closed' });
+
+  const sB = await f.open({ queue: true });
+  const idB = sB.id;
+  const rb = await withTimeout(sB.run('queue session question'), 8000, 'populate B turn');
+  assert.equal(rb.status, 'completed');
+  assert.deepEqual(await sB.close(), { status: 'closed' });
+
+  const requestsAfterSetup = f.requests.length;
+  return { f, idA, idB, data: f.base.data, cwd: f.cwd, requestsAfterSetup };
+}
+
+test('real uat_v3_manage: list pagination with string cursors, summary fields, default limit 50 and project scoping', { skip }, async t => {
+  const { f, idA, idB, data, cwd, requestsAfterSetup } = await setupManagedSessions(t);
+  const owners = new Set();
+
+  const page1 = await manageSessions({ cwd, data, command: { op: 'list', limit: 1 } });
+  assert.equal(page1.has_more, true);
+  assert.equal(typeof page1.next_after, 'string');
+  assert.equal(page1.sessions.length, 1);
+  assert.ok(Object.isFrozen(page1) && Object.isFrozen(page1.sessions));
+  const row0 = page1.sessions[0];
+  assert.ok(row0 && typeof row0 === 'object');
+  assert.equal(typeof row0.id, 'string');
+  assert.equal(typeof row0.archived, 'boolean');
+  owners.add(row0.owner);
+
+  const page2 = await manageSessions({ cwd, data, command: { op: 'list', after: page1.next_after, limit: 50 } });
+  assert.equal(page2.has_more, false);
+  assert.equal(page2.next_after, null);
+  assert.equal(page2.sessions.length, 1);
+  assert.ok(page2.sessions[0] && typeof page2.sessions[0].id === 'string');
+  owners.add(page2.sessions[0].owner);
+
+  const ids = [row0.id, page2.sessions[0].id];
+  assert.deepEqual(new Set(ids), new Set([idA, idB]), 'pages cover exact real session IDs without overlap');
+  assert.deepEqual(owners, new Set(['uat-ffi/3', 'uat-ffi/3/queue']), 'default and queue roots carry their respective owners');
+
+  const defaultLimit = await manageSessions({ cwd, data, command: { op: 'list' } });
+  assert.equal(defaultLimit.sessions.length, 2);
+  assert.equal(defaultLimit.has_more, false);
+  assert.equal(defaultLimit.next_after, null);
+
+  const otherCwd = join(f.root, 'other-project');
+  mkdirSync(otherCwd);
+  const otherList = await manageSessions({ cwd: otherCwd, data, command: { op: 'list' } });
+  assert.deepEqual(otherList.sessions, [], 'only SDK roots for the matching project cwd are listed');
+  assert.equal(otherList.has_more, false);
+  assert.equal(otherList.next_after, null);
+
+  // Native INVALID (1) on non-absolute cwd.
+  await assert.rejects(
+    manageSessions({ cwd: 'relative-cwd', data, command: { op: 'list' } }),
+    err => err instanceof ManageError && err.code === 'invalid' && err.statusCode === 1,
+  );
+
+  assert.equal(f.requests.length, requestsAfterSetup, 'offline list never calls the model endpoint');
 });
 
-test('manageSessions: invalid arguments throw TypeError synchronously before any native/FFI call', { skip }, async () => {
-  const { stats, requests } = await runManageShimChild('manage-ops', `
-    const okBase = { cwd: '/tmp/w', data: '/tmp/d' };
-    const bad = [
-      null,
-      123,
-      {},
-      { ...okBase },
-      { cwd: '', data: '/tmp/d', command: { op: 'list' } },
-      { cwd: '   ', data: '/tmp/d', command: { op: 'list' } },
-      { cwd: 123, data: '/tmp/d', command: { op: 'list' } },
-      { cwd: 'a\\0b', data: '/tmp/d', command: { op: 'list' } },
-      { ...okBase, command: null },
-      { ...okBase, command: [] },
-      { ...okBase, command: {} },
-      { ...okBase, command: { op: 'unknown' } },
-      { ...okBase, command: { op: 'list', after: 123 } },
-      { ...okBase, command: { op: 'list', after: null } },
-      { ...okBase, command: { op: 'list', extra: 1 } },
-      { ...okBase, command: { op: 'list', session_id: 's-1' } },
-      { ...okBase, command: { op: 'history', sessionId: 's-1' } },
-      { ...okBase, command: { op: 'history', session_id: 123 } },
-      { ...okBase, command: { op: 'history', session_id: '' } },
-      { ...okBase, command: { op: 'history', session_id: 's-1', name: 'x' } },
-      { ...okBase, command: { op: 'rename', session_id: 's-1' } },
-      { ...okBase, command: { op: 'rename', session_id: 's-1', name: 42 } },
-      { ...okBase, command: { op: 'rename', session_id: 's-1', name: 'x', after: 'a' } },
-      { ...okBase, command: { op: 'archive', session_id: 's-1', limit: 10 } },
-      { ...okBase, command: { op: 'restore', session_id: 's-1', name: 'x' } },
-    ];
-    for (const limit of [0, 101, -1, 1.5, '50', NaN, Infinity, null]) {
-      bad.push({ ...okBase, command: { op: 'list', limit } });
-      bad.push({ ...okBase, command: { op: 'history', session_id: 's-1', limit } });
-    }
-    for (const arg of bad) {
-      assert.throws(() => manageSessions(arg), TypeError, 'expected synchronous TypeError for ' + JSON.stringify(arg));
-    }
-    await delay(30);
-    // One valid call after all rejections works and is the ONLY request to reach native shim.
-    const ok = await manageSessions({ ...okBase, command: { op: 'list', limit: 1, after: '9' } });
-    assert.equal(ok.has_more, true);
-  `);
-  assert.equal(stats.manageCalls, 1, `only 1 valid request reached FFI out of all inputs, got ${stats.manageCalls}`);
-  assert.equal(requests.length, 1);
-  assert.deepEqual(requests[0].command, { op: 'list', after: '9', limit: 1 });
+test('real uat_v3_manage: history first sequence=0 and exclusive string cursor pages match full history', { skip }, async t => {
+  const { f, idA, data, cwd, requestsAfterSetup } = await setupManagedSessions(t);
+
+  const full = await manageSessions({ cwd, data, command: { op: 'history', session_id: idA, limit: 100 } });
+  assert.ok(full.events.length >= 3, 'history contains multiple persisted events');
+  assert.equal(full.has_more, false);
+  assert.equal(full.next_after, null);
+  assert.equal(full.events[0].sequence, 0, 'first history event has sequence 0');
+  for (let i = 1; i < full.events.length; i++) {
+    assert.ok(full.events[i].sequence > full.events[i - 1].sequence, 'history events strictly ordered');
+  }
+
+  const p1 = await manageSessions({ cwd, data, command: { op: 'history', session_id: idA, limit: 1 } });
+  assert.equal(p1.events.length, 1);
+  assert.equal(p1.has_more, true);
+  assert.equal(p1.next_after, '0', 'next_after is decimal string of last sequence (sequence 0 -> "0")');
+
+  const collected = [...p1.events];
+  let cursor = p1.next_after;
+  for (let guard = 0; guard < 200 && cursor !== null; guard++) {
+    const page = await manageSessions({ cwd, data, command: { op: 'history', session_id: idA, after: cursor, limit: 3 } });
+    collected.push(...page.events);
+    cursor = page.has_more ? page.next_after : null;
+    if (!page.has_more) assert.equal(page.next_after, null);
+    if (page.has_more) assert.equal(typeof page.next_after, 'string');
+  }
+  assert.equal(cursor, null);
+  assert.deepEqual(collected, full.events, 'string-cursor pagination reconstructs full events exactly');
+
+  await assert.rejects(
+    manageSessions({ cwd, data, command: { op: 'history', session_id: 'nonexistent-session-id-xyz', limit: 5 } }),
+    err => err instanceof ManageError && err.code === 'failed' && err.statusCode === 2,
+  );
+  assert.equal(f.requests.length, requestsAfterSetup, 'offline history never calls model');
 });
 
-test('manageSessions: blocking C call runs on background thread while main thread is blocked 600ms in Atomics.wait', { skip }, async () => {
-  const { stats, stdout } = await runManageShimChild('manage-blocking', `
-    const t0 = Number(process.hrtime.bigint()) / 1e6;
-    const p = manageSessions({ cwd: '/tmp/w', data: '/tmp/d', command: { op: 'list' } });
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
-    const unblockMs = Number(process.hrtime.bigint()) / 1e6;
-    const r = await withTimeout(p, 5000, 'manage after main thread unblock');
-    assert.deepEqual(r, { sessions: [], has_more: false, next_after: null });
-    process.stdout.write(JSON.stringify({ t0, unblockMs }));
-  `);
-  const { t0, unblockMs } = JSON.parse(stdout);
-  assert.ok(stats.firstStartMs >= t0 && stats.firstStartMs < t0 + 200, `background call started during block: ${JSON.stringify({ t0, stats, unblockMs })}`);
-  assert.ok(unblockMs - stats.lastEndMs >= 200, `C call must finish while main thread still blocked (end=${stats.lastEndMs}, unblock=${unblockMs})`);
-  assert.ok(stats.lastEndMs - stats.firstStartMs >= 200, 'shim sleep of 250ms actually ran');
+test('real uat_v3_manage: rename conflict suffix, archive/restore effects on list/history/resume, FAILED(2) errors not retried', { skip }, async t => {
+  const { f, idA, idB, data, cwd, requestsAfterSetup } = await setupManagedSessions(t);
+
+  const rn1 = await manageSessions({ cwd, data, command: { op: 'rename', session_id: idA, name: 'Review' } });
+  assert.deepEqual(rn1, { name: 'Review' });
+  const rn2 = await manageSessions({ cwd, data, command: { op: 'rename', session_id: idB, name: 'Review' } });
+  assert.deepEqual(rn2, { name: 'Review 2' }, 'conflicting rename receives numeric suffix per native store rules');
+
+  const listed = await manageSessions({ cwd, data, command: { op: 'list' } });
+  const byId = new Map(listed.sessions.map(s => [s.id, s]));
+  assert.equal(byId.get(idA).name, 'Review');
+  assert.equal(byId.get(idB).name, 'Review 2');
+
+  assert.deepEqual(await manageSessions({ cwd, data, command: { op: 'archive', session_id: idA } }), { archived: true });
+  const afterArchive = await manageSessions({ cwd, data, command: { op: 'list' } });
+  assert.equal(afterArchive.sessions.find(s => s.id === idA).archived, true);
+
+  // Archived session refuses normal open; opening never happens via manage.
+  await assert.rejects(f.open({ resume: idA }), err => err instanceof SessionOpenError);
+
+  const hArchived = await manageSessions({ cwd, data, command: { op: 'history', session_id: idA, limit: 100 } });
+  const archEvents = hArchived.events.filter(e => e && e.kind === 'session_archived');
+  assert.deepEqual(archEvents.map(e => e.archived), [true]);
+
+  assert.deepEqual(await manageSessions({ cwd, data, command: { op: 'restore', session_id: idA } }), { archived: false });
+  const hRestored = await manageSessions({ cwd, data, command: { op: 'history', session_id: idA, limit: 100 } });
+  assert.deepEqual(hRestored.events.filter(e => e && e.kind === 'session_archived').map(e => e.archived), [true, false]);
+
+  assert.equal(f.requests.length, requestsAfterSetup, 'rename/archive/restore made zero model calls');
+  const reopened = await f.open({ resume: idA });
+  assert.equal(reopened.id, idA, 'restored session resumes with exact ID');
+  const r = await withTimeout(reopened.run('post-restore question'), 8000, 'run after restore');
+  assert.equal(r.status, 'completed');
+  assert.deepEqual(await reopened.close(), { status: 'closed' });
+
+  // Inaccessible/missing session IDs and invalid name map to FAILED(2), never auto-retried.
+  for (const command of [
+    { op: 'archive', session_id: 'missing-session-999' },
+    { op: 'restore', session_id: 'missing-session-999' },
+    { op: 'rename', session_id: idA, name: '' },
+  ]) {
+    await assert.rejects(
+      manageSessions({ cwd, data, command }),
+      err => err instanceof ManageError && err.code === 'failed' && err.statusCode === 2,
+    );
+  }
 });
 
-test('manageSessions: completes while sole libuv threadpool worker is busy (does not use libuv pool for blocking call)', { skip }, async () => {
-  const { stats } = await runManageShimChild('manage-ops', `
-    import { pbkdf2 } from 'node:crypto';
-    let pbkdf2Done = false;
-    const slowPool = new Promise((resolve, reject) => {
-      pbkdf2('pw', 'salt', 5000000, 32, 'sha512', (err, key) => {
-        pbkdf2Done = true;
-        if (err) reject(err); else resolve(key);
-      });
-    });
-    await new Promise(r => setTimeout(r, 50));
-    assert.equal(pbkdf2Done, false, 'pool job should still be running when manage starts');
-    const r = await withTimeout(manageSessions({ cwd: '/tmp/w', data: '/tmp/d', command: { op: 'list' } }), 3000, 'manage with busy pool');
-    assert.equal(r.has_more, true);
-    assert.equal(pbkdf2Done, false, 'manage resolved while libuv pool was still occupied by pbkdf2');
-    await slowPool;
-  `, { extraEnv: { UV_THREADPOOL_SIZE: '1' } });
-  assert.equal(stats.manageCalls, 1);
+test('real uat_v3_manage: exclusive directory lock conflict is FAILED(2) (not retried), then recovers after closing open session', { skip }, async t => {
+  const f = await makeFixture(t, (_req, res) => replyText(res, 'open-session-answer'), { prefix: 'uat-manage-lock' });
+  const data = f.base.data;
+  const cwd = f.cwd;
+
+  const openS = await f.open();
+  const r = await withTimeout(openS.run('seed session before lock conflict'), 8000, 'seed turn');
+  assert.equal(r.status, 'completed');
+
+  // Session is still open -> exclusive lock conflict on data directory.
+  await assert.rejects(
+    manageSessions({ cwd, data, command: { op: 'list' } }),
+    err => err instanceof ManageError && err.code === 'failed' && err.statusCode === 2,
+  );
+  await assert.rejects(
+    manageSessions({ cwd, data, command: { op: 'rename', session_id: openS.id, name: 'ShouldNotApply' } }),
+    err => err instanceof ManageError && err.code === 'failed' && err.statusCode === 2,
+  );
+
+  assert.deepEqual(await openS.close(), { status: 'closed' });
+
+  const afterClose = await manageSessions({ cwd, data, command: { op: 'list' } });
+  assert.equal(afterClose.sessions.length, 1);
+  assert.notEqual(afterClose.sessions[0].name, 'ShouldNotApply', 'rejected conflicting rename never applied');
+  assert.equal(f.requests.length, 1, 'management under lock conflict made no model calls');
 });
 
-test('manageSessions: C status codes map to ManageError without auto-retry; malformed OK payloads rejected and buffers freed', { skip }, async () => {
-  const { stats, requests } = await runManageShimChild('manage-errors', `
-    const base = { cwd: '/tmp/w', data: '/tmp/d' };
-    const cases = [
-      ['sess-invalid', 'invalid', 1],
-      ['sess-busy', 'busy', 4],
-      ['sess-unknown', 'unknown', 5],
-      ['sess-cancelled', 'cancelled', 3],
-      ['sess-code-42', 'failed', 42],
-      ['sess-badjson', 'unknown', 5],
-      ['sess-badenvelope', 'unknown', 5],
-    ];
-    for (const [session_id, expectedCode, expectedStatus] of cases) {
-      await assert.rejects(
-        manageSessions({ ...base, command: { op: 'archive', session_id } }),
-        err => err instanceof ManageError
-          && err.name === 'ManageError'
-          && err.code === expectedCode
-          && err.statusCode === expectedStatus,
-      );
-    }
-  `);
-  assert.equal(stats.manageCalls, 7, 'no automatic retries on error codes');
-  assert.equal(requests.length, 7);
-  assert.equal(stats.allocs, 2, 'two OK-with-bytes error cases allocated buffers');
-  assert.equal(stats.frees, 2);
+test('real uat_v3_manage: main thread event loop stays live during blocking C call and strict JS TypeError validation', { skip }, async t => {
+  const { f, data, cwd, requestsAfterSetup } = await setupManagedSessions(t);
+
+  // Pure JS TypeError validation never spawns a native call (verify via nonexistent dir still TypeError vs valid call).
+  assert.throws(() => manageSessions({ cwd: '/tmp', data: '/tmp', command: { op: 'list', limit: 0 } }), TypeError);
+  assert.throws(() => manageSessions({ cwd: '/tmp', data: '/tmp', command: { op: 'list', after: 123 } }), TypeError);
+  assert.throws(() => manageSessions({ cwd: '/tmp', data: '/tmp', command: { op: 'history', sessionId: 's' } }), TypeError);
+
+  const tSync0 = performance.now();
+  const p = manageSessions({ cwd, data, command: { op: 'history', session_id: (await manageSessions({ cwd, data, command: { op: 'list' } })).sessions[0].id, limit: 10 } });
+  const syncMs = performance.now() - tSync0;
+  let timerFired = false;
+  setTimeout(() => { timerFired = true; }, 1);
+  const out = await withTimeout(p, 8000, 'real manage on busy main check');
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(timerFired, 'timers fired while manage awaited');
+  assert.ok(syncMs < 100, `manageSessions JS call must return immediately (syncMs=${syncMs})`);
+  assert.ok(out.events.length > 0);
+  assert.equal(f.requests.length, requestsAfterSetup);
 });

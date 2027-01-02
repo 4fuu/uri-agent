@@ -736,16 +736,13 @@ without requiring a live `AgentSession` handle.
 
 - **Lifecycle precondition (required by contract):** **close every session using the
   same `data` directory before calling `manageSessions`** (including any background
-  sessions on that directory). If sessions are still open and native reports `BUSY`
-  (status 4), `manageSessions` rejects with `ManageError` `code: 'busy'`; close them
-  and retry explicitly rather than calling in parallel with live sessions.
-- **Native symbol availability and loading:** the bridge resolves `uat_v3_manage`
-  dynamically (`dlsym` on POSIX, `GetProcAddress` on Windows) at first call, so it
-  works both before and after native adds the symbol without relinking the addon and
-  without depending on header declaration order. If the loaded `libuat_ffi.so` does
-  not export `uat_v3_manage` (and no preload provides it), the call rejects promptly
-  on its background task with `ManageError` `code: 'unavailable'` (`statusCode: -1`),
-  never segfaulting or blocking the event loop.
+  sessions on that directory). The manager takes the same exclusive data-directory
+  lock as a live agent: while a session on that directory is still open, calls fail
+  with `FAILED (2)` -> `ManageError` `code: 'failed'`, `statusCode: 2`. Lock conflicts
+  are **never automatically retried**; close the sessions and call again explicitly.
+- **Paired library and symbol linking:** `uat_v3_manage` is linked **directly** from
+  the paired `libuat_ffi` (`uat.h`), matching the same native build that supplies
+  `uat_v3_free`. There is no dynamic `dlsym` lookup and no cross-build symbol fallback.
 - **Non-blocking thread model and buffer ownership:** each call runs
   `uat_v3_manage` on a dedicated detached background `std::thread` (never on the main
   JS thread and never on a libuv threadpool worker). Returned bytes on `status == OK`
@@ -765,7 +762,8 @@ without requiring a live `AgentSession` handle.
     native default 50 (`1..100` allowed).
   - `{ op: 'history', session_id, after?, limit? }` -> `Promise<ManageHistoryResult>`
     resolving `{ events, has_more, next_after }` with the same cursor and `limit`
-    rules (`session_id` is a string).
+    rules (`session_id` is a string; the first history event carries `sequence: 0`
+    and its cursor string is `'0'`).
   - `{ op: 'rename', session_id, name }` -> `Promise<ManageRenameResult>` resolving
     `{ name }` (`name` string).
   - `{ op: 'archive', session_id }` or `{ op: 'restore', session_id }` ->
@@ -773,12 +771,16 @@ without requiring a live `AgentSession` handle.
   - Overloads narrow `manageSessions` return types from the literal `command.op`.
 - **Errors and retry safety (`ManageError`):** non-zero C return codes reject with
   `ManageError` (`err.name === 'ManageError'`, `err.code` in `'invalid' | 'failed' |
-  'cancelled' | 'busy' | 'unknown' | 'unavailable'`, and exact numeric C status in
-  `err.statusCode`, even for non-standard codes such as `42`). `rc === 0` responses
-  that are not valid JSON objects or do not match the expected command envelope
-  reject with `ManageError` `code: 'unknown'` (`statusCode: 5`). **`unknown` means the
-  outcome is uncertain — never automatically retry `rename`, `archive` or `restore`
-  after `unknown`.** Calls are never automatically retried by the SDK.
+  'cancelled' | 'busy' | 'unknown'`, and exact numeric C status in `err.statusCode`).
+  Native status conventions (`ABI.md`): invalid request syntax/paths/limits return
+  `INVALID` (`1`, `code: 'invalid'`); directory ownership/lock conflict, inaccessible
+  or missing session, invalid stored name, or oversized record return `FAILED` (`2`,
+  `code: 'failed'`, `statusCode: 2`); transport or uncertain completion returns
+  `UNKNOWN` (`5`, `code: 'unknown'`). `rc === 0` responses that are not valid JSON
+  objects or do not match the expected command envelope also reject with
+  `ManageError` `code: 'unknown'`. **After `unknown` or a `FAILED` lock conflict,
+  never retry automatically:** close any live sessions first, and for `unknown`
+  read back state with `list`/`history` before any explicit manual retry.
 
 ### Tests and shared acceptance fixture
 
@@ -814,11 +816,16 @@ clean zombie reaping, unclean resume rejection, `reconcileOnly` + `reconcile()` 
 transitions, and clean reopen without replay), queue C++ invariants under
 `test/agent-queue-shim.mjs` / `test/lib/queue_shim.c` (IDs above 2^53 up to near
 `uint64_t` max, FFI `UNKNOWN` poisoning, idle-reader wake on `close()`, slow-consumer
-flood non-drop and `close()` inside a callback), `agent-manage.mjs` (`LD_PRELOAD`
-`uat_v3_manage`/`uat_v3_free` shim verifying exact 3-field request JSON, typed
-list/history/rename/archive/restore results, synchronous pre-FFI validation,
-background-thread and non-libuv-pool execution and exact buffer frees), and
-`agent-fixture.mjs` (shared RunSpec acceptance via
+flood non-drop and `close()` inside a callback), `agent-review-regressions.mjs`
+(pre-binding `inputId` cancel race, lossy integer arguments in both modes including
+real-worker tests, and `task.structured` absorbed-steer decode with fallback), and
+`agent-manage.mjs` (direct-linked real `uat_v3_manage` against paired `libuat_ffi.so`
+and short-lived real `uat-worker` over real session databases: `list` pagination and
+project/owner scope, `history` first `sequence: 0` and string cursor pages, `rename`
+conflict suffix, `archive`/`restore` effects on list/history/resume, `FAILED(2)`
+lock conflict and nonexistent-session errors without retries, non-blocking main
+thread and JS `TypeError` validation), and `agent-fixture.mjs` (shared RunSpec
+acceptance via
 `test/adapter/agent-adapter.mjs`, kept in a subdirectory so `test/*.mjs` does not
 execute it directly). On a standalone branch without `sdk/tests/agent`, run with
 `UAT_AGENT_FIXTURE_DIR=/path/to/fixture-dir npm test`.
