@@ -120,6 +120,13 @@ ledger in bundled `uat-worker` from native revision `59851f0`+ (earlier workers 
 task run while a failed turn leaves skipped tasks `'unexecuted'` (distinct from
 `'failed'`), and unclean sessions require `reconcileOnly` + `reconcile()` before a clean
 `queue: true` resume.
+Offline `manageSessions({ cwd, data, command })` wraps `uat_v3_manage` on a dedicated
+background thread (request JSON has only `cwd`, `data`, `command`; buffers freed once
+via `uat_v3_free`): `list`/`history` paginate with string `after`/`next_after` and
+`limit` 1..100 (default 50), `rename` returns `{ name }` and `archive`/`restore`
+return `{ archived }`. Close all sessions on the same `data` directory before calling;
+nonzero C codes reject with `ManageError` (`code`/`statusCode`) and are never auto-retried.
+If loaded native lacks `uat_v3_manage`, it rejects cleanly with `code: 'unavailable'`.
 Cancel via
 `submission.cancel()`, `cancelTask({opId}|{inputId})`, `command({op:'cancel',...})` or `AbortSignal`
 (default mode: scoped to that input ID; queue mode: scoped to that handle-local `opId` or exact durable

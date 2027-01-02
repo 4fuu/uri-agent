@@ -16,6 +16,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace {
 struct Cancellation {
@@ -2094,6 +2099,184 @@ Napi::Value OpenV3Session(const Napi::CallbackInfo& args) {
     }
 }
 
+// Offline session management (uat_v3_manage). Resolved dynamically so the addon loads
+// cleanly against native libraries built before the symbol was exported. All C calls
+// run on dedicated detached threads, never on the main JS thread or libuv pool.
+
+using UatV3ManageFn = int32_t (*)(const char*, uint8_t**, size_t*);
+
+UatV3ManageFn ResolveUatV3Manage() noexcept {
+#if defined(_WIN32)
+    HMODULE mod = GetModuleHandleA("uat_ffi.dll");
+    if (mod == nullptr) return nullptr;
+    return reinterpret_cast<UatV3ManageFn>(GetProcAddress(mod, "uat_v3_manage"));
+#else
+    if (void* sym = dlsym(RTLD_DEFAULT, "uat_v3_manage")) {
+        return reinterpret_cast<UatV3ManageFn>(sym);
+    }
+#if defined(__APPLE__)
+    const char* soname = "libuat_ffi.dylib";
+#else
+    const char* soname = "libuat_ffi.so";
+#endif
+    void* handle = dlopen(soname, RTLD_NOW | RTLD_NOLOAD);
+    if (handle == nullptr) return nullptr;
+    void* sym = dlsym(handle, "uat_v3_manage");
+    dlclose(handle);
+    return reinterpret_cast<UatV3ManageFn>(sym);
+#endif
+}
+
+struct V3ManageTask {
+    DeferredSlot* slot = nullptr;
+    std::string request_json;
+    std::string response_json;
+    int32_t status = UAT_V3_FAILED;
+
+    ~V3ManageTask() = default;
+};
+
+void V3ManageCleanupOffThread(V3ManageTask* task) noexcept {
+    if (task == nullptr) return;
+    try {
+        if (task->slot != nullptr) task->slot->DisposeOffThread();
+        delete task;
+    } catch (...) {
+    }
+}
+
+const char* V3ManageStatusName(int32_t status) noexcept {
+    switch (status) {
+        case UAT_V3_OK: return "ok";
+        case UAT_V3_INVALID: return "invalid";
+        case UAT_V3_FAILED: return "failed";
+        case UAT_V3_CANCELLED: return "cancelled";
+        case UAT_V3_BUSY: return "busy";
+        case UAT_V3_UNKNOWN: return "unknown";
+        case -1: return "unavailable";
+        default: return "failed";
+    }
+}
+
+void V3ManageCallJs(napi_env env, napi_value, void*, void* data) {
+    V3ManageTask* task = static_cast<V3ManageTask*>(data);
+    if (task == nullptr) return;
+    if (env == nullptr) {
+        V3ManageCleanupOffThread(task);
+        return;
+    }
+    std::unique_ptr<V3ManageTask> owner(task);
+    DeferredSlot* slot = task->slot;
+    task->slot = nullptr;
+    SlotCleanup slotCleanup{slot};
+    try {
+        Napi::HandleScope scope(env);
+        Napi::Object obj = Napi::Object::New(env);
+        obj.Set("status", Napi::String::New(env, V3ManageStatusName(task->status)));
+        obj.Set("code", Napi::Number::New(env, static_cast<double>(task->status)));
+        if (task->status == UAT_V3_OK) {
+            obj.Set("data", Napi::String::New(env, task->response_json.data(), task->response_json.size()));
+        }
+        if (slot != nullptr) {
+            try { slot->deferred.Resolve(obj); } catch (...) {}
+        }
+    } catch (...) {
+    }
+}
+
+napi_threadsafe_function MakeV3ManageTsfn(napi_env env) {
+    Napi::Function noop = Napi::Function::New(env, [](const Napi::CallbackInfo& info) {
+        return info.Env().Undefined();
+    }, "uat.v3.manage.noop");
+    napi_threadsafe_function tsfn = nullptr;
+    napi_status status = napi_create_threadsafe_function(
+        env, noop, Napi::Object::New(env), Napi::String::New(env, "uat.v3.manage"),
+        0, 1, nullptr, nullptr, nullptr, V3ManageCallJs, &tsfn);
+    if (status != napi_ok || tsfn == nullptr) throw Napi::Error::New(env, "Failed to create v3 manage dispatcher");
+    return tsfn;
+}
+
+void V3HandoffManage(napi_threadsafe_function& tsfn, V3ManageTask*& task) noexcept {
+    napi_threadsafe_function t = tsfn;
+    tsfn = nullptr;
+    V3ManageTask* p = task;
+    task = nullptr;
+
+    napi_status st = napi_generic_failure;
+    if (t != nullptr && p != nullptr) {
+        st = napi_call_threadsafe_function(t, p, napi_tsfn_blocking);
+        if (st != napi_ok && st != napi_closing) {
+            st = napi_call_threadsafe_function(t, p, napi_tsfn_blocking);
+        }
+    }
+    if (st != napi_closing && t != nullptr) napi_release_threadsafe_function(t, napi_tsfn_release);
+    if (st != napi_ok) V3ManageCleanupOffThread(p);
+}
+
+Napi::Value ManageOfflineSessions(const Napi::CallbackInfo& args) {
+    napi_env env = args.Env();
+    if (args.Length() < 1 || !args[0].IsString()) {
+        throw Napi::TypeError::New(env, "Expected manage request JSON string");
+    }
+    std::string requestJson = args[0].As<Napi::String>().Utf8Value();
+    if (requestJson.empty() || requestJson.size() > V3_MAX_JSON_BYTES || requestJson.find('\0') != std::string::npos) {
+        Napi::Promise::Deferred d = Napi::Promise::Deferred::New(env);
+        Napi::Object out = Napi::Object::New(env);
+        out.Set("status", Napi::String::New(env, "invalid"));
+        out.Set("code", Napi::Number::New(env, UAT_V3_INVALID));
+        d.Resolve(out);
+        return d.Promise();
+    }
+
+    std::unique_ptr<V3ManageTask> task;
+    napi_threadsafe_function tsfn = nullptr;
+    Napi::Promise promise;
+    try {
+        task.reset(new V3ManageTask());
+        task->request_json = std::move(requestJson);
+        task->slot = new DeferredSlot(env);
+        promise = task->slot->deferred.Promise();
+        tsfn = MakeV3ManageTsfn(env);
+        V3ManageTask* rawTask = task.get();
+        std::thread([rawTask, tsfn]() mutable {
+            NameCurrentThread("uat-v3-manage");
+            try {
+                static UatV3ManageFn fn = ResolveUatV3Manage();
+                if (fn == nullptr) {
+                    rawTask->status = -1;
+                } else {
+                    uint8_t* bytes = nullptr;
+                    size_t len = 0;
+                    int32_t rc = fn(rawTask->request_json.c_str(), &bytes, &len);
+                    V3BytesGuard guard{bytes, len};
+                    rawTask->status = rc;
+                    if (rc == UAT_V3_OK) {
+                        if (bytes != nullptr && len > 0) {
+                            rawTask->response_json.assign(reinterpret_cast<const char*>(bytes), len);
+                        } else {
+                            rawTask->response_json.clear();
+                        }
+                    }
+                }
+            } catch (...) {
+                rawTask->status = UAT_V3_FAILED;
+            }
+            V3HandoffManage(tsfn, rawTask);
+        }).detach();
+        task.release();
+        tsfn = nullptr;
+        return promise;
+    } catch (...) {
+        if (tsfn != nullptr) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+        if (task != nullptr && task->slot != nullptr) {
+            DeferredSlot* s = task->slot;
+            task->slot = nullptr;
+            SlotCleanup cleanup{s};
+        }
+        throw Napi::Error::New(env, "Failed to allocate v3 manage state");
+    }
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("start", Napi::Function::New(env, [](const Napi::CallbackInfo& args) {
         auto worker = std::make_unique<Turn>(args);
@@ -2104,6 +2287,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     }));
     exports.Set("openSession", Napi::Function::New(env, OpenSession, "openSession"));
     exports.Set("openAgentSession", Napi::Function::New(env, OpenV3Session, "openAgentSession"));
+    exports.Set("manageOffline", Napi::Function::New(env, ManageOfflineSessions, "manageOffline"));
     return exports;
 }
 } // namespace

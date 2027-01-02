@@ -156,6 +156,7 @@ const native = isMainThread ? createRequire(import.meta.url)(addon) as {
     | { status: 'ok'; sessionId: string; session: NativeV3SessionHandle }
     | { status: 'invalid' | 'failed' }
   >;
+  manageOffline(requestJson: string): Promise<{ status: string; code?: number; data?: string }>;
 } : undefined;
 
 function checkString(value: unknown): asserts value is string {
@@ -770,6 +771,78 @@ export interface AgentQueueSession {
   /** Stop admission, cancel outstanding work and let the persistent reader drain to `closed` event (`CLOSED`). */
   shutdown(): void;
   close(): Promise<AgentSessionCloseResult>;
+}
+
+export type ManageErrorCode = 'invalid' | 'failed' | 'cancelled' | 'busy' | 'unknown' | 'unavailable';
+
+/** Offline management failure. `unknown` or mutation `'unknown'` means outcome uncertain: never auto-retry. */
+export class ManageError extends Error {
+  readonly code: ManageErrorCode;
+  readonly statusCode: number;
+  constructor(code: ManageErrorCode, statusCode: number, message?: string) {
+    super(message ?? `Offline session management failed: ${code} (${statusCode})`);
+    this.name = 'ManageError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export interface ManageListCommand {
+  readonly op: 'list';
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+export interface ManageHistoryCommand {
+  readonly op: 'history';
+  readonly session_id: string;
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+export interface ManageRenameCommand {
+  readonly op: 'rename';
+  readonly session_id: string;
+  readonly name: string;
+}
+
+export interface ManageArchiveCommand {
+  readonly op: 'archive' | 'restore';
+  readonly session_id: string;
+}
+
+export type ManageSessionsCommand = ManageListCommand | ManageHistoryCommand | ManageRenameCommand | ManageArchiveCommand;
+
+export interface ManageSessionListResult {
+  readonly sessions: readonly unknown[];
+  readonly has_more: boolean;
+  readonly next_after: string | null;
+  readonly [key: string]: unknown;
+}
+
+export interface ManageHistoryResult {
+  readonly events: readonly unknown[];
+  readonly has_more: boolean;
+  readonly next_after: string | null;
+  readonly [key: string]: unknown;
+}
+
+export interface ManageRenameResult {
+  readonly name: string;
+  readonly [key: string]: unknown;
+}
+
+export interface ManageArchiveResult {
+  readonly archived: boolean;
+  readonly [key: string]: unknown;
+}
+
+export type ManageSessionsResult = ManageSessionListResult | ManageHistoryResult | ManageRenameResult | ManageArchiveResult;
+
+export interface ManageSessionsOptions<C extends ManageSessionsCommand = ManageSessionsCommand> {
+  cwd: string;
+  data: string;
+  command: C;
 }
 
 export interface AgentTurnOptions extends Omit<AgentSessionOptions, 'queue' | 'reconcileOnly'> {
@@ -2696,6 +2769,117 @@ function emitIsolatedQueue(event: AgentQueueEvent, ...fns: Array<((event: AgentQ
     if (fn === undefined) continue;
     try { fn(deepFreeze(JSON.parse(JSON.stringify(event)) as AgentQueueEvent)); } catch {}
   }
+}
+
+function checkManageKeys(obj: Record<string, unknown>, allowed: readonly string[], label: string): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (!allowed.includes(key)) throw new TypeError(`${label} does not accept key: ${key}`);
+  }
+}
+
+function checkManageLimit(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 100) {
+    throw new TypeError('limit must be an integer from 1 through 100');
+  }
+  return value;
+}
+
+/**
+ * Offline session management via uat_v3_manage (C `int32_t uat_v3_manage(const char*, uint8_t**, size_t*)`).
+ * The blocking C call runs on a dedicated background thread and returned buffers are freed once via
+ * uat_v3_free. Request JSON to native has exactly three fields: cwd, data and command.
+ * Precondition: close every session using the same data directory before calling. Mutating commands
+ * (`rename`, `archive`, `restore`) are never automatically retried on `'unknown'` errors.
+ */
+export function manageSessions(options: ManageSessionsOptions<ManageListCommand>): Promise<ManageSessionListResult>;
+export function manageSessions(options: ManageSessionsOptions<ManageHistoryCommand>): Promise<ManageHistoryResult>;
+export function manageSessions(options: ManageSessionsOptions<ManageRenameCommand>): Promise<ManageRenameResult>;
+export function manageSessions(options: ManageSessionsOptions<ManageArchiveCommand>): Promise<ManageArchiveResult>;
+export function manageSessions(options: ManageSessionsOptions): Promise<ManageSessionsResult>;
+export function manageSessions(options: ManageSessionsOptions): Promise<ManageSessionsResult> {
+  if (!native) throw new Error('manageSessions requires the Node.js main thread');
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('Expected manage options object { cwd, data, command }');
+  }
+  checkString(options.cwd);
+  checkString(options.data);
+  if (options.cwd.trim().length === 0 || options.data.trim().length === 0) {
+    throw new TypeError('cwd and data must be non-empty strings');
+  }
+  const cmd: unknown = options.command;
+  if (!isPlainRecord(cmd) || typeof cmd.op !== 'string') throw new TypeError('command must be an object with string op');
+
+  let nativeCommand: Record<string, unknown>;
+  switch (cmd.op) {
+    case 'list': {
+      checkManageKeys(cmd, ['op', 'after', 'limit'], 'list command');
+      const out: Record<string, unknown> = { op: 'list' };
+      if (cmd.after !== undefined) { checkString(cmd.after); out.after = cmd.after; }
+      if (cmd.limit !== undefined) out.limit = checkManageLimit(cmd.limit);
+      nativeCommand = out;
+      break;
+    }
+    case 'history': {
+      checkManageKeys(cmd, ['op', 'session_id', 'after', 'limit'], 'history command');
+      checkString(cmd.session_id);
+      if (cmd.session_id.length === 0) throw new TypeError('session_id must not be empty');
+      const out: Record<string, unknown> = { op: 'history', session_id: cmd.session_id };
+      if (cmd.after !== undefined) { checkString(cmd.after); out.after = cmd.after; }
+      if (cmd.limit !== undefined) out.limit = checkManageLimit(cmd.limit);
+      nativeCommand = out;
+      break;
+    }
+    case 'rename': {
+      checkManageKeys(cmd, ['op', 'session_id', 'name'], 'rename command');
+      checkString(cmd.session_id);
+      if (cmd.session_id.length === 0) throw new TypeError('session_id must not be empty');
+      if (cmd.name === undefined) throw new TypeError('rename requires name');
+      checkString(cmd.name);
+      nativeCommand = { op: 'rename', session_id: cmd.session_id, name: cmd.name };
+      break;
+    }
+    case 'archive':
+    case 'restore': {
+      checkManageKeys(cmd, ['op', 'session_id'], `${cmd.op} command`);
+      checkString(cmd.session_id);
+      if (cmd.session_id.length === 0) throw new TypeError('session_id must not be empty');
+      nativeCommand = { op: cmd.op, session_id: cmd.session_id };
+      break;
+    }
+    default:
+      throw new TypeError(`Unknown manage command op: ${cmd.op}`);
+  }
+
+  const requestJson = JSON.stringify({ cwd: options.cwd, data: options.data, command: nativeCommand });
+  const op = cmd.op;
+
+  return native.manageOffline(requestJson).then(res => {
+    if (res.status !== 'ok') {
+      const known: ManageErrorCode[] = ['invalid', 'failed', 'cancelled', 'busy', 'unknown', 'unavailable'];
+      const code = (known.includes(res.status as ManageErrorCode) ? res.status : 'failed') as ManageErrorCode;
+      throw new ManageError(code, typeof res.code === 'number' ? res.code : -1);
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(res.data ?? ''); } catch {
+      throw new ManageError('unknown', 5, 'uat_v3_manage returned non-JSON response bytes');
+    }
+    if (!isPlainRecord(parsed)) throw new ManageError('unknown', 5, 'uat_v3_manage response must be a JSON object');
+
+    if (op === 'list' || op === 'history') {
+      const itemsKey = op === 'list' ? 'sessions' : 'events';
+      if (!Array.isArray(parsed[itemsKey]) || typeof parsed.has_more !== 'boolean' ||
+          !(parsed.next_after === null || typeof parsed.next_after === 'string')) {
+        throw new ManageError('unknown', 5, 'uat_v3_manage list/history response envelope mismatch');
+      }
+      return deepFreeze(parsed) as unknown as ManageSessionListResult | ManageHistoryResult;
+    }
+    if (op === 'rename') {
+      if (typeof parsed.name !== 'string') throw new ManageError('unknown', 5, 'rename response missing name');
+      return deepFreeze(parsed) as unknown as ManageRenameResult;
+    }
+    if (typeof parsed.archived !== 'boolean') throw new ManageError('unknown', 5, 'archive/restore response missing archived');
+    return deepFreeze(parsed) as unknown as ManageArchiveResult;
+  });
 }
 
 /**

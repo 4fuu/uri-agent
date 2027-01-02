@@ -1,10 +1,13 @@
 import {
-  openAgentSession, openSession, startAgentTurn, startTurn, SessionOpenError, AgentCommandError, defineCustomTool, imageBlock,
+  openAgentSession, openSession, startAgentTurn, startTurn, manageSessions,
+  SessionOpenError, AgentCommandError, ManageError, defineCustomTool, imageBlock,
 } from '@4fu/uat-sdk';
 import type {
   AgentCommandErrorCode, AgentEvent, AgentInput, AgentListTasksOptions, AgentQueueCommand, AgentQueueEvent,
   AgentQueueSession, AgentQueueTaskResult, AgentSession, AgentSessionCloseResult, AgentSessionOptions, AgentSubmission,
-  AgentTaskRecord, AgentTurnResult, CustomToolResult, LifecycleHooksOptions, QueueToolApprover, RunResult,
+  AgentTaskRecord, AgentTurnResult, CustomToolResult, LifecycleHooksOptions, ManageArchiveResult,
+  ManageErrorCode, ManageHistoryResult, ManageRenameResult, ManageSessionListResult, ManageSessionsCommand,
+  ManageSessionsResult, QueueToolApprover, RunResult,
   SessionCloseResult, SessionOptions, TaskBudgetOptions, ToolApprover, TurnResult,
 } from '@4fu/uat-sdk';
 
@@ -144,6 +147,37 @@ export async function checkQueueSession(options: AgentSessionOptions): Promise<A
   } finally {
     await s.close();
   }
+}
+
+export async function checkManageSessions(cwd: string, data: string): Promise<ManageSessionsResult> {
+  const l: ManageSessionListResult = await manageSessions({ cwd, data, command: { op: 'list', limit: 50 } });
+  void l.sessions;
+  void l.has_more;
+  const next: string | null = l.next_after;
+  if (next !== null) {
+    const l2 = await manageSessions({ cwd, data, command: { op: 'list', after: next } });
+    void l2.has_more;
+  }
+  const h: ManageHistoryResult = await manageSessions({ cwd, data, command: { op: 'history', session_id: 's-1' } });
+  void h.events;
+  const rn: ManageRenameResult = await manageSessions({ cwd, data, command: { op: 'rename', session_id: 's-1', name: 'new' } });
+  const ar: ManageArchiveResult = await manageSessions({ cwd, data, command: { op: 'archive', session_id: 's-1' } });
+  const rs: ManageArchiveResult = await manageSessions({ cwd, data, command: { op: 'restore', session_id: 's-1' } });
+  try {
+    const spec: ManageSessionsCommand = { op: 'list' };
+    await manageSessions({ cwd, data, command: spec });
+  } catch (err) {
+    if (err instanceof ManageError) {
+      const code: ManageErrorCode = err.code;
+      const sc: number = err.statusCode;
+      void code;
+      void sc;
+    }
+  }
+  void rn;
+  void ar;
+  void rs;
+  return l;
 }
 
 export async function checkBudgetAndHooks(options: AgentSessionOptions): Promise<AgentTurnResult> {
