@@ -56,7 +56,7 @@ int32_t uat_v2_close(uat_v2_session *session);
 
 typedef struct uat_v3_session uat_v3_session;
 enum { UAT_V3_OK, UAT_V3_INVALID, UAT_V3_FAILED, UAT_V3_CANCELLED, UAT_V3_BUSY, UAT_V3_UNKNOWN };
-enum { UAT_V3_FINAL, UAT_V3_UPDATE, UAT_V3_APPROVAL };
+enum { UAT_V3_FINAL, UAT_V3_UPDATE, UAT_V3_APPROVAL, UAT_V3_CALLBACK };
 typedef struct {
     uint64_t input_id;
     uint32_t kind;
@@ -71,10 +71,12 @@ typedef struct {
 int32_t uat_v3_open(const char *options_json, uat_v3_session **out, const char **session_id);
 int32_t uat_v3_submit(const uat_v3_session *session, const char *input_json, uint64_t *input_id);
 /* One blocking reader per session. OK transfers one frame. Free its bytes once.
-   FINAL carries the turn status and answer. UPDATE and APPROVAL carry JSON. */
+   FINAL carries the turn status and answer. Other frames carry JSON. */
 int32_t uat_v3_next(const uat_v3_session *session, uat_v3_frame *out);
-/* May overlap next. Only APPROVAL grants a single-use token. 0 denies, 1 permits. */
+/* May overlap next. Use an APPROVAL token once: 0 denies, 1 permits. */
 int32_t uat_v3_decide(const uat_v3_session *session, uint64_t input_id, const uint8_t token[32], uint32_t allow);
+/* May overlap next. Use a CALLBACK token once with a UTF-8 JSON tool result. */
+int32_t uat_v3_respond(const uat_v3_session *session, uint64_t input_id, const uint8_t token[32], const char *response_json);
 int32_t uat_v3_cancel(const uat_v3_session *session, uint64_t input_id);
 void uat_v3_free(uint8_t *bytes, size_t len);
 /* Cancel and join a blocked reader first. Exclusive, consumes even on failure. */
