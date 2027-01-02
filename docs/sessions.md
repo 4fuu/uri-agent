@@ -293,11 +293,83 @@ Durable task queries read committed SQLite rows rather than `broadcast` channels
 Schema validation support uses a host-supplied synchronous validator
 (`TaskOutputValidator::validate(input_id, schema, text)`), installed once via
 `AgentRuntime::set_task_output_validator` before any tasks are active. Once set it
-cannot be replaced or cleared. Tasks carrying `output_schema` require a
-configured validator for admission. Structured failure causes
+cannot be replaced or cleared. `submit_task` rejects tasks carrying
+`output_schema` unless a validator is configured. Structured failure causes
 use `TaskFailure` (`TaskFailureKind`) and typed `ModelFailure` downcasts, never
 string parsing; provider `ModelFailureKind::Timeout` maps to `ModelTimeout` and is
 distinct from hook-produced `ModelHookTimeout` and `ModelHookRejected`.
+
+### Submitting and cancelling tasks
+
+`AgentRuntime::submit_task(prompt, kind, options)` accepts a `TaskOptions { budget, output_schema }`
+and returns `TaskReceipt { input_id, kind }` where `input_id` is the durable `pending_inputs.id`
+(also `PendingMessage.id` and `submission_id` for that input) and `kind` is the admitted
+`SubmitKind` (a `Steer` admitted when idle is promoted to `Prompt`). `options.budget` set to
+`None` means unlimited for this task. Admission validates `TaskOptions` and requires an
+installed output validator when `output_schema` is `Some`; `input_id` and `output_schema` are
+stored in one SQLite transaction with the `pending_inputs` row and the initial
+`task_records('queued')` row, and `output_schema` is immediately queryable via
+`task_result(input_id)` before the task starts. `submit_task` requires a task session opened
+through `open_task_root` (owner and binding verified by that open). Sessions with
+`task_reconcile_required() == true` reject `submit_task` before any write.
+
+`AgentRuntime::cancel_task(input_id)` returns `TaskCancelResult`:
+
+- `CancelledQueued`: the input was still queued and unclaimed. `pending_inputs` deletion and
+  its terminal `Cancelled` ledger row commit in one SQLite transaction before removing it
+  from the in-memory queue; no `User` or `TurnFinished` events are written, and both
+  `start_sequence` and `end_sequence` remain `None`. It never executes later, even on reopen.
+- `CancellationRequested`: the input owns the active/claimed turn, and a `TurnCancellation::User`
+  signal was sent only to that turn's watch channel. If it has not yet been delivered into the
+  transcript (for example while `backend.prepare()` is running), the worker consumes and
+  deletes its `pending_inputs` row in one transaction with `[Error, TurnFinished]` and its
+  `Cancelled` ledger row (never restoring it to the in-memory queue). Its `start_sequence` is
+  the `Error` sequence (`FirstEvent` of that batch) and `end_sequence` is the `TurnFinished`
+  sequence (`BatchEnd`), so replaying `[start_sequence, end_sequence]` yields exactly those two
+  events and never overlaps adjacent turns' intervals. Once delivered, cancellation keeps its
+  original `start_sequence` and pairs unexecuted tool calls as failed results before writing
+  `TurnFinished` and terminal ledger state in one transaction.
+- `Absorbed { main_input_id }`: the input was absorbed by a main task (`absorbed_by` is set).
+  Nothing is cancelled or interrupted; the caller gets the main task's ID.
+- `AlreadySettled`: the record is already terminal; its committed outcome is unchanged and a
+  later cancel never affects the next task.
+- `NotFound`: no such `input_id` in this session (also returned on non-task sessions).
+- `Orphaned`: a non-terminal ledger row with no live owner in this runtime (for example after
+  process interruption, outside the live queue). No cancel signal is sent; reconcile explicitly.
+
+Absorbed steers are marked `Absorbed` with `absorbed_by` in the same transaction that consumes
+their `pending_inputs` row and writes their transcript events, never reset the main turn's
+`TaskBudget`, and share the main turn's terminal `state` and `end_sequence` (committed in the
+same terminal transaction). Their `text`, `budget`, `cause`, and `reason` stay `NULL` in storage
+and are resolved from the main row on query. Late steers promoted to new turns run with a fresh
+budget and their own `TaskRecord` (`absorbed_by = None`).
+
+### Per-turn model, approval, and tool context
+
+For managed turns `AgentRuntime` scopes a tokio task-local `TaskExecutionContext { input_id, output_schema }`
+around `run_tool_loop` — after `backend.prepare()` and initial input persistence, before the
+first model request — where `input_id` is the main task's durable `input_id`. Code polled inside
+model requests (including wrapping model-hook backends), approval checks, and tools reads it
+with `uat_core::runtime::current_task_context()` before and after `.await`, even across steering
+continuations inside the same turn. Concurrent sessions and tasks have isolated contexts and
+no shared `watch` value. Outside a managed turn it returns `None`. `tokio::spawn` does not
+inherit tokio task-locals automatically; internal spawned subtasks should capture
+`current_task_context()` explicitly if they need to pass it on. `TaskExecutionContext` has no
+public `scope` method and there are no duplicate ID getters.
+
+When a managed turn's tool loop completes with text and an output validator is installed, the
+validator runs synchronously before terminal persistence. Rejection commits `Failed` with
+`cause = TaskFailureKind::InvalidOutput` and `text = None` together with `Error` + `TurnFinished`
+in one transaction. Other failures map `cause` purely from typed errors (`TaskFailure.kind`
+such as `ModelHookRejected` or `ModelHookTimeout` first, then budget `BudgetExceeded`, then
+provider `ModelFailure` `Timeout` to `ModelTimeout` and other model failures to `Model`, else
+`Other`). `TaskFailure` is not a `ModelFailure`, so model-hook rejections and hook timeouts are
+not retried automatically.
+
+In the current slice a non-`Completed` managed turn stops its worker, and not-yet-run queue
+items remain durable and are never auto-run by `resume_pending` on task sessions. Explicit queue
+continuation on user-targeted cancellation and explicit `Unexecuted` terminal marking on
+failure are added together with `reconcile_tasks` next.
 
 ## Context
 
