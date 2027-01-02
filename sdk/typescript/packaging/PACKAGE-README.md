@@ -105,8 +105,20 @@ event) and independent `budget_exceeded` (`FINAL.status` 8) status, all preserve
 slow reads and never auto-retried. Opt-in `hooks: { beforeInput, beforeModel, timeoutMs }`
 registers independent async gates per open handle (explicit `true` only; never mixed with
 `approve`), yielding `hook_denied` (9) or `hook_timeout` (10) on `FINAL.status`, `cancelled` (3)
-on cancel, and requiring explicit `hooks` on reopen. Cancel via
-`submission.cancel()` or `AbortSignal` (scoped to that input ID); an `'unknown'`
+on cancel, and requiring explicit `hooks` on reopen. `hooks` must be a plain object with
+only `beforeInput`, `beforeModel`, `timeoutMs` keys: unknown keys (such as `before_model`
+or `beforeModle`) or non-plain records throw `TypeError` before opening any session or
+making a model request. Opt-in `queue: true` opens a task-queue session
+(`AgentQueueSession` with `submit`/`run` with `mode: 'prompt'|'steer'`, `getTask`/`waitTask`/
+`listTasks`/`cancelTask`/`reconcile`, `shutdown`) using one persistent `next_ex` reader,
+`opId` routing and exact decimal-string 64-bit IDs (`interrupted` and `unexecuted` stay
+distinct from `failed` and are never auto-retried); `reconcileOnly: true` (with `resume`)
+opens inspection/reconcile-only handles. `queue: true` requires a native worker whose
+ledger supports queues (workers before task-ledger support reject `queue: true` at open
+with `SessionOpenError('failed')` and clean teardown); default `queue: false` is unchanged.
+Cancel via
+`submission.cancel()` or `AbortSignal` (default mode: scoped to that input ID; queue mode:
+scoped to that handle-local `opId`); an `'unknown'`
 turn poisons the session — close and reconcile history, never auto-retry.
 `dist/index.d.ts` and the source `README.md` on GitHub describe all v3 types.
 

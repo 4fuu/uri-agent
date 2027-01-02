@@ -122,11 +122,23 @@ interface NativeV3Frame {
   dropped?: number;
 }
 
+interface NativeV3QueueFrame {
+  kind: 'update' | 'approval' | 'callback' | 'hook' | 'accepted' | 'result' | 'closed' | 'final' | 'backpressure' | 'queue_end';
+  opId: string;
+  inputId: string;
+  data?: string;
+  token?: Uint8Array;
+  status?: number;
+  dropped?: number;
+}
+
 interface NativeV3SessionHandle {
-  submit(inputJson: string): { status: 'submitted'; id: number } | { status: string };
+  submit(inputJson: string): { status: 'submitted'; id?: number; opId?: string } | { status: string };
+  command(commandJson: string): { status: 'submitted'; opId: string } | { status: string };
+  shutdown(): number;
   cancel(inputId: number): number;
-  decide(inputId: number, token: Uint8Array, allow: boolean): number;
-  respond(inputId: number, token: Uint8Array, responseJson: string): number;
+  decide(opId: number | string, token: Uint8Array, allow: boolean): number;
+  respond(opId: number | string, token: Uint8Array, responseJson: string): number;
   close(): Promise<SessionCloseResult>;
   closeStatus(): SessionCloseResult['status'] | null | undefined;
   dispose(): void;
@@ -140,7 +152,7 @@ const native = isMainThread ? createRequire(import.meta.url)(addon) as {
     | { status: 'ok'; sessionId: string; session: NativeSessionHandle }
     | { status: 'invalid' | 'failed' }
   >;
-  openAgentSession(optionsJson: string, onFrame: (frame: NativeV3Frame) => void): Promise<
+  openAgentSession(optionsJson: string, onFrame: (frame: NativeV3Frame | NativeV3QueueFrame) => void, queue?: boolean): Promise<
     | { status: 'ok'; sessionId: string; session: NativeV3SessionHandle }
     | { status: 'invalid' | 'failed' }
   >;
@@ -415,6 +427,10 @@ export interface AgentSessionOptions {
    * or replays hook decisions: pass `hooks` explicitly on every open that wants gates.
    */
   hooks?: LifecycleHooksOptions;
+  /** Opt into the v3 task queue: concurrent submit/command, single persistent reader, decimal string IDs. Default false. */
+  queue?: boolean;
+  /** Requires `queue: true` and exact `resume`. Inspection and explicit `reconcile()` only; no submit/cancel. */
+  reconcileOnly?: boolean;
 }
 
 export type TaskBudgetPricing =
@@ -543,7 +559,209 @@ export interface AgentSession {
   close(): Promise<AgentSessionCloseResult>;
 }
 
-export interface AgentTurnOptions extends AgentSessionOptions {
+/** Nonzero canonical decimal uint64 string (never a JS Number). */
+export type AgentDecimalId = string;
+
+export type AgentQueueTaskStatus =
+  | 'completed'
+  | 'cancelled'
+  | 'interrupted'
+  | 'unexecuted'
+  | 'budget_exceeded'
+  | 'hook_denied'
+  | 'hook_timeout'
+  | 'invalid_output'
+  | 'invalid_schema'
+  | 'busy'
+  | 'invalid'
+  | 'unknown'
+  | 'failed'
+  | 'close_failed';
+
+/** Verbatim task ledger record from ABI.md (64-bit IDs stay decimal strings). */
+export interface AgentTaskRecord {
+  readonly input_id: string;
+  readonly kind: string;
+  readonly state: string;
+  readonly status: number | null;
+  readonly absorbed_by: string | null;
+  readonly text: string | null;
+  readonly reason: unknown;
+  readonly budget: TaskBudgetReport | null;
+  readonly output_schema: unknown;
+  readonly start_sequence: number | null;
+  readonly end_sequence: number | null;
+  readonly orphaned: boolean;
+  readonly [key: string]: unknown;
+}
+
+export type AgentQueueTaskResult =
+  | {
+      readonly opId: string;
+      readonly inputId: string | null;
+      readonly status: 'completed';
+      readonly state?: string;
+      readonly text: string;
+      readonly value?: unknown;
+      readonly task?: AgentTaskRecord;
+      readonly budget?: TaskBudgetReport;
+    }
+  | {
+      readonly opId: string;
+      readonly inputId: string | null;
+      readonly status: Exclude<AgentQueueTaskStatus, 'completed'>;
+      readonly state?: string;
+      readonly task?: AgentTaskRecord;
+      readonly budget?: TaskBudgetReport;
+    };
+
+export interface QueueToolApprovalRequest {
+  readonly opId: string;
+  readonly inputId: string | null;
+  readonly name: string;
+  readonly arguments: Record<string, unknown>;
+}
+
+export type QueueToolApprover = (request: QueueToolApprovalRequest) => boolean | PromiseLike<boolean>;
+
+export interface QueueCustomToolContext {
+  readonly opId: string;
+  readonly inputId: string | null;
+  readonly signal: AbortSignal;
+}
+
+export interface QueueBeforeInputHookEvent {
+  readonly hook: 'before_input';
+  readonly opId: string;
+  readonly inputId: string | null;
+  readonly textBlocks: number;
+  readonly imageBlocks: number;
+}
+
+export interface QueueBeforeModelHookEvent {
+  readonly hook: 'before_model';
+  readonly opId: string;
+  readonly inputId: string | null;
+  readonly attempt: number;
+  readonly estimatedContext: number;
+}
+
+export interface QueueLifecycleHookContext {
+  readonly opId: string;
+  readonly inputId: string | null;
+  readonly signal: AbortSignal;
+}
+
+export interface AgentQueueSessionOptions extends Omit<
+  AgentSessionOptions,
+  'queue' | 'reconcileOnly' | 'approve' | 'onEvent' | 'hooks' | 'customTools'
+> {
+  queue: true;
+  reconcileOnly?: boolean;
+  approve?(request: ToolApprovalRequest | QueueToolApprovalRequest): boolean | PromiseLike<boolean>;
+  onEvent?(event: AgentQueueEvent): void;
+  hooks?: {
+    beforeInput?(event: BeforeInputHookEvent | QueueBeforeInputHookEvent, context: LifecycleHookContext | QueueLifecycleHookContext): boolean | PromiseLike<boolean>;
+    beforeModel?(event: BeforeModelHookEvent | QueueBeforeModelHookEvent, context: LifecycleHookContext | QueueLifecycleHookContext): boolean | PromiseLike<boolean>;
+    timeoutMs?: number;
+  };
+  customTools?: readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly parameters: Record<string, unknown>;
+    execute?(args: any, context: CustomToolContext | QueueCustomToolContext): CustomToolResult | PromiseLike<CustomToolResult>;
+  }[];
+}
+
+export interface AgentQueueRunOptions {
+  signal?: AbortSignal;
+  approve?: QueueToolApprover;
+  onEvent?: (event: AgentQueueEvent) => void;
+  outputSchema?: Record<string, unknown> | null;
+  budget?: TaskBudgetOptions | null;
+  /** Queue submission kind: `'prompt'` (default) or `'steer'`. */
+  mode?: 'prompt' | 'steer';
+}
+
+export type AgentQueueEvent =
+  | { readonly type: 'accepted'; readonly opId: string; readonly inputId: string; readonly kind: string }
+  | { readonly type: 'update'; readonly opId: string | null; readonly inputId: string | null; readonly update: AgentStreamUpdate }
+  | { readonly type: 'approval'; readonly opId: string; readonly inputId: string | null; readonly request: QueueToolApprovalRequest }
+  | { readonly type: 'callback'; readonly opId: string; readonly inputId: string | null; readonly name: string; readonly arguments: Record<string, unknown> }
+  | { readonly type: 'final'; readonly opId: string; readonly inputId: string | null; readonly result: AgentQueueTaskResult }
+  | { readonly type: 'closed' };
+
+export type AgentQueueSubmission =
+  | {
+      readonly status: 'submitted';
+      /** Handle-local operation ID as exact decimal string (use before ACCEPTED for cancel/identification). */
+      readonly opId: string;
+      readonly result: Promise<AgentQueueTaskResult>;
+      /** Fire-and-forget cancel by op_id (works even before unread ACCEPTED). Outcome arrives via `result`/FINAL. */
+      cancel(): void;
+    }
+  | { readonly status: 'busy' | 'cancelled' | 'invalid' | 'unknown' | 'failed' };
+
+export type AgentQueueCommand =
+  | { readonly op: 'get'; readonly inputId: string }
+  | { readonly op: 'wait'; readonly inputId: string }
+  | { readonly op: 'list'; readonly afterInputId?: string; readonly limit?: number }
+  | { readonly op: 'cancel'; readonly opId: string }
+  | { readonly op: 'cancel'; readonly inputId: string }
+  | { readonly op: 'reconcile' };
+
+export interface AgentListTasksOptions {
+  /** Exclusive cursor (nonzero decimal string); omit for the first page. */
+  afterInputId?: string;
+  /** 1..100, default 50. */
+  limit?: number;
+}
+
+export interface AgentTaskListPage {
+  readonly tasks: AgentTaskRecord[];
+  readonly nextAfter: string | null;
+  readonly hasMore: boolean;
+}
+
+export interface AgentCancelResult {
+  readonly inputId: string | null;
+  readonly absorbedBy: string | null;
+}
+
+export type AgentCommandErrorCode = 'invalid' | 'failed' | 'unknown' | 'cancelled' | 'busy';
+
+/** Nonzero command RESULT or command transport failure. `unknown` means outcome uncertain: never auto-retry. */
+export class AgentCommandError extends Error {
+  readonly code: AgentCommandErrorCode;
+  readonly statusCode: number;
+  constructor(code: AgentCommandErrorCode, statusCode: number, message?: string) {
+    super(message ?? `Agent queue command failed: ${code} (${statusCode})`);
+    this.name = 'AgentCommandError';
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+}
+
+export interface AgentQueueSession {
+  readonly id: string;
+  readonly closed: boolean;
+  readonly queue: true;
+  readonly reconcileOnly: boolean;
+  submit(input: AgentInput, options?: AgentQueueRunOptions): AgentQueueSubmission;
+  run(input: AgentInput, options?: AgentQueueRunOptions): Promise<AgentQueueTaskResult>;
+  command(command: AgentQueueCommand): Promise<unknown>;
+  getTask(inputId: string): Promise<AgentTaskRecord | null>;
+  waitTask(inputId: string): Promise<AgentTaskRecord | null>;
+  listTasks(options?: AgentListTasksOptions): Promise<AgentTaskListPage>;
+  cancelTask(target: { opId: string } | { inputId: string }): Promise<AgentCancelResult>;
+  /** Reconciliation handles only (`reconcileOnly: true`). */
+  reconcile(): Promise<{ reconciled: boolean }>;
+  /** Stop admission, cancel outstanding work and let the persistent reader drain to `closed` event (`CLOSED`). */
+  shutdown(): void;
+  close(): Promise<AgentSessionCloseResult>;
+}
+
+export interface AgentTurnOptions extends Omit<AgentSessionOptions, 'queue' | 'reconcileOnly'> {
   input?: AgentInput;
   /** Shorthand for a single text block. Pass either `input` or `prompt`, not both. */
   prompt?: string;
@@ -680,7 +898,7 @@ function serializeTaskBudget(budget: unknown): { ok: true; value?: Record<string
   return { ok: true, value: out };
 }
 
-function buildInputJson(input: AgentInput, outputSchema?: Record<string, unknown> | null, budgetJson?: Record<string, unknown>): string {
+function buildInputJson(input: AgentInput, outputSchema?: Record<string, unknown> | null, budgetJson?: Record<string, unknown>, mode?: 'prompt' | 'steer'): string {
   let rawBlocks: readonly AgentContentBlock[];
   if (typeof input === 'string') {
     rawBlocks = [{ type: 'text', text: input }];
@@ -705,7 +923,11 @@ function buildInputJson(input: AgentInput, outputSchema?: Record<string, unknown
     }
     throw new TypeError('Content block type must be text or image');
   });
+  if (mode !== undefined && mode !== 'prompt' && mode !== 'steer') {
+    throw new TypeError("mode must be 'prompt' or 'steer'");
+  }
   const payload: Record<string, unknown> = { content };
+  if (mode !== undefined) payload.mode = mode;
   if (outputSchema !== undefined && outputSchema !== null) payload.output_schema = outputSchema;
   if (budgetJson !== undefined) payload.budget = budgetJson;
   return JSON.stringify(payload);
@@ -837,9 +1059,28 @@ function serializeAgentOptions(options: AgentSessionOptions, customPlan: CustomT
     if (typeof options.imageInput !== 'boolean') throw new TypeError('imageInput must be a boolean');
     json.image_input = options.imageInput;
   }
+  if (options.queue !== undefined && typeof options.queue !== 'boolean') {
+    throw new TypeError('queue must be a boolean');
+  }
+  if (options.reconcileOnly !== undefined && typeof options.reconcileOnly !== 'boolean') {
+    throw new TypeError('reconcileOnly must be a boolean');
+  }
+  if (options.queue === true) json.queue = true;
+  if (options.reconcileOnly === true) {
+    if (options.queue !== true) throw new TypeError('reconcileOnly requires queue: true');
+    if (typeof resume !== 'string' || resume.trim().length === 0) {
+      throw new TypeError('reconcileOnly requires an exact resume session ID');
+    }
+    json.reconcile_only = true;
+  }
   if (options.hooks !== undefined) {
-    if (options.hooks === null || typeof options.hooks !== 'object' || Array.isArray(options.hooks)) {
-      throw new TypeError('Expected hooks options object');
+    if (!isPlainRecord(options.hooks)) {
+      throw new TypeError('hooks must be a plain options object');
+    }
+    for (const key of Object.getOwnPropertyNames(options.hooks)) {
+      if (key !== 'beforeInput' && key !== 'beforeModel' && key !== 'timeoutMs') {
+        throw new TypeError(`Unknown hooks option: ${key}`);
+      }
     }
     const hooksOpt = options.hooks as LifecycleHooksOptions;
     const beforeInput = hooksOpt.beforeInput;
@@ -945,11 +1186,22 @@ function emitIsolated(fn: ((event: AgentEvent) => void) | undefined, event: Agen
 }
 
 const agentV3FrameHandlers = new WeakMap<AgentSession, (frame: NativeV3Frame) => void>();
+const agentV3QueueFrameHandlers = new WeakMap<AgentQueueSession, (frame: NativeV3QueueFrame) => void>();
 
-export function openAgentSession(options: AgentSessionOptions): Promise<AgentSession> {
+export function openAgentSession(options: AgentQueueSessionOptions): Promise<AgentQueueSession>;
+export function openAgentSession(options: AgentSessionOptions): Promise<AgentSession>;
+export function openAgentSession(options: AgentSessionOptions | AgentQueueSessionOptions): Promise<AgentSession | AgentQueueSession> {
   if (!native) throw new Error('openAgentSession requires the Node.js main thread');
-  const customPlan = prepareCustomTools(options);
-  const optionsJson = serializeAgentOptions(options, customPlan);
+  const asDefault = options as AgentSessionOptions;
+  const customPlan = prepareCustomTools(asDefault);
+  const optionsJson = serializeAgentOptions(asDefault, customPlan);
+  if (asDefault.queue === true) {
+    return openAgentQueueSession(options as AgentQueueSessionOptions, optionsJson, customPlan);
+  }
+  return openDefaultAgentSession(asDefault, optionsJson, customPlan);
+}
+
+function openDefaultAgentSession(options: AgentSessionOptions, optionsJson: string, customPlan: CustomToolPlan): Promise<AgentSession> {
   const sessionApprove = options.approve;
   const sessionOnEvent = options.onEvent;
   const imageInputEnabled = options.imageInput === true;
@@ -961,10 +1213,10 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
   // WeakMap ephemeron so an unreferenced session wrapper stays collectable and its
   // FinalizationRegistry disposer can close the native session and reap its worker.
   const sessionRefBox: { ref?: WeakRef<AgentSession> } = {};
-  return native.openAgentSession(optionsJson, frame => {
+  return native!.openAgentSession(optionsJson, frame => {
     const target = sessionRefBox.ref?.deref();
-    if (target !== undefined) agentV3FrameHandlers.get(target)?.(frame);
-  }).then(opened => {
+    if (target !== undefined) agentV3FrameHandlers.get(target)?.(frame as NativeV3Frame);
+  }, false).then(opened => {
     if (opened.status !== 'ok') throw new SessionOpenError(opened.status);
     const handle = opened.session;
     const turns = new Map<number, V3TurnRecord>();
@@ -1358,6 +1610,9 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
         if (runOptions.onEvent !== undefined && typeof runOptions.onEvent !== 'function') {
           throw new TypeError('onEvent must be a function');
         }
+        if ((runOptions as { mode?: unknown }).mode !== undefined) {
+          throw new TypeError('mode requires queue: true');
+        }
       }
 
       if (closedFlag) return { status: 'invalid' };
@@ -1580,6 +1835,791 @@ export function openAgentSession(options: AgentSessionOptions): Promise<AgentSes
     finalizer.register(session, makeDisposer(handle));
     return session;
   });
+}
+
+interface QueueTurnRecord {
+  opId: string;
+  inputId: string | null;
+  deferred: PromiseWithResolvers<AgentQueueTaskResult>;
+  settled: boolean;
+  cancelRequested: boolean;
+  approver: QueueToolApprover | undefined;
+  onEvent: ((event: AgentQueueEvent) => void) | undefined;
+  cleanupSignal: (() => void) | undefined;
+  structured: boolean;
+  budgetReport: TaskBudgetReport | undefined;
+}
+
+interface QueuePendingBase {
+  opId: string;
+  token: Uint8Array;
+  state: 'pending' | 'void' | 'sent';
+}
+
+interface QueuePendingCallback extends QueuePendingBase {
+  controller: AbortController;
+}
+
+interface QueuePendingHook extends QueuePendingBase {
+  controller: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+function isCanonicalDecimalId(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value)) return false;
+  return BigInt(value) <= 18446744073709551615n;
+}
+
+function checkQueueId(value: unknown, label: string): string {
+  if (!isCanonicalDecimalId(value)) {
+    throw new TypeError(`${label} must be a nonzero decimal uint64 string without leading zeros`);
+  }
+  return value;
+}
+
+function queueStatusFromCode(code: number): Exclude<AgentQueueTaskStatus, 'completed' | 'interrupted' | 'unexecuted'> {
+  switch (code) {
+    case 1: return 'invalid';
+    case 2: return 'failed';
+    case 3: return 'cancelled';
+    case 4: return 'busy';
+    case 6: return 'invalid_output';
+    case 7: return 'invalid_schema';
+    case 8: return 'budget_exceeded';
+    case 9: return 'hook_denied';
+    case 10: return 'hook_timeout';
+    default: return 'unknown';
+  }
+}
+
+function commandErrorCodeFromStatus(code: number): AgentCommandErrorCode {
+  switch (code) {
+    case 1: return 'invalid';
+    case 3: return 'cancelled';
+    case 4: return 'busy';
+    default: return code === 2 ? 'failed' : 'unknown';
+  }
+}
+
+function frozenQueueApprovalRequest(opId: string, inputId: string | null, name: string, argsJsonText: string): QueueToolApprovalRequest {
+  return deepFreeze({ opId, inputId, name, arguments: JSON.parse(argsJsonText) as Record<string, unknown> });
+}
+
+function openAgentQueueSession(options: AgentQueueSessionOptions, optionsJson: string, customPlan: CustomToolPlan): Promise<AgentQueueSession> {
+  const sessionApprove = options.approve;
+  const sessionOnEvent = options.onEvent;
+  const imageInputEnabled = options.imageInput === true;
+  const beforeInputHook = options.hooks?.beforeInput;
+  const beforeModelHook = options.hooks?.beforeModel;
+  const hookTimeoutMs = options.hooks?.timeoutMs ?? 30000;
+  const reconcileOnlyFlag = options.reconcileOnly === true;
+
+  const sessionRefBox: { ref?: WeakRef<AgentQueueSession> } = {};
+  return native!.openAgentSession(optionsJson, frame => {
+    const target = sessionRefBox.ref?.deref();
+    if (target !== undefined) agentV3QueueFrameHandlers.get(target)?.(frame as NativeV3QueueFrame);
+  }, true).then(opened => {
+    if (opened.status !== 'ok') throw new SessionOpenError(opened.status);
+    const handle = opened.session;
+    const turns = new Map<string, QueueTurnRecord>();
+    const commandWaiters = new Map<string, PromiseWithResolvers<{ status: number; data?: string }>>();
+    const pendingApprovals = new Set<QueuePendingBase>();
+    const pendingCallbacks = new Set<QueuePendingCallback>();
+    const pendingHooks = new Set<QueuePendingHook>();
+    const cancelledOps = new Set<string>();
+    let closedFlag = false;
+    let shutdownFlag = false;
+    let streamEndedFlag = false;
+    let sessionPoisoned = false;
+    let closeAttempt: PromiseWithResolvers<AgentSessionCloseResult> | undefined;
+    let closeDelivered = false;
+    let lastPersistedSeq = 0;
+
+    const invalidateApprovalsForOp = (opId: string) => {
+      for (const entry of [...pendingApprovals]) {
+        if (entry.opId === opId && entry.state === 'pending') {
+          entry.state = 'void';
+          pendingApprovals.delete(entry);
+        }
+      }
+    };
+
+    const invalidateCallbacksForOp = (opId: string) => {
+      for (const entry of [...pendingCallbacks]) {
+        if (entry.opId === opId && entry.state === 'pending') {
+          entry.state = 'void';
+          pendingCallbacks.delete(entry);
+          try { entry.controller.abort(); } catch {}
+        }
+      }
+    };
+
+    const disposeHookEntry = (entry: QueuePendingHook) => {
+      entry.state = 'void';
+      pendingHooks.delete(entry);
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+      try { entry.controller.abort(); } catch {}
+    };
+
+    const invalidateHooksForOp = (opId: string) => {
+      for (const entry of [...pendingHooks]) {
+        if (entry.opId === opId && entry.state === 'pending') disposeHookEntry(entry);
+      }
+    };
+
+    const invalidateAllApprovals = () => {
+      for (const entry of [...pendingApprovals]) {
+        entry.state = 'void';
+        pendingApprovals.delete(entry);
+      }
+    };
+
+    const invalidateAllCallbacks = () => {
+      for (const entry of [...pendingCallbacks]) {
+        entry.state = 'void';
+        pendingCallbacks.delete(entry);
+        try { entry.controller.abort(); } catch {}
+      }
+    };
+
+    const invalidateAllHooks = () => {
+      for (const entry of [...pendingHooks]) disposeHookEntry(entry);
+    };
+
+    const settleTurn = (turn: QueueTurnRecord, result: AgentQueueTaskResult) => {
+      if (turn.settled) return;
+      turn.settled = true;
+      invalidateApprovalsForOp(turn.opId);
+      invalidateCallbacksForOp(turn.opId);
+      invalidateHooksForOp(turn.opId);
+      if (turn.cleanupSignal !== undefined) {
+        try { turn.cleanupSignal(); } catch {}
+        turn.cleanupSignal = undefined;
+      }
+      turns.delete(turn.opId);
+      cancelledOps.delete(turn.opId);
+      turn.deferred.resolve(deepFreeze(result));
+    };
+
+    const failRemainingWork = (turnStatus: 'cancelled' | 'unknown', commandStatus: number) => {
+      for (const turn of [...turns.values()]) {
+        settleTurn(turn, { opId: turn.opId, inputId: turn.inputId, status: turnStatus });
+      }
+      const waiters = [...commandWaiters.values()];
+      commandWaiters.clear();
+      for (const waiter of waiters) {
+        waiter.resolve({ status: commandStatus });
+      }
+    };
+
+    const sendDecide = (opId: string, token: Uint8Array, allow: boolean) => {
+      if (closedFlag) return;
+      let rc = 5;
+      try { rc = handle.decide(opId, token, allow); } catch { rc = 5; }
+      if (rc === 5) sessionPoisoned = true;
+    };
+
+    const sendRespond = (opId: string, token: Uint8Array, responseJson: string) => {
+      if (closedFlag) return;
+      let rc = 5;
+      try { rc = handle.respond(opId, token, responseJson); } catch { rc = 5; }
+      if (rc === 5) sessionPoisoned = true;
+    };
+
+    const emitQueueEvent = (fn: ((event: AgentQueueEvent) => void) | undefined, event: AgentQueueEvent) => {
+      if (fn === undefined) return;
+      try { fn(event); } catch {}
+    };
+
+    const startApproval = (opId: string, inputId: string | null, token: Uint8Array, data: string | undefined, turn: QueueTurnRecord) => {
+      let parsed: unknown;
+      try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+
+      const isCancelled = () => closedFlag || turn.settled || turn.cancelRequested || cancelledOps.has(opId);
+      if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
+          !isPlainRecord(parsed.arguments) || isCancelled()) {
+        if (!isCancelled()) sendDecide(opId, token, false);
+        return;
+      }
+
+      const name = parsed.name;
+      const argsText = JSON.stringify(parsed.arguments);
+      const emitApproval = () => ({ type: 'approval' as const, opId, inputId, request: frozenQueueApprovalRequest(opId, inputId, name, argsText) });
+      emitIsolatedQueue(emitApproval(), sessionOnEvent, turn.onEvent);
+
+      if (isCancelled()) return;
+
+      const approverRequest = frozenQueueApprovalRequest(opId, inputId, name, argsText);
+      const entry: QueuePendingBase = { opId, token, state: 'pending' };
+      pendingApprovals.add(entry);
+      const approver = turn.approver;
+
+      const decision = approver === undefined
+        ? Promise.resolve(false)
+        : Promise.resolve().then(() => {
+          if (entry.state !== 'pending' || isCancelled()) return false;
+          return approver(approverRequest);
+        }).then(value => value === true, () => false);
+
+      void decision.then(allow => {
+        pendingApprovals.delete(entry);
+        if (entry.state !== 'pending' || isCancelled()) return;
+        entry.state = 'sent';
+        sendDecide(opId, token, allow);
+      }, () => {
+        pendingApprovals.delete(entry);
+      }).catch(() => {});
+    };
+
+    const startCallback = (opId: string, inputId: string | null, token: Uint8Array, data: string | undefined, turn: QueueTurnRecord) => {
+      let parsed: unknown;
+      try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+
+      const isCancelled = () => closedFlag || turn.settled || turn.cancelRequested || cancelledOps.has(opId);
+      if (isCancelled()) return;
+      if (!isPlainRecord(parsed) || typeof parsed.name !== 'string' || parsed.name.length === 0 ||
+          !isPlainRecord(parsed.arguments) || !customPlan.handlers.has(parsed.name)) {
+        sendRespond(opId, token, HOST_TOOL_REQUEST_INVALID_JSON);
+        return;
+      }
+
+      const name = parsed.name;
+      const argsText = JSON.stringify(parsed.arguments);
+      const handler = customPlan.handlers.get(name)!;
+      const callbackView = () => deepFreeze({
+        type: 'callback' as const, opId, inputId, name,
+        arguments: JSON.parse(argsText) as Record<string, unknown>,
+      });
+      emitQueueEvent(sessionOnEvent, callbackView());
+      emitQueueEvent(turn.onEvent, callbackView());
+
+      if (isCancelled()) return;
+
+      const entry: QueuePendingCallback = { opId, token, state: 'pending', controller: new AbortController() };
+      pendingCallbacks.add(entry);
+      const hostArgs = JSON.parse(argsText) as Record<string, unknown>;
+      const context = Object.freeze({ opId, inputId, signal: entry.controller.signal });
+
+      const SKIP = Symbol('skip-host');
+      const runHost = Promise.resolve()
+        .then(() => {
+          if (entry.state !== 'pending' || isCancelled()) return SKIP;
+          return handler(hostArgs, context as unknown as CustomToolContext);
+        })
+        .then(value => (value === SKIP ? SKIP : normalizeHostResultJson(value, imageInputEnabled)), () => HOST_TOOL_EXCEPTION_JSON);
+
+      void runHost.then(responseJson => {
+        pendingCallbacks.delete(entry);
+        if (responseJson === SKIP || entry.state !== 'pending' || isCancelled()) return;
+        entry.state = 'sent';
+        sendRespond(opId, token, responseJson);
+      }, () => {
+        pendingCallbacks.delete(entry);
+      }).catch(() => {});
+    };
+
+    const startHook = (opId: string, inputId: string | null, token: Uint8Array, data: string | undefined, turn: QueueTurnRecord) => {
+      let parsed: unknown;
+      try { parsed = typeof data === 'string' ? JSON.parse(data) : undefined; } catch { parsed = undefined; }
+
+      const isCancelled = () => closedFlag || turn.settled || turn.cancelRequested || cancelledOps.has(opId);
+      if (!isPlainRecord(parsed) || isCancelled()) {
+        if (!isCancelled()) sendDecide(opId, token, false);
+        return;
+      }
+
+      let hookEvent: QueueBeforeInputHookEvent | QueueBeforeModelHookEvent | undefined;
+      let hookFn: ((event: any, context: any) => boolean | PromiseLike<boolean>) | undefined;
+      if (parsed.hook === 'before_input' &&
+          Number.isSafeInteger(parsed.text_blocks) && (parsed.text_blocks as number) >= 0 &&
+          Number.isSafeInteger(parsed.image_blocks) && (parsed.image_blocks as number) >= 0) {
+        hookEvent = deepFreeze({
+          hook: 'before_input', opId, inputId,
+          textBlocks: parsed.text_blocks as number, imageBlocks: parsed.image_blocks as number,
+        });
+        hookFn = beforeInputHook;
+      } else if (parsed.hook === 'before_model' &&
+                 Number.isSafeInteger(parsed.attempt) && (parsed.attempt as number) >= 1 &&
+                 Number.isSafeInteger(parsed.estimated_context) && (parsed.estimated_context as number) >= 0) {
+        hookEvent = deepFreeze({
+          hook: 'before_model', opId, inputId,
+          attempt: parsed.attempt as number, estimatedContext: parsed.estimated_context as number,
+        });
+        hookFn = beforeModelHook;
+      }
+
+      if (hookEvent === undefined || hookFn === undefined) {
+        sendDecide(opId, token, false);
+        return;
+      }
+
+      const frozenEvent = hookEvent;
+      const hookCallback = hookFn;
+      const entry: QueuePendingHook = { opId, token, state: 'pending', controller: new AbortController() };
+      pendingHooks.add(entry);
+      const liveContext: QueueLifecycleHookContext = Object.freeze({ opId, inputId, signal: entry.controller.signal });
+      entry.timer = setTimeout(() => disposeHookEntry(entry), hookTimeoutMs);
+      (entry.timer as { unref?: () => void }).unref?.();
+
+      const decision = Promise.resolve()
+        .then(() => {
+          if (entry.state !== 'pending' || isCancelled()) return false;
+          return hookCallback(frozenEvent, liveContext);
+        })
+        .then(value => value === true, () => false);
+
+      void decision.then(allow => {
+        if (entry.timer !== undefined) {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        }
+        pendingHooks.delete(entry);
+        if (entry.state !== 'pending' || isCancelled()) return;
+        entry.state = 'sent';
+        sendDecide(opId, token, allow);
+      }, () => {
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        pendingHooks.delete(entry);
+      }).catch(() => {});
+    };
+
+    const buildFinalResult = (opId: string, frameInputId: string, statusCode: number, dataText: string | undefined, turn: QueueTurnRecord | undefined): AgentQueueTaskResult => {
+      const inputId = frameInputId !== '0' ? frameInputId : (turn?.inputId ?? null);
+      let task: AgentTaskRecord | undefined;
+      if (typeof dataText === 'string' && dataText.length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(dataText);
+          if (isPlainRecord(parsed)) task = deepFreeze(parsed) as AgentTaskRecord;
+        } catch {}
+      }
+
+      let budget: TaskBudgetReport | undefined = turn?.budgetReport;
+      if (task !== undefined && task.budget !== null && isPlainRecord(task.budget)) {
+        budget = task.budget;
+      }
+
+      if (task !== undefined && typeof task.state === 'string') {
+        const state = task.state;
+        let semanticStatus: AgentQueueTaskStatus;
+        if (state === 'interrupted') semanticStatus = 'interrupted';
+        else if (state === 'unexecuted') semanticStatus = 'unexecuted';
+        else if (state === 'cancelled') semanticStatus = 'cancelled';
+        else if (statusCode === 0) semanticStatus = 'completed';
+        else semanticStatus = queueStatusFromCode(statusCode);
+
+        if (semanticStatus === 'completed') {
+          const text = typeof task.text === 'string' ? task.text : '';
+          if (turn?.structured) {
+            try {
+              const value: unknown = JSON.parse(text);
+              return { opId, inputId, status: 'completed', state, text, value, task, ...(budget !== undefined ? { budget } : {}) };
+            } catch {
+              return { opId, inputId, status: 'invalid_output', state, ...(budget !== undefined ? { budget } : {}), ...(task !== undefined ? { task } : {}) };
+            }
+          }
+          return { opId, inputId, status: 'completed', state, text, task, ...(budget !== undefined ? { budget } : {}) };
+        }
+
+        return { opId, inputId, status: semanticStatus, state, ...(task !== undefined ? { task } : {}), ...(budget !== undefined ? { budget } : {}) } as AgentQueueTaskResult;
+      }
+
+      if (statusCode === 5) sessionPoisoned = true;
+      if (statusCode === 0) {
+        return { opId, inputId, status: 'completed', text: dataText ?? '' };
+      }
+      const status = queueStatusFromCode(statusCode);
+      return { opId, inputId, status, ...(task !== undefined ? { task } : {}), ...(budget !== undefined ? { budget } : {}) };
+    };
+
+    const handleFrame = (frame: NativeV3QueueFrame) => {
+      try {
+        if (frame.kind === 'queue_end') {
+          if (closedFlag) return;
+          sessionPoisoned = true;
+          streamEndedFlag = true;
+          invalidateAllApprovals();
+          invalidateAllCallbacks();
+          invalidateAllHooks();
+          failRemainingWork('unknown', 5);
+          return;
+        }
+
+        if (frame.kind === 'closed') {
+          streamEndedFlag = true;
+          shutdownFlag = true;
+          invalidateAllApprovals();
+          invalidateAllCallbacks();
+          invalidateAllHooks();
+          failRemainingWork('cancelled', 3);
+          if (sessionOnEvent !== undefined) {
+            try { sessionOnEvent(deepFreeze({ type: 'closed' })); } catch {}
+          }
+          return;
+        }
+
+        if (frame.kind === 'result') {
+          const waiter = commandWaiters.get(frame.opId);
+          if (waiter !== undefined) {
+            commandWaiters.delete(frame.opId);
+            const st = frame.status ?? 0;
+            waiter.resolve(st === 0 ? { status: 0, data: frame.data } : { status: st });
+          }
+          return;
+        }
+
+        if (frame.kind === 'accepted') {
+          const turn = turns.get(frame.opId);
+          let parsed: unknown;
+          try { parsed = typeof frame.data === 'string' ? JSON.parse(frame.data) : undefined; } catch { parsed = undefined; }
+          const durableId = frame.inputId !== '0' ? frame.inputId
+            : (isPlainRecord(parsed) && isCanonicalDecimalId(parsed.input_id) ? parsed.input_id : null);
+          if (durableId === null || !isCanonicalDecimalId(durableId)) {
+            sessionPoisoned = true;
+            return;
+          }
+          const kind = isPlainRecord(parsed) && typeof parsed.kind === 'string' ? parsed.kind : 'prompt';
+          if (turn !== undefined) {
+            turn.inputId = durableId;
+            if (!turn.settled) emitQueueEvent(turn.onEvent, deepFreeze({ type: 'accepted', opId: frame.opId, inputId: durableId, kind }));
+          }
+          emitQueueEvent(sessionOnEvent, deepFreeze({ type: 'accepted', opId: frame.opId, inputId: durableId, kind }));
+          return;
+        }
+
+        if (frame.kind === 'final') {
+          const turn = turns.get(frame.opId);
+          const result = buildFinalResult(frame.opId, frame.inputId, frame.status ?? 5, frame.data, turn);
+          if (turn !== undefined && !turn.settled) {
+            const inputId = result.inputId;
+            if (sessionOnEvent !== undefined) {
+              try { sessionOnEvent(deepFreeze(JSON.parse(JSON.stringify({ type: 'final', opId: frame.opId, inputId, result })))); } catch {}
+            }
+            if (turn.onEvent !== undefined) {
+              try { turn.onEvent(deepFreeze(JSON.parse(JSON.stringify({ type: 'final', opId: frame.opId, inputId, result })))); } catch {}
+            }
+            settleTurn(turn, result);
+          }
+          return;
+        }
+
+        if (frame.kind === 'backpressure') {
+          const inputId = frame.inputId !== '0' ? frame.inputId : (turns.get(frame.opId)?.inputId ?? null);
+          const ev = deepFreeze({
+            type: 'update' as const,
+            opId: frame.opId !== '0' ? frame.opId : null,
+            inputId,
+            update: deepFreeze({ update: 'gap' as const, after: lastPersistedSeq }),
+          });
+          emitQueueEvent(sessionOnEvent, ev);
+          const turn = turns.get(frame.opId);
+          if (turn !== undefined && !turn.settled) emitQueueEvent(turn.onEvent, ev);
+          return;
+        }
+
+        const turn = frame.opId !== '0' ? turns.get(frame.opId) : undefined;
+        if (turn !== undefined && (turn.settled || closedFlag)) return;
+
+        if (frame.kind === 'update') {
+          let update: AgentStreamUpdate;
+          try {
+            update = deepFreeze(JSON.parse(frame.data ?? '')) as AgentStreamUpdate;
+          } catch {
+            sessionPoisoned = true;
+            if (turn !== undefined) settleTurn(turn, { opId: frame.opId, inputId: turn.inputId, status: 'unknown' });
+            return;
+          }
+          if (update === null || typeof update !== 'object' || typeof update.update !== 'string') {
+            sessionPoisoned = true;
+            if (turn !== undefined) settleTurn(turn, { opId: frame.opId, inputId: turn.inputId, status: 'unknown' });
+            return;
+          }
+          if (update.update === 'persisted' && isPlainRecord(update.event) && typeof update.event.sequence === 'number') {
+            if (update.event.sequence > lastPersistedSeq) lastPersistedSeq = update.event.sequence;
+          }
+          const inputId = frame.inputId !== '0' ? frame.inputId : (turn?.inputId ?? null);
+          const ev = deepFreeze({ type: 'update' as const, opId: frame.opId !== '0' ? frame.opId : null, inputId, update });
+          emitQueueEvent(sessionOnEvent, ev);
+          if (turn !== undefined) emitQueueEvent(turn.onEvent, ev);
+          return;
+        }
+
+        if (turn === undefined || closedFlag) {
+          if (closedFlag || sessionPoisoned) return;
+          if (frame.kind === 'approval' || frame.kind === 'hook') {
+            try { handle.decide(frame.opId, frame.token ?? new Uint8Array(32), false); } catch {}
+          }
+          return;
+        }
+
+        const token = frame.token ?? new Uint8Array(32);
+        const inputId = frame.inputId !== '0' ? frame.inputId : turn.inputId;
+        if (frame.kind === 'approval') startApproval(frame.opId, inputId, token, frame.data, turn);
+        else if (frame.kind === 'callback') startCallback(frame.opId, inputId, token, frame.data, turn);
+        else if (frame.kind === 'hook') startHook(frame.opId, inputId, token, frame.data, turn);
+      } catch {
+        sessionPoisoned = true;
+      }
+    };
+
+    const sendCommandJson = (payload: Record<string, unknown>): Promise<{ status: number; data?: string }> => {
+      const json = JSON.stringify(payload);
+      let nativeRes: { status: string; opId?: string };
+      try { nativeRes = handle.command(json); } catch { return Promise.resolve({ status: 1 }); }
+      if (nativeRes.status !== 'submitted' || typeof nativeRes.opId !== 'string') {
+        const st = nativeRes.status === 'invalid' ? 1
+          : nativeRes.status === 'busy' ? 4
+          : nativeRes.status === 'unknown' ? 5 : 2;
+        if (st === 5) sessionPoisoned = true;
+        return Promise.resolve({ status: st });
+      }
+      const waiter = Promise.withResolvers<{ status: number; data?: string }>();
+      commandWaiters.set(nativeRes.opId, waiter);
+      return waiter.promise;
+    };
+
+    const runCommand = async (payload: Record<string, unknown>): Promise<unknown> => {
+      const res = await sendCommandJson(payload);
+      if (res.status !== 0) {
+        throw new AgentCommandError(commandErrorCodeFromStatus(res.status), res.status);
+      }
+      if (typeof res.data !== 'string') throw new AgentCommandError('unknown', 5);
+      try {
+        return deepFreeze(JSON.parse(res.data) as unknown);
+      } catch {
+        throw new AgentCommandError('unknown', 5);
+      }
+    };
+
+    const buildNativeCommand = (cmd: AgentQueueCommand): Record<string, unknown> => {
+      if (!isPlainRecord(cmd) || typeof cmd.op !== 'string') throw new TypeError('Expected a queue command object');
+      switch (cmd.op) {
+        case 'get':
+          return { op: 'get', input_id: checkQueueId(cmd.inputId, 'inputId') };
+        case 'wait':
+          return { op: 'wait', input_id: checkQueueId(cmd.inputId, 'inputId') };
+        case 'list': {
+          const out: Record<string, unknown> = { op: 'list' };
+          if (cmd.afterInputId !== undefined) out.after_input_id = checkQueueId(cmd.afterInputId, 'afterInputId');
+          if (cmd.limit !== undefined) {
+            if (!Number.isSafeInteger(cmd.limit) || cmd.limit < 1 || cmd.limit > 100) {
+              throw new TypeError('list limit must be an integer from 1 through 100');
+            }
+            out.limit = cmd.limit;
+          }
+          return out;
+        }
+        case 'cancel': {
+          const target = cmd as { opId?: unknown; inputId?: unknown };
+          const hasOp = target.opId !== undefined;
+          const hasInput = target.inputId !== undefined;
+          if (hasOp === hasInput) throw new TypeError('cancel requires exactly one of opId or inputId');
+          if (hasOp) return { op: 'cancel', op_id: checkQueueId(target.opId, 'opId') };
+          return { op: 'cancel', input_id: checkQueueId(target.inputId, 'inputId') };
+        }
+        case 'reconcile':
+          return { op: 'reconcile' };
+        default:
+          throw new TypeError(`Unknown queue command op: ${String((cmd as { op?: unknown }).op)}`);
+      }
+    };
+
+    const asTaskRecordOrNull = (value: unknown): AgentTaskRecord | null => {
+      if (value === null || value === undefined) return null;
+      if (!isPlainRecord(value) || typeof value.input_id !== 'string' || typeof value.state !== 'string') {
+        throw new AgentCommandError('unknown', 5, 'Unexpected task record shape in command result');
+      }
+      return value as AgentTaskRecord;
+    };
+
+    const submit = (input: AgentInput, runOptions?: AgentQueueRunOptions): AgentQueueSubmission => {
+      if (runOptions !== undefined && (runOptions === null || typeof runOptions !== 'object' || Array.isArray(runOptions))) {
+        throw new TypeError('Expected run options');
+      }
+      const signal = checkAgentSignal(runOptions?.signal);
+      if (runOptions?.approve !== undefined && typeof runOptions.approve !== 'function') {
+        throw new TypeError('approve must be a function');
+      }
+      if (runOptions?.onEvent !== undefined && typeof runOptions.onEvent !== 'function') {
+        throw new TypeError('onEvent must be a function');
+      }
+      if (runOptions?.mode !== undefined && runOptions.mode !== 'prompt' && runOptions.mode !== 'steer') {
+        throw new TypeError("mode must be 'prompt' or 'steer'");
+      }
+      const budgetSer = serializeTaskBudget(runOptions?.budget);
+      const inputJson = budgetSer.ok ? buildInputJson(input, runOptions?.outputSchema, budgetSer.value, runOptions?.mode) : '';
+
+      if (closedFlag || shutdownFlag) return { status: 'invalid' };
+      if (!budgetSer.ok) return { status: 'invalid' };
+      if (sessionPoisoned || streamEndedFlag) return { status: 'unknown' };
+      if (signal?.aborted) return { status: 'cancelled' };
+
+      let nativeSub: { status: string; opId?: string };
+      try { nativeSub = handle.submit(inputJson); } catch { return { status: 'invalid' }; }
+      if (nativeSub.status !== 'submitted' || typeof nativeSub.opId !== 'string') {
+        if (nativeSub.status === 'unknown') sessionPoisoned = true;
+        const status = nativeSub.status;
+        if (status === 'busy' || status === 'cancelled' || status === 'invalid' || status === 'unknown') return { status };
+        return { status: 'failed' };
+      }
+
+      const opId = nativeSub.opId;
+      const deferred = Promise.withResolvers<AgentQueueTaskResult>();
+      const record: QueueTurnRecord = {
+        opId,
+        inputId: null,
+        deferred,
+        settled: false,
+        cancelRequested: false,
+        approver: runOptions?.approve ?? sessionApprove,
+        onEvent: runOptions?.onEvent,
+        cleanupSignal: undefined,
+        structured: runOptions?.outputSchema !== undefined && runOptions.outputSchema !== null,
+        budgetReport: undefined,
+      };
+      turns.set(opId, record);
+
+      const cancelTurn = () => {
+        if (record.cancelRequested || record.settled) return;
+        record.cancelRequested = true;
+        cancelledOps.add(opId);
+        invalidateApprovalsForOp(opId);
+        invalidateCallbacksForOp(opId);
+        invalidateHooksForOp(opId);
+        // Cancel by handle-local op_id works even before ACCEPTED was read; RESULT is not awaited.
+        try { handle.command(JSON.stringify({ op: 'cancel', op_id: opId })); } catch {}
+      };
+
+      if (signal !== undefined) {
+        const onAbort = () => { cancelTurn(); };
+        try {
+          signal.addEventListener('abort', onAbort, { once: true });
+          record.cleanupSignal = () => {
+            try { signal.removeEventListener('abort', onAbort); } catch {}
+          };
+          if (signal.aborted) cancelTurn();
+        } catch {
+          cancelTurn();
+        }
+      }
+
+      return { status: 'submitted', opId, result: deferred.promise, cancel: cancelTurn };
+    };
+
+    const session: AgentQueueSession = {
+      id: opened.sessionId,
+      get closed() { return closedFlag; },
+      queue: true,
+      reconcileOnly: reconcileOnlyFlag,
+      submit,
+      async run(input: AgentInput, runOptions?: AgentQueueRunOptions): Promise<AgentQueueTaskResult> {
+        const sub = submit(input, runOptions);
+        if (sub.status !== 'submitted') return { opId: '0', inputId: null, status: sub.status };
+        return sub.result;
+      },
+      command(commandSpec: AgentQueueCommand): Promise<unknown> {
+        const payload = buildNativeCommand(commandSpec);
+        return runCommand(payload);
+      },
+      getTask(inputId: string): Promise<AgentTaskRecord | null> {
+        const id = checkQueueId(inputId, 'inputId');
+        return runCommand({ op: 'get', input_id: id }).then(asTaskRecordOrNull);
+      },
+      waitTask(inputId: string): Promise<AgentTaskRecord | null> {
+        const id = checkQueueId(inputId, 'inputId');
+        return runCommand({ op: 'wait', input_id: id }).then(asTaskRecordOrNull);
+      },
+      listTasks(listOptions?: AgentListTasksOptions): Promise<AgentTaskListPage> {
+        if (listOptions !== undefined && !isPlainRecord(listOptions)) throw new TypeError('Expected list options object');
+        const payload = buildNativeCommand({
+          op: 'list',
+          ...(listOptions?.afterInputId !== undefined ? { afterInputId: listOptions.afterInputId } : {}),
+          ...(listOptions?.limit !== undefined ? { limit: listOptions.limit } : {}),
+        } as AgentQueueCommand);
+        return runCommand(payload).then(raw => {
+          if (!isPlainRecord(raw) || !Array.isArray(raw.tasks)) {
+            throw new AgentCommandError('unknown', 5, 'Unexpected list result shape');
+          }
+          const tasks = deepFreeze(raw.tasks.slice()) as AgentTaskRecord[];
+          const nextAfter = typeof raw.next_after === 'string' ? raw.next_after : null;
+          return Object.freeze({ tasks, nextAfter, hasMore: raw.has_more === true });
+        });
+      },
+      cancelTask(target: { opId: string } | { inputId: string }): Promise<AgentCancelResult> {
+        const payload = buildNativeCommand({ op: 'cancel', ...(target as unknown as Record<string, unknown>) } as unknown as AgentQueueCommand);
+        return runCommand(payload).then(raw => {
+          if (!isPlainRecord(raw)) throw new AgentCommandError('unknown', 5, 'Unexpected cancel result shape');
+          return Object.freeze({
+            inputId: typeof raw.input_id === 'string' ? raw.input_id : null,
+            absorbedBy: typeof raw.absorbed_by === 'string' ? raw.absorbed_by : null,
+          });
+        });
+      },
+      reconcile(): Promise<{ reconciled: boolean }> {
+        return runCommand({ op: 'reconcile' }).then(raw => {
+          if (!isPlainRecord(raw) || raw.reconciled !== true) throw new AgentCommandError('unknown', 5, 'Unexpected reconcile result');
+          return { reconciled: true };
+        });
+      },
+      shutdown(): void {
+        if (closedFlag || shutdownFlag) return;
+        shutdownFlag = true;
+        for (const opId of turns.keys()) cancelledOps.add(opId);
+        invalidateAllApprovals();
+        invalidateAllCallbacks();
+        invalidateAllHooks();
+        try { handle.shutdown(); } catch { sessionPoisoned = true; }
+      },
+      close(): Promise<AgentSessionCloseResult> {
+        closedFlag = true;
+        shutdownFlag = true;
+        invalidateAllApprovals();
+        invalidateAllCallbacks();
+        invalidateAllHooks();
+        if (closeAttempt) {
+          if (!closeDelivered) {
+            const status = handle.closeStatus();
+            if (status != null) {
+              closeDelivered = true;
+              failRemainingWork(status === 'closed' ? 'cancelled' : 'unknown', status === 'closed' ? 3 : 5);
+              closeAttempt.resolve({ status });
+            }
+          }
+          return closeAttempt.promise;
+        }
+        const nativeClose = handle.close();
+        if (handle.closeStatus() === null) return Promise.resolve({ status: 'failed' });
+        const attempt = Promise.withResolvers<AgentSessionCloseResult>();
+        void nativeClose.then(result => {
+          if (closeDelivered) return;
+          closeDelivered = true;
+          failRemainingWork(result.status === 'closed' ? 'cancelled' : 'unknown', result.status === 'closed' ? 3 : 5);
+          attempt.resolve(result);
+        }, err => {
+          if (closeDelivered) return;
+          closeDelivered = true;
+          failRemainingWork('unknown', 5);
+          attempt.reject(err);
+        });
+        closeAttempt = attempt;
+        return attempt.promise;
+      },
+    };
+
+    agentV3QueueFrameHandlers.set(session, handleFrame);
+    sessionRefBox.ref = new WeakRef(session);
+    finalizer.register(session, makeDisposer(handle));
+    return session;
+  });
+}
+
+function emitIsolatedQueue(event: AgentQueueEvent, ...fns: Array<((event: AgentQueueEvent) => void) | undefined>): void {
+  for (const fn of fns) {
+    if (fn === undefined) continue;
+    try { fn(deepFreeze(JSON.parse(JSON.stringify(event)) as AgentQueueEvent)); } catch {}
+  }
 }
 
 /**

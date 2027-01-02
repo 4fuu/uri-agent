@@ -1,6 +1,7 @@
 #include <napi.h>
 #include <uat.h>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -731,6 +732,8 @@ struct V3Core {
     bool close_done = false;
     int32_t close_status = UAT_V3_UNKNOWN;
     bool poisoned = false;
+    bool queue = false;
+    bool shutdown_sent = false;
     uint64_t active_input = 0;
     uint64_t cancelled_input = 0;
     int readers_alive = 0;
@@ -752,6 +755,7 @@ struct V3Core {
 constexpr long V3_MAX_QUEUED_UPDATES = 256;
 constexpr size_t V3_MAX_QUEUED_UPDATE_BYTES = 8 * 1024 * 1024;
 constexpr uint32_t V3_ITEM_BACKPRESSURE = 100;
+constexpr uint32_t V3_ITEM_QUEUE_END = 101;
 
 struct V3BytesGuard {
     uint8_t* bytes;
@@ -764,6 +768,8 @@ struct V3BytesGuard {
 struct V3StreamItem {
     std::shared_ptr<V3Core> core;
     uint64_t input_id = 0;
+    uint64_t op_id = 0;
+    bool queue_item = false;
     uint32_t kind = UAT_V3_FINAL;
     int32_t status = UAT_V3_OK;
     uint8_t token[32]{};
@@ -804,10 +810,147 @@ const char* V3SubmitStatusName(int32_t status) {
     }
 }
 
-bool IsBudgetReportBytes(const uint8_t* bytes, size_t len) {
+struct JsonScan {
+    const char* p;
+    size_t len;
+    size_t i;
+
+    void skipWs() noexcept {
+        while (i < len) {
+            char c = p[i];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++i;
+            else break;
+        }
+    }
+
+    bool parseString() noexcept {
+        if (i >= len || p[i] != '"') return false;
+        ++i;
+        while (i < len) {
+            unsigned char c = static_cast<unsigned char>(p[i]);
+            if (c == '"') { ++i; return true; }
+            if (c < 0x20) return false;
+            if (c == '\\') {
+                ++i;
+                if (i >= len) return false;
+                char esc = p[i];
+                if (esc == 'u') {
+                    if (i + 4 >= len) return false;
+                    for (size_t k = 1; k <= 4; ++k) {
+                        char h = p[i + k];
+                        bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                        if (!hex) return false;
+                    }
+                    i += 5;
+                } else if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+                           esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') {
+                    ++i;
+                } else {
+                    return false;
+                }
+            } else {
+                ++i;
+            }
+        }
+        return false;
+    }
+
+    bool skipValue(unsigned depth = 0) noexcept {
+        if (depth > 64) return false;
+        skipWs();
+        if (i >= len) return false;
+        char c = p[i];
+        if (c == '"') return parseString();
+        if (c == '{') {
+            ++i;
+            skipWs();
+            if (i < len && p[i] == '}') { ++i; return true; }
+            for (;;) {
+                skipWs();
+                if (!parseString()) return false;
+                skipWs();
+                if (i >= len || p[i] != ':') return false;
+                ++i;
+                if (!skipValue(depth + 1)) return false;
+                skipWs();
+                if (i >= len) return false;
+                if (p[i] == ',') { ++i; continue; }
+                if (p[i] == '}') { ++i; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++i;
+            skipWs();
+            if (i < len && p[i] == ']') { ++i; return true; }
+            for (;;) {
+                if (!skipValue(depth + 1)) return false;
+                skipWs();
+                if (i >= len) return false;
+                if (p[i] == ',') { ++i; continue; }
+                if (p[i] == ']') { ++i; return true; }
+                return false;
+            }
+        }
+        size_t start = i;
+        while (i < len && p[i] != ',' && p[i] != '}' && p[i] != ']' &&
+               p[i] != ' ' && p[i] != '\t' && p[i] != '\n' && p[i] != '\r') {
+            ++i;
+        }
+        return i > start;
+    }
+};
+
+bool IsBudgetReportBytes(const uint8_t* bytes, size_t len) noexcept {
     if (bytes == nullptr || len == 0) return false;
-    // Worker emits compact serde_json with "update":"budget"; budgets never drop reports.
-    return std::string_view(reinterpret_cast<const char*>(bytes), len).find("\"update\":\"budget\"") != std::string_view::npos;
+    JsonScan scan{reinterpret_cast<const char*>(bytes), len, 0};
+    scan.skipWs();
+    if (scan.i >= scan.len || scan.p[scan.i] != '{') return false;
+    ++scan.i;
+    scan.skipWs();
+    if (scan.i < scan.len && scan.p[scan.i] == '}') return false;
+
+    bool sawUpdate = false;
+    bool isBudget = false;
+    for (;;) {
+        scan.skipWs();
+        size_t keyStart = scan.i;
+        if (!scan.parseString()) return false;
+        size_t keyLen = scan.i - keyStart - 2;
+        bool isUpdateKey = keyLen == 6 && std::memcmp(scan.p + keyStart + 1, "update", 6) == 0;
+        scan.skipWs();
+        if (scan.i >= scan.len || scan.p[scan.i] != ':') return false;
+        ++scan.i;
+        scan.skipWs();
+        if (isUpdateKey) {
+            if (sawUpdate) return false;
+            sawUpdate = true;
+            if (scan.i + 8 <= scan.len && std::memcmp(scan.p + scan.i, "\"budget\"", 8) == 0) {
+                size_t save = scan.i;
+                scan.i += 8;
+                scan.skipWs();
+                if (scan.i < scan.len && (scan.p[scan.i] == ',' || scan.p[scan.i] == '}')) {
+                    isBudget = true;
+                } else {
+                    scan.i = save;
+                    if (!scan.skipValue()) return false;
+                }
+            } else if (!scan.skipValue()) {
+                return false;
+            }
+        } else if (!scan.skipValue()) {
+            return false;
+        }
+        scan.skipWs();
+        if (scan.i >= scan.len) return false;
+        if (scan.p[scan.i] == ',') { ++scan.i; continue; }
+        if (scan.p[scan.i] == '}') {
+            ++scan.i;
+            scan.skipWs();
+            return isBudget && scan.i == scan.len;
+        }
+        return false;
+    }
 }
 
 V3StreamItem* MakeV3FrameItem(std::shared_ptr<V3Core>& core, const uat_v3_frame& frame) noexcept {
@@ -815,6 +958,7 @@ V3StreamItem* MakeV3FrameItem(std::shared_ptr<V3Core>& core, const uat_v3_frame&
     try {
         item = new V3StreamItem();
         item->core = core;
+        item->queue_item = core->queue;
         item->input_id = frame.input_id;
         item->kind = frame.kind;
         item->status = frame.status;
@@ -854,8 +998,45 @@ void V3StreamCallJs(napi_env env, napi_value, void*, void* data) {
             item->core->backpressure_marked.store(false, std::memory_order_relaxed);
             Napi::Object obj = Napi::Object::New(env);
             obj.Set("kind", Napi::String::New(env, "backpressure"));
-            obj.Set("inputId", Napi::Number::New(env, static_cast<double>(item->input_id)));
+            if (item->queue_item) {
+                obj.Set("opId", Napi::String::New(env, std::to_string(item->op_id)));
+                obj.Set("inputId", Napi::String::New(env, std::to_string(item->input_id)));
+            } else {
+                obj.Set("inputId", Napi::Number::New(env, static_cast<double>(item->input_id)));
+            }
             obj.Set("dropped", Napi::Number::New(env, static_cast<double>(item->core->dropped_updates.exchange(0, std::memory_order_relaxed))));
+            try { handler->on_frame.Call({ obj }); } catch (...) {}
+            return;
+        }
+
+        if (item->queue_item) {
+            const char* kind = "unknown";
+            switch (item->kind) {
+                case UAT_V3_FINAL: kind = "final"; break;
+                case UAT_V3_UPDATE: kind = "update"; break;
+                case UAT_V3_APPROVAL: kind = "approval"; break;
+                case UAT_V3_CALLBACK: kind = "callback"; break;
+                case UAT_V3_HOOK: kind = "hook"; break;
+                case UAT_V3_ACCEPTED: kind = "accepted"; break;
+                case UAT_V3_RESULT: kind = "result"; break;
+                case UAT_V3_CLOSED: kind = "closed"; break;
+                case V3_ITEM_QUEUE_END: kind = "queue_end"; break;
+                default: break;
+            }
+            Napi::Object obj = Napi::Object::New(env);
+            obj.Set("kind", Napi::String::New(env, kind));
+            obj.Set("opId", Napi::String::New(env, std::to_string(item->op_id)));
+            obj.Set("inputId", Napi::String::New(env, std::to_string(item->input_id)));
+            obj.Set("status", Napi::Number::New(env, item->status));
+            if (item->kind == UAT_V3_UPDATE || item->kind == UAT_V3_ACCEPTED ||
+                item->kind == UAT_V3_RESULT || item->kind == UAT_V3_FINAL) {
+                obj.Set("data", Napi::String::New(env, item->payload.data(), item->payload.size()));
+            } else if (item->kind == UAT_V3_APPROVAL || item->kind == UAT_V3_CALLBACK || item->kind == UAT_V3_HOOK) {
+                Napi::Uint8Array token = Napi::Uint8Array::New(env, 32);
+                std::memcpy(token.Data(), item->token, 32);
+                obj.Set("token", token);
+                obj.Set("data", Napi::String::New(env, item->payload.data(), item->payload.size()));
+            }
             try { handler->on_frame.Call({ obj }); } catch (...) {}
             return;
         }
@@ -1074,6 +1255,184 @@ void RunV3Reader(V3ReaderArgs* raw_args) {
     if (tsfn_live) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
 }
 
+struct V3QueueReaderArgs {
+    std::shared_ptr<V3Core> core;
+    uat_v3_session* raw;
+    napi_threadsafe_function tsfn;
+    V3StreamItem* end_item;
+};
+
+void RunV3QueueReader(V3QueueReaderArgs* raw_args) {
+    std::unique_ptr<V3QueueReaderArgs> args(raw_args);
+    std::shared_ptr<V3Core> core = args->core;
+    uat_v3_session* raw = args->raw;
+    napi_threadsafe_function tsfn = args->tsfn;
+    std::unique_ptr<V3StreamItem> end_item(args->end_item);
+
+    bool tsfn_live = true;
+    auto send_item = [&](V3StreamItem* item) noexcept -> bool {
+        if (item == nullptr) return false;
+        if (!tsfn_live) {
+            delete item;
+            return false;
+        }
+        napi_status st = napi_call_threadsafe_function(tsfn, item, napi_tsfn_nonblocking);
+        if (st == napi_ok) return true;
+        if (st == napi_closing) {
+            tsfn_live = false;
+            delete item;
+        } else {
+            delete item;
+            std::lock_guard lock(core->mutex);
+            core->poisoned = true;
+        }
+        return false;
+    };
+
+    NameCurrentThread("uat-v3-next-ex");
+    bool clean_end = false;
+
+    for (;;) {
+        {
+            std::lock_guard lock(core->mutex);
+            if (core->raw != raw) { clean_end = true; break; }
+        }
+
+        uat_v3_frame frame{};
+        uint64_t op_id = 0;
+        int32_t rc = uat_v3_next_ex(raw, &frame, &op_id);
+        V3BytesGuard bytes_guard{frame.bytes, frame.len};
+
+        bool closing_now = false;
+        bool detached = false;
+        {
+            std::lock_guard lock(core->mutex);
+            closing_now = core->closing;
+            detached = core->raw != raw;
+        }
+
+        if (rc != UAT_V3_OK) {
+            if (!closing_now && !detached) {
+                std::lock_guard lock(core->mutex);
+                core->poisoned = true;
+            }
+            clean_end = closing_now || detached;
+            break;
+        }
+
+        if (frame.kind == UAT_V3_CLOSED) {
+            if (!closing_now && !detached) {
+                V3StreamItem* item = MakeV3FrameItem(core, frame);
+                if (item != nullptr) {
+                    item->op_id = op_id;
+                    (void)send_item(item);
+                }
+            }
+            clean_end = true;
+            break;
+        }
+
+        if (closing_now || detached) {
+            clean_end = true;
+            break;
+        }
+
+        if (frame.kind == UAT_V3_UPDATE && !IsBudgetReportBytes(frame.bytes, frame.len)) {
+            const long queued = core->queued_updates.load(std::memory_order_relaxed);
+            const size_t bytes = core->queued_update_bytes.load(std::memory_order_relaxed);
+            if (queued >= V3_MAX_QUEUED_UPDATES || bytes + frame.len > V3_MAX_QUEUED_UPDATE_BYTES) {
+                core->dropped_updates.fetch_add(1, std::memory_order_relaxed);
+                bool expected = false;
+                if (core->backpressure_marked.compare_exchange_strong(expected, true)) {
+                    V3StreamItem* mark = nullptr;
+                    try {
+                        mark = new V3StreamItem();
+                        mark->core = core;
+                        mark->queue_item = true;
+                        mark->input_id = frame.input_id;
+                        mark->op_id = op_id;
+                        mark->kind = V3_ITEM_BACKPRESSURE;
+                    } catch (...) {
+                        delete mark;
+                        mark = nullptr;
+                    }
+                    const bool sent = mark != nullptr && send_item(mark);
+                    if (!sent) {
+                        core->backpressure_marked.store(false, std::memory_order_relaxed);
+                        clean_end = !tsfn_live;
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        V3StreamItem* item = MakeV3FrameItem(core, frame);
+        if (item == nullptr) {
+            { std::lock_guard lock(core->mutex); core->poisoned = true; }
+            clean_end = false;
+            break;
+        }
+        item->op_id = op_id;
+        if (!send_item(item)) {
+            clean_end = !tsfn_live;
+            break;
+        }
+    }
+
+    {
+        std::lock_guard lock(core->mutex);
+        core->readers_alive -= 1;
+        core->cv.notify_all();
+    }
+
+    if (!clean_end && end_item != nullptr) {
+        send_item(end_item.release());
+    }
+    if (tsfn_live) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+}
+
+bool StartV3QueueReader(std::shared_ptr<V3Core>& core, napi_env env) {
+    std::unique_ptr<V3StreamItem> end_item;
+    V3QueueReaderArgs* rargs = nullptr;
+    napi_threadsafe_function tsfn = nullptr;
+    bool counted = false;
+    try {
+        end_item.reset(new V3StreamItem());
+        end_item->core = core;
+        end_item->queue_item = true;
+        end_item->kind = V3_ITEM_QUEUE_END;
+        end_item->status = UAT_V3_UNKNOWN;
+        tsfn = MakeV3StreamTsfn(env);
+        uat_v3_session* raw = nullptr;
+        {
+            std::lock_guard lock(core->mutex);
+            if (core->raw == nullptr || core->closing) {
+                if (tsfn != nullptr) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+                return false;
+            }
+            raw = core->raw;
+            core->readers_alive += 1;
+            counted = true;
+        }
+        rargs = new V3QueueReaderArgs{core, raw, tsfn, end_item.get()};
+        std::thread(RunV3QueueReader, rargs).detach();
+        end_item.release();
+        rargs = nullptr;
+        tsfn = nullptr;
+        return true;
+    } catch (...) {
+        delete rargs;
+        if (tsfn != nullptr) napi_release_threadsafe_function(tsfn, napi_tsfn_release);
+        if (counted) {
+            std::lock_guard lock(core->mutex);
+            core->readers_alive -= 1;
+            core->cv.notify_all();
+        }
+        return false;
+    }
+}
+
 struct V3CloseTask {
     std::shared_ptr<V3Core> core;
     DeferredSlot* slot;
@@ -1217,14 +1576,25 @@ void BeginV3Close(std::shared_ptr<V3Core> core, DeferredSlot* slot, napi_env env
             NameCurrentThread("uat-v3-close");
             int32_t status = UAT_V3_UNKNOWN;
             try {
+                uat_v3_session* shutdown_raw = nullptr;
                 {
                     std::lock_guard lock(task->core->mutex);
-                    uint64_t cancel_id = task->core->active_input;
-                    if (cancel_id != 0 && task->core->cancelled_input != cancel_id &&
-                        task->core->raw != nullptr) {
-                        task->core->cancelled_input = cancel_id;
-                        (void)uat_v3_cancel(task->core->raw, cancel_id);
+                    if (task->core->queue) {
+                        if (!task->core->shutdown_sent && task->core->raw != nullptr) {
+                            task->core->shutdown_sent = true;
+                            shutdown_raw = task->core->raw;
+                        }
+                    } else {
+                        uint64_t cancel_id = task->core->active_input;
+                        if (cancel_id != 0 && task->core->cancelled_input != cancel_id &&
+                            task->core->raw != nullptr) {
+                            task->core->cancelled_input = cancel_id;
+                            (void)uat_v3_cancel(task->core->raw, cancel_id);
+                        }
                     }
+                }
+                if (shutdown_raw != nullptr) {
+                    (void)uat_v3_shutdown(shutdown_raw);
                 }
                 {
                     std::unique_lock lock(task->core->mutex);
@@ -1261,6 +1631,27 @@ void BeginV3Close(std::shared_ptr<V3Core> core, DeferredSlot* slot, napi_env env
     }
 }
 
+bool ParseV3IdArg(const Napi::Value& value, uint64_t& out) {
+    if (value.IsNumber()) {
+        double d = value.As<Napi::Number>().DoubleValue();
+        if (!(d >= 1.0) || d > 9007199254740991.0) return false;
+        uint64_t n = static_cast<uint64_t>(d);
+        if (static_cast<double>(n) != d) return false;
+        out = n;
+        return true;
+    }
+    if (value.IsString()) {
+        std::string s = value.As<Napi::String>().Utf8Value();
+        if (s.empty() || s.size() > 20 || s[0] == '0') return false;
+        uint64_t parsed = 0;
+        auto res = std::from_chars(s.data(), s.data() + s.size(), parsed);
+        if (res.ec != std::errc() || res.ptr != s.data() + s.size() || parsed == 0) return false;
+        out = parsed;
+        return true;
+    }
+    return false;
+}
+
 Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
     auto session = Napi::Object::New(env);
 
@@ -1274,15 +1665,25 @@ Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
 
         uat_v3_session* raw = nullptr;
         uint64_t input_id = 0;
+        bool queue_mode = false;
         {
             std::lock_guard lock(core->mutex);
             if (core->closing || core->raw == nullptr) return MakeV3StatusObject(nenv, "invalid");
             if (core->poisoned) return MakeV3StatusObject(nenv, "unknown");
-            if (core->active_input != 0 || core->readers_alive != 0) return MakeV3StatusObject(nenv, "busy");
+            queue_mode = core->queue;
+            if (!queue_mode && (core->active_input != 0 || core->readers_alive != 0)) {
+                return MakeV3StatusObject(nenv, "busy");
+            }
             int32_t st = uat_v3_submit(core->raw, json.c_str(), &input_id);
             if (st != UAT_V3_OK || input_id == 0) {
                 if (st == UAT_V3_UNKNOWN) core->poisoned = true;
                 return MakeV3StatusObject(nenv, V3SubmitStatusName(st));
+            }
+            if (queue_mode) {
+                Napi::Object out = Napi::Object::New(nenv);
+                out.Set("status", Napi::String::New(nenv, "submitted"));
+                out.Set("opId", Napi::String::New(nenv, std::to_string(input_id)));
+                return out;
             }
             core->active_input = input_id;
             core->cancelled_input = 0;
@@ -1328,7 +1729,7 @@ Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
 
     session.Set("respond", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
         napi_env nenv = args.Env();
-        if (args.Length() < 3 || !args[0].IsNumber() || !args[1].IsTypedArray() || !args[2].IsString()) {
+        if (args.Length() < 3 || !args[1].IsTypedArray() || !args[2].IsString()) {
             return Napi::Number::New(nenv, UAT_V3_INVALID);
         }
         Napi::TypedArray base = args[1].As<Napi::TypedArray>();
@@ -1342,13 +1743,12 @@ Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
         if (response.empty() || response.size() > V3_MAX_JSON_BYTES || response.find('\0') != std::string::npos) {
             return Napi::Number::New(nenv, UAT_V3_INVALID);
         }
-        int64_t raw_id = args[0].As<Napi::Number>().Int64Value();
-        if (raw_id <= 0) return Napi::Number::New(nenv, UAT_V3_INVALID);
-        uint64_t id = static_cast<uint64_t>(raw_id);
+        uint64_t id = 0;
+        if (!ParseV3IdArg(args[0], id)) return Napi::Number::New(nenv, UAT_V3_INVALID);
 
         std::lock_guard lock(core->mutex);
         if (core->closing || core->raw == nullptr) return Napi::Number::New(nenv, UAT_V3_INVALID);
-        if (core->active_input != id || core->cancelled_input == id) {
+        if (!core->queue && (core->active_input != id || core->cancelled_input == id)) {
             return Napi::Number::New(nenv, UAT_V3_INVALID);
         }
         int32_t st = uat_v3_respond(core->raw, id, token, response.c_str());
@@ -1363,6 +1763,7 @@ Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
         if (raw_id <= 0) return Napi::Number::New(nenv, UAT_V3_INVALID);
         uint64_t id = static_cast<uint64_t>(raw_id);
         std::lock_guard lock(core->mutex);
+        if (core->queue) return Napi::Number::New(nenv, UAT_V3_INVALID);
         if (core->closing || core->raw == nullptr) return Napi::Number::New(nenv, UAT_V3_INVALID);
         if (core->active_input == 0 || core->active_input != id) return Napi::Number::New(nenv, UAT_V3_INVALID);
         if (core->cancelled_input == id) return Napi::Number::New(nenv, UAT_V3_OK);
@@ -1373,7 +1774,7 @@ Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
 
     session.Set("decide", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
         napi_env nenv = args.Env();
-        if (args.Length() < 3 || !args[0].IsNumber() || !args[1].IsTypedArray() || !args[2].IsBoolean()) {
+        if (args.Length() < 3 || !args[1].IsTypedArray() || !args[2].IsBoolean()) {
             return Napi::Number::New(nenv, UAT_V3_INVALID);
         }
         Napi::TypedArray base = args[1].As<Napi::TypedArray>();
@@ -1383,20 +1784,53 @@ Napi::Object MakeV3SessionObject(napi_env env, std::shared_ptr<V3Core> core) {
         Napi::Uint8Array arr = args[1].As<Napi::Uint8Array>();
         uint8_t token[32];
         std::memcpy(token, arr.Data(), 32);
-        int64_t raw_id = args[0].As<Napi::Number>().Int64Value();
-        if (raw_id <= 0) return Napi::Number::New(nenv, UAT_V3_INVALID);
-        uint64_t id = static_cast<uint64_t>(raw_id);
+        uint64_t id = 0;
+        if (!ParseV3IdArg(args[0], id)) return Napi::Number::New(nenv, UAT_V3_INVALID);
         uint32_t allow = args[2].As<Napi::Boolean>().Value() ? 1u : 0u;
 
         std::lock_guard lock(core->mutex);
         if (core->closing || core->raw == nullptr) return Napi::Number::New(nenv, UAT_V3_INVALID);
-        if (core->active_input != id || core->cancelled_input == id) {
+        if (!core->queue && (core->active_input != id || core->cancelled_input == id)) {
             return Napi::Number::New(nenv, UAT_V3_INVALID);
         }
         int32_t st = uat_v3_decide(core->raw, id, token, allow);
         if (st == UAT_V3_UNKNOWN) core->poisoned = true;
         return Napi::Number::New(nenv, st);
     }, "v3.decide"));
+
+    session.Set("command", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
+        napi_env nenv = args.Env();
+        if (args.Length() < 1 || !args[0].IsString()) return MakeV3StatusObject(nenv, "invalid");
+        std::string json = args[0].As<Napi::String>().Utf8Value();
+        if (json.empty() || json.size() > V3_MAX_JSON_BYTES || json.find('\0') != std::string::npos) {
+            return MakeV3StatusObject(nenv, "invalid");
+        }
+        std::lock_guard lock(core->mutex);
+        if (!core->queue || core->closing || core->raw == nullptr) return MakeV3StatusObject(nenv, "invalid");
+        if (core->poisoned) return MakeV3StatusObject(nenv, "unknown");
+        uint64_t command_op = 0;
+        int32_t st = uat_v3_command(core->raw, json.c_str(), &command_op);
+        if (st != UAT_V3_OK || command_op == 0) {
+            if (st == UAT_V3_UNKNOWN) core->poisoned = true;
+            return MakeV3StatusObject(nenv, V3SubmitStatusName(st));
+        }
+        Napi::Object out = Napi::Object::New(nenv);
+        out.Set("status", Napi::String::New(nenv, "submitted"));
+        out.Set("opId", Napi::String::New(nenv, std::to_string(command_op)));
+        return out;
+    }, "v3.command"));
+
+    session.Set("shutdown", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) -> Napi::Value {
+        napi_env nenv = args.Env();
+        std::lock_guard lock(core->mutex);
+        if (!core->queue || core->raw == nullptr) return Napi::Number::New(nenv, UAT_V3_INVALID);
+        if (core->poisoned) return Napi::Number::New(nenv, UAT_V3_UNKNOWN);
+        if (core->shutdown_sent || core->closing) return Napi::Number::New(nenv, UAT_V3_OK);
+        int32_t st = uat_v3_shutdown(core->raw);
+        if (st == UAT_V3_OK) core->shutdown_sent = true;
+        if (st == UAT_V3_UNKNOWN) core->poisoned = true;
+        return Napi::Number::New(nenv, st);
+    }, "v3.shutdown"));
 
     session.Set("close", Napi::Function::New(env, [core](const Napi::CallbackInfo& args) {
         DeferredSlot* slot = new DeferredSlot(args.Env());
@@ -1515,6 +1949,10 @@ void V3OpenCallJs(napi_env env, napi_value, void*, void* data) {
             openedCore->handler = fslot;
         }
 
+        if (openedCore->queue && !StartV3QueueReader(openedCore, env)) {
+            throw Napi::Error::New(env, "Failed to start v3 queue reader");
+        }
+
         Napi::Object session = MakeV3SessionObject(env, openedCore);
         Napi::Object result = Napi::Object::New(env);
         result.Set("status", Napi::String::New(env, "ok"));
@@ -1601,6 +2039,7 @@ Napi::Value OpenV3Session(const Napi::CallbackInfo& args) {
         task = std::make_unique<V3OpenTask>();
         task->options_json = std::move(optionsJson);
         task->core = std::make_shared<V3Core>();
+        task->core->queue = args.Length() >= 3 && args[2].IsBoolean() && args[2].As<Napi::Boolean>().Value();
         task->slot = new DeferredSlot(env);
         promise = task->slot->deferred.Promise();
         if (napi_create_reference(env, args[1], 1, &task->callback_ref) != napi_ok || task->callback_ref == nullptr) {

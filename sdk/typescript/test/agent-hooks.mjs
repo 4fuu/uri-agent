@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { openAgentSession } from '@4fu/uat-sdk';
+import { openAgentSession, startAgentTurn } from '@4fu/uat-sdk';
 import { makeFixture, replyText, replyTool, withTimeout, workerChildren } from './lib/v3-fixture.mjs';
 import { runShimChild } from './lib/v3-shim-runner.mjs';
 
@@ -30,6 +30,49 @@ test('hook timeout_ms bounds and callback type validation', async t => {
   for (const timeoutMs of [0, -1, 600001, 1.5, NaN, Infinity, '100', null]) {
     assert.throws(() => openAgentSession({ ...f.base, hooks: { beforeInput: () => true, timeoutMs } }), TypeError);
   }
+});
+
+test('hooks reject unknown keys and non-plain records synchronously with TypeError before opening any session', async t => {
+  const f = await makeFixture(t, (_req, res) => replyText(res, 'SHOULD-NEVER-RUN'));
+  const nonEnumUnknown = {};
+  Object.defineProperty(nonEnumUnknown, 'beforeModle', { value: () => false, enumerable: false });
+  const badHooks = [
+    { before_model: () => false },
+    { beforeModle: () => false },
+    { before_input: () => true },
+    { beforeModel: () => false, before_input: () => true },
+    { beforeModel: () => false, extra: 1 },
+    { beforeModel: () => false, extra: undefined },
+    nonEnumUnknown,
+    { timeout_ms: 500 },
+    { TimeoutMs: 500 },
+    new Date(),
+    new Map([['beforeModel', () => false]]),
+    new (class HookOpts { beforeModel() { return false; } })(),
+    Object.create({ beforeModel: () => false }),
+    /beforeModel/,
+    new Number(1),
+    () => false,
+    '',
+  ];
+  const workersBefore = workerChildren().length;
+  for (const hooks of badHooks) {
+    assert.throws(() => openAgentSession({ ...f.base, hooks }), TypeError, `openAgentSession should throw TypeError for ${String(hooks && hooks.constructor && hooks.constructor.name)} ${JSON.stringify(Object.keys(hooks || {}))}`);
+    await assert.rejects(
+      startAgentTurn({ ...f.base, prompt: 'must not run', hooks }),
+      TypeError,
+    );
+  }
+  await delay(50);
+  assert.equal(f.requests.length, 0, 'no provider HTTP request may run for rejected hooks options');
+  assert.equal(existsSync(join(f.base.data, 'sessions.db')), false, 'no session database may be created before hooks validation');
+  assert.equal(workerChildren().length, workersBefore, 'no worker process may be spawned before hooks validation');
+
+  const s = await f.open({ hooks: { beforeModel: () => false } });
+  const denied = await s.run('spelling checked');
+  assert.equal(denied.status, 'hook_denied');
+  assert.equal(f.requests.length, 0, 'correct beforeModel hook still denies with zero provider requests');
+  await s.close();
 });
 
 test('before_input: only literal true permits, no history recorded on deny and model never called', async t => {
