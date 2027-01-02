@@ -1,4 +1,4 @@
-"""Minimal ctypes binding for the uat-ffi v1 and v2 C ABIs."""
+"""Minimal ctypes binding for the uat-ffi v1, v2 and v3 C ABIs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 import threading
 from enum import IntEnum
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 
 class Status(IntEnum):
@@ -18,11 +18,38 @@ class Status(IntEnum):
     CANCELLED = 3
     BUSY = 4
     UNKNOWN = 5
+    INVALID_OUTPUT = 6
+    INVALID_SCHEMA = 7
+    BUDGET_EXCEEDED = 8
+    HOOK_DENIED = 9
+    HOOK_TIMEOUT = 10
+
+
+AgentStatus = Status
 
 
 class Tools(IntEnum):
     NONE = 0
     READ = 1
+
+
+class FrameKind(IntEnum):
+    FINAL = 0
+    UPDATE = 1
+    APPROVAL = 2
+    CALLBACK = 3
+    HOOK = 4
+    ACCEPTED = 5
+    RESULT = 6
+    CLOSED = 7
+
+
+class AgentFrame(NamedTuple):
+    input_id: int
+    kind: int
+    status: int
+    token: bytes
+    data: bytes
 
 
 class _Options(ctypes.Structure):
@@ -46,6 +73,17 @@ class _SessionOptions(ctypes.Structure):
         ("data", ctypes.c_char_p),
         ("resume", ctypes.c_char_p),
         ("tools", ctypes.c_uint32),
+    ]
+
+
+class _Frame(ctypes.Structure):
+    _fields_ = [
+        ("input_id", ctypes.c_uint64),
+        ("kind", ctypes.c_uint32),
+        ("status", ctypes.c_int32),
+        ("token", ctypes.c_uint8 * 32),
+        ("bytes", ctypes.POINTER(ctypes.c_uint8)),
+        ("len", ctypes.c_size_t),
     ]
 
 
@@ -110,6 +148,54 @@ def load() -> ctypes.CDLL:
         lib.uat_v2_close.restype = ctypes.c_int32
         lib.uat_v2_free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.uat_v2_free.restype = None
+        lib.uat_v3_open.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_char_p),
+        ]
+        lib.uat_v3_open.restype = ctypes.c_int32
+        lib.uat_v3_submit.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.uat_v3_submit.restype = ctypes.c_int32
+        lib.uat_v3_next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Frame)]
+        lib.uat_v3_next.restype = ctypes.c_int32
+        lib.uat_v3_next_ex.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_Frame),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.uat_v3_next_ex.restype = ctypes.c_int32
+        lib.uat_v3_command.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.uat_v3_command.restype = ctypes.c_int32
+        lib.uat_v3_shutdown.argtypes = [ctypes.c_void_p]
+        lib.uat_v3_shutdown.restype = ctypes.c_int32
+        lib.uat_v3_decide.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+        ]
+        lib.uat_v3_decide.restype = ctypes.c_int32
+        lib.uat_v3_respond.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_char_p,
+        ]
+        lib.uat_v3_respond.restype = ctypes.c_int32
+        lib.uat_v3_cancel.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.uat_v3_cancel.restype = ctypes.c_int32
+        lib.uat_v3_free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.uat_v3_free.restype = None
+        lib.uat_v3_close.argtypes = [ctypes.c_void_p]
+        lib.uat_v3_close.restype = ctypes.c_int32
         _LIB = lib
         return lib
 
@@ -262,3 +348,130 @@ def session_wait(handle: int, turn_id: int) -> Tuple[int, Optional[bytes]]:
 def session_close(handle: int) -> int:
     lib = load()
     return int(lib.uat_v2_close(ctypes.c_void_p(handle)))
+
+
+def _free_frame(lib: ctypes.CDLL, frame: _Frame) -> None:
+    if frame.bytes:
+        lib.uat_v3_free(ctypes.cast(frame.bytes, ctypes.c_void_p), frame.len)
+
+
+def _decode_frame(
+    lib: ctypes.CDLL, status: int, frame: _Frame
+) -> Tuple[int, Optional[AgentFrame]]:
+    if status != Status.OK:
+        _free_frame(lib, frame)
+        return status, None
+    try:
+        if frame.len and frame.bytes:
+            data = ctypes.string_at(ctypes.cast(frame.bytes, ctypes.c_void_p).value, frame.len)
+        else:
+            data = b""
+        return status, AgentFrame(
+            int(frame.input_id),
+            int(frame.kind),
+            int(frame.status),
+            bytes(frame.token),
+            data,
+        )
+    finally:
+        _free_frame(lib, frame)
+
+
+def _token_array(token: bytes) -> ctypes.Array:
+    if not isinstance(token, (bytes, bytearray)) or len(token) != 32:
+        raise ValueError("token must be 32 bytes")
+    return (ctypes.c_uint8 * 32).from_buffer_copy(bytes(token))
+
+
+def agent_open(options_json: bytes) -> Tuple[int, Optional[int], Optional[bytes]]:
+    lib = load()
+    out = ctypes.c_void_p()
+    session_id = ctypes.c_char_p()
+    status = int(
+        lib.uat_v3_open(ctypes.c_char_p(options_json), ctypes.byref(out), ctypes.byref(session_id))
+    )
+    copied = session_id.value
+    if status != Status.OK or not out.value or copied is None:
+        return status if status != Status.OK else int(Status.FAILED), None, None
+    return status, int(out.value), copied
+
+
+def agent_submit(handle: int, input_json: bytes) -> Tuple[int, int]:
+    lib = load()
+    op_id = ctypes.c_uint64()
+    status = int(
+        lib.uat_v3_submit(
+            ctypes.c_void_p(handle), ctypes.c_char_p(input_json), ctypes.byref(op_id)
+        )
+    )
+    return status, int(op_id.value)
+
+
+def agent_next(handle: int) -> Tuple[int, Optional[AgentFrame]]:
+    lib = load()
+    frame = _Frame()
+    status = int(lib.uat_v3_next(ctypes.c_void_p(handle), ctypes.byref(frame)))
+    return _decode_frame(lib, status, frame)
+
+
+def agent_next_ex(handle: int) -> Tuple[int, Optional[AgentFrame], int]:
+    lib = load()
+    frame = _Frame()
+    op_id = ctypes.c_uint64()
+    status = int(
+        lib.uat_v3_next_ex(
+            ctypes.c_void_p(handle), ctypes.byref(frame), ctypes.byref(op_id)
+        )
+    )
+    decoded_status, decoded = _decode_frame(lib, status, frame)
+    return decoded_status, decoded, int(op_id.value)
+
+
+def agent_command(handle: int, command_json: bytes) -> Tuple[int, int]:
+    lib = load()
+    op_id = ctypes.c_uint64()
+    status = int(
+        lib.uat_v3_command(
+            ctypes.c_void_p(handle), ctypes.c_char_p(command_json), ctypes.byref(op_id)
+        )
+    )
+    return status, int(op_id.value)
+
+
+def agent_shutdown(handle: int) -> int:
+    lib = load()
+    return int(lib.uat_v3_shutdown(ctypes.c_void_p(handle)))
+
+
+def agent_decide(handle: int, op_id: int, token: bytes, allow: bool) -> int:
+    lib = load()
+    return int(
+        lib.uat_v3_decide(
+            ctypes.c_void_p(handle),
+            ctypes.c_uint64(op_id),
+            _token_array(token),
+            ctypes.c_uint32(1 if allow else 0),
+        )
+    )
+
+
+def agent_respond(handle: int, op_id: int, token: bytes, response_json: bytes) -> int:
+    lib = load()
+    return int(
+        lib.uat_v3_respond(
+            ctypes.c_void_p(handle),
+            ctypes.c_uint64(op_id),
+            _token_array(token),
+            ctypes.c_char_p(response_json),
+        )
+    )
+
+
+def agent_cancel(handle: int, op_id: int) -> int:
+    lib = load()
+    return int(lib.uat_v3_cancel(ctypes.c_void_p(handle), ctypes.c_uint64(op_id)))
+
+
+def agent_close(handle: int) -> int:
+    lib = load()
+    return int(lib.uat_v3_close(ctypes.c_void_p(handle)))

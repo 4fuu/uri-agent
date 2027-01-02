@@ -36,7 +36,7 @@ def main() -> None:
     (stage / "uat").mkdir(parents=True)
     for name in ("pyproject.toml", "hatch_build.py", "README.md"):
         shutil.copyfile(source / name, stage / name)
-    for name in ("__init__.py", "_ffi.py"):
+    for name in ("__init__.py", "_ffi.py", "agent.py"):
         shutil.copyfile(source / "uat" / name, stage / "uat" / name)
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copyfile(bundle / name, stage / name)

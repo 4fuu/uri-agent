@@ -1114,3 +1114,52 @@ class Session:
         if pending_interrupt is not None:
             raise pending_interrupt
         return None, cancelled
+
+
+from .agent import (  # noqa: E402
+    AgentSession,
+    AgentStream,
+    AgentSubmission,
+    AgentTurnResult,
+    AgentUpdate,
+    ApprovalEvent,
+    BeforeInputHookEvent,
+    BeforeModelHookEvent,
+    BudgetReport,
+    BudgetUsage,
+    CallbackEvent,
+    CustomTool,
+    CustomToolContext,
+    FinalEvent,
+    HookContext,
+    ToolApprovalRequest,
+    UpdateEvent,
+    custom_tool,
+    image_block,
+    open_agent_session,
+    text_block,
+)
+
+__all__ += [
+    "AgentSession",
+    "AgentStream",
+    "AgentSubmission",
+    "AgentTurnResult",
+    "AgentUpdate",
+    "ApprovalEvent",
+    "BeforeInputHookEvent",
+    "BeforeModelHookEvent",
+    "BudgetReport",
+    "BudgetUsage",
+    "CallbackEvent",
+    "CustomTool",
+    "CustomToolContext",
+    "FinalEvent",
+    "HookContext",
+    "ToolApprovalRequest",
+    "UpdateEvent",
+    "custom_tool",
+    "image_block",
+    "open_agent_session",
+    "text_block",
+]

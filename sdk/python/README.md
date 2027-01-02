@@ -192,6 +192,51 @@ Every scope must exit normally or be explicitly closed. Wait failures, `UNKNOWN`
 
 The wrapper installs no signal handlers and relies on cooperative asyncio cancellation. Ordinary task cancellation, repeated cooperative cancellation during disposal, and a first `Ctrl-C` under `asyncio.run` drain committed disposal and propagate cancellation. For a single raw `KeyboardInterrupt` during scope exit it performs best-effort recheck/retry of uncommitted admission (native cancel is an idempotent latch) and drains committed disposal, with native close failure taking precedence. There is no universal guarantee under repeated raw asynchronous interruptions, forced process termination, interpreter destruction, or closing the event loop without unwinding the scope. An idle owner thread whose loop closes disposes its handle once no `wait` is active; it never performs an implicit close while a native `wait` or byte copy is live.
 
+## Streaming agent v3 (`open_agent_session`)
+
+`await uat.open_agent_session(...)` wraps the streaming `uat_v3_*` ABI: ordered
+text and inline base64 image input, per-call tool approval, host tools
+(`CALLBACK`), per-input structured output (`output_schema`), per-task budgets
+and opt-in lifecycle hooks (`before_input` / `before_model`). One non-daemon
+owner thread reads frames; callbacks run on the asyncio loop that opened the
+session.
+
+- `session.submit(input, ...)` returns an `AgentSubmission` with `.id`,
+  `.cancel()` and awaitable `.wait()`; `session.run(...)` awaits the result;
+  `session.stream(...)` yields `update` / `approval` / `callback` / `final`
+  events. Only one submission is outstanding at a time; a competing `submit`
+  raises `UatBusyError`.
+- `approve=callable` receives `ToolApprovalRequest(input_id, name, arguments)`
+  and only literal `True` permits the call. Omitted or failing approvers deny.
+- `custom_tools=[uat.custom_tool(name=..., description=..., parameters={...})]`
+  with `tools=[...]` registers Python handlers. Handlers receive
+  `(arguments, CustomToolContext)` (or just arguments); return
+  `{"ok": True, "content": "...", "images": [...]}` or
+  `{"ok": False, "message": "..."}`. Raised exceptions become a generic failed
+  tool result; they never leak to the model.
+- Every observer, approver and handler receives an independent deep copy of
+  arguments and results, so mutating an event cannot change what is approved
+  or executed.
+- `output_schema={...}` requests a validated JSON answer: `result.value` holds
+  the parsed value and `result.has_value` is `True`, while `result.text` keeps
+  the original bytes. Omitted/`None` keeps plain text. `invalid_schema` and
+  `invalid_output` are terminal statuses, not call errors; neither retries.
+- `budget={...}` sets per-task `max_model_calls`, `max_tokens`, `max_cost_usd`
+  and `pricing` (`"auto"`, `"unknown"` or explicit rates). Reports arrive as
+  `AgentUpdate(kind="budget", budget=BudgetReport(...))` and on `result.budget`;
+  a stopped turn ends with status `budget_exceeded`. Omitting `budget` on the
+  next submission restores unlimited defaults.
+- `hooks={"before_input": fn, "before_model": fn, "timeout_ms": 30000}` gates
+  input recording and each model request for that open handle only. Only
+  literal `True` allows; denial, timeout or cancel end with `hook_denied`,
+  `hook_timeout` or `cancelled`. Reopening never restores or replays hooks.
+- `await session.close()` is exclusive; scope exit never repeats it and a
+  second close raises `UatInvalidError`. `UNKNOWN` poisons the session: never
+  resubmit automatically.
+
+See `examples/host_tools.py` for ticket lookup, `ask_user`, images and
+structured output.
+
 ## Single-turn `Turn` (v1) unchanged
 
 `Turn` uses the worker's `uat_v1_*` compatibility exports:
