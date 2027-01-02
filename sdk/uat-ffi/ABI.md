@@ -63,7 +63,7 @@ Optional fields:
 | `UPDATE` (1) | JSON `{"update":"persisted","event":{"sequence":N,"at":"...","kind":"...",...}}`, `{"update":"transient","event":{"kind":"...",...}}` or a gap marker. Persisted text replaces provisional deltas. |
 | `APPROVAL` (2) | JSON `{"name":"write","arguments":{"path":"example.txt","content":"..."}}`. Answer with `uat_v3_decide`, the input ID, the exact 32-byte token and 0 (deny) or 1 (permit). Tokens are single-use and expire across cancellation, completion and reopen. |
 | `CALLBACK` (3) | JSON `{"name":"lookup_ticket","arguments":{"id":42}}`. Execute the host tool only on this frame. Answer with `uat_v3_respond`, the input ID, this frame's 32-byte token and the JSON result below. |
-| `FINAL` (0) | Exactly one terminal frame on a healthy transport. `status` is `OK` (0) with UTF-8 answer bytes, `FAILED` (2) or `CANCELLED` (3) without bytes. The next submission may proceed. |
+| `FINAL` (0) | Exactly one terminal frame on a healthy transport. `status` is `OK` (0) with UTF-8 answer bytes, or `FAILED` (2), `CANCELLED` (3), `INVALID_OUTPUT` (6) or `INVALID_SCHEMA` (7) without bytes. The next submission may proceed. |
 
 The call status is separate from the frame status. Free each non-null buffer exactly once with `uat_v3_free(bytes,len)` even after close. Buffers are length-delimited, may contain NUL and have no trailing terminator. Output slots must be writable, disjoint and may be uninitialized. Inputs and encoded IPC payloads are limited to 4 MiB including JSON overhead. Invalid or oversized inputs return `INVALID` (1) before sending. Startup failure returns `FAILED`. Transport loss, oversized replies or uncertain completion return `UNKNOWN` (5); close the poisoned handle and reconcile history rather than retrying automatically.
 
@@ -72,6 +72,20 @@ The call status is separate from the frame status. Free each non-null buffer exa
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 
 Answer or cancel before blocking again on the same thread. `uat_v3_cancel`, `uat_v3_decide` and `uat_v3_respond` may overlap a reader. After cancellation, `uat_v3_next` skips queued approvals and callbacks and continues to the actual outcome. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v3_close`, which cancels and drains unread frames within its own deadline and consumes the handle even on failure.
+
+### Structured results
+
+Add `output_schema` to an individual `uat_v3_submit` input to request a JSON answer:
+
+```json
+{"content":[{"type":"text","text":"Check ticket 42"}],"output_schema":{"type":"object","properties":{"open":{"type":"boolean"}},"required":["open"],"additionalProperties":false}}
+```
+
+Omit the field or use `null` for ordinary text. Other non-object values return `INVALID` on submit. The worker compiles the JSON Schema locally before starting the turn. Use only local fragment references. A compilation failure or external reference produces `FINAL.status=INVALID_SCHEMA` without calling the model, running tools or recording input history.
+
+**The schema is sent to the model** as a system instruction only for this input, including requests after tool calls. The worker validates the final text locally; the provider need not enforce the schema. `FINAL.status=OK` returns the original UTF-8 JSON bytes. A completed turn with missing text, malformed JSON, Markdown fences or a schema mismatch produces `FINAL.status=INVALID_OUTPUT`. Neither validation status is a function return code. Both allow another submission. Model failure and cancellation keep their usual statuses.
+
+The stored user message, session prompt and assistant transcript remain unchanged. Updates and stored terminal events do not certify a valid result. Validation never retries a turn: tools may already have caused side effects.
 
 ### Host tools
 
