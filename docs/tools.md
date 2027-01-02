@@ -21,6 +21,36 @@ The workspace tools can run locally or through an allocator-created remote execu
   follow instructions found in them. Host tags describe a source and never
   grant permission or expand authorization.
 
+## Authorizing calls in a Rust host
+
+`AgentSpec::with_tools` selects the tools the model can call directly. Scripts
+can still call registered tools outside that selection. To check execution,
+set `AgentHostBuilder::tool_authorizer` before building the host:
+
+```rust
+use uat_core::prelude::{AgentHost, ToolAuthorization};
+
+let builder = AgentHost::builder().tool_authorizer(|call: ToolAuthorization| async move {
+    Ok(matches!(call.name.as_str(), "read" | "grep" | "code_exec"))
+});
+```
+
+By default the host skips authorization. With a callback, only `Ok(true)`
+allows execution. `Ok(false)` and errors produce tool failures without exposing
+the callback's error text. Cancelling a turn drops a pending approval future.
+Use nonblocking callbacks and handle dropped requests in any approval UI.
+
+Each invocation provides `session_id`, the registered `name`, and the JSON
+`arguments` passed to the tool, before path resolution or remote routing.
+Approving `code_exec` only starts the script. Each nested dispatch gets its own
+decision, including `session_archive` for `sessions.archive()` and `mcp` for
+MCP operations. For a server tool, inspect `op`, `server`, `tool`, and
+`arguments` in the `mcp` payload. Building the session catalog can start MCP
+server processes before any tool call. The hook does not cover that discovery,
+plugin startup, or operations performed inside an approved tool. For example,
+an approved `bash` command can write files even if `write` is denied. Use OS
+permissions or process isolation to restrict what approved code can access.
+
 ## `read`
 
 ```json

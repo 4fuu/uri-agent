@@ -128,14 +128,26 @@ async fn executor_roundtrip_reads_the_allocated_cwd() {
         "session-1",
         control.clone(),
     );
-    write
-        .execute(&json!({"path": "downloads/blob.bin", "data": "AAEC"}))
+    hidden.replace(write).unwrap();
+    hidden.authorization = Some((
+        "session-1".into(),
+        Arc::new(|call| Box::pin(async move { Ok(call.arguments["data"] == "AAEC") })),
+    ));
+    let path = "downloads/blob.bin";
+    let denied = hidden
+        .dispatch_internal("write_binary", &json!({"path": path, "data": "AQID"}))
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("authorization denied"));
+    assert!(!temp.path().join(path).exists());
+    assert!(!workspace_root.join(path).exists());
+    hidden
+        .dispatch_internal("write_binary", &json!({"path": path, "data": "AAEC"}))
         .await
         .unwrap();
+    assert!(!temp.path().join(path).exists());
     assert_eq!(
-        tokio::fs::read(workspace_root.join("downloads/blob.bin"))
-            .await
-            .unwrap(),
+        tokio::fs::read(workspace_root.join(path)).await.unwrap(),
         vec![0, 1, 2]
     );
 

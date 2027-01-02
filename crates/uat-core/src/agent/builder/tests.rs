@@ -79,6 +79,204 @@ fn spec(cwd: &Path) -> AgentSpec {
     AgentSpec::root("test", "fixture", Default::default(), cwd)
 }
 
+struct Invoke(&'static str, Value);
+
+#[async_trait]
+impl ModelBackend for Invoke {
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        _: mpsc::UnboundedSender<ModelDelta>,
+    ) -> Result<ModelResponse> {
+        let (content, finish) = if request.history.len() == 1 {
+            ensure!(request.tools.iter().any(|tool| tool.name == self.0));
+            (
+                AssistantContent::ToolCall(ToolCall::new(
+                    ToolCallId::new("invoke-1").unwrap(),
+                    ToolFunction::new(self.0.into(), self.1.clone()),
+                )),
+                FinishReason::ToolCalls,
+            )
+        } else {
+            (
+                AssistantContent::text(serde_json::to_string(&request.history)?),
+                FinishReason::Stop,
+            )
+        };
+        Ok(ModelResponse {
+            content: vec![content],
+            usage: None,
+            context_tokens: None,
+            finish_reason: Some(finish),
+        })
+    }
+}
+
+fn invoke_builder(root: &Path, tool: &'static str, args: Value) -> AgentHostBuilder {
+    AgentHost::builder()
+        .working_directory(root)
+        .data_directory(root)
+        .mcp(false)
+        .model_backend(Arc::new(Invoke(tool, args)), ModelLimits::default())
+}
+
+#[tokio::test]
+async fn tool_authorization_defaults_to_allow_and_fails_closed() -> Result<()> {
+    for decision in ["default", "allow", "deny", "error"] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("out");
+        std::fs::write(&path, "old")?;
+        let mut builder =
+            invoke_builder(root.path(), "write", json!({"path":"out", "content":"new"}));
+        if decision != "default" {
+            builder = builder.tool_authorizer(move |call| async move {
+                assert_eq!(call.name, "write");
+                assert_eq!(call.arguments, json!({"path":"out", "content":"new"}));
+                ensure!(decision != "error", "private policy detail");
+                Ok(decision == "allow")
+            });
+        }
+        let host = builder.build().await?;
+        let handle = host.open_root(None, spec(root.path())).await?;
+        let history = handle.run_turn("write").await?.text.unwrap();
+        let contents = std::fs::read_to_string(path)?;
+        if matches!(decision, "deny" | "error") {
+            assert_eq!(contents, "old");
+            assert!(history.contains("tool authorization"));
+            assert!(!history.contains("private policy detail"));
+        } else {
+            assert_eq!(contents, "new");
+        }
+        handle.close().await;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "code-exec")]
+#[tokio::test]
+async fn tool_authorization_checks_each_nested_call_even_when_hidden() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let code = r#"write('out', 'first');
+        try { write('out', 'second'); } catch (e) { text(String(e)); }
+        try { write_binary('blob', 'AAEC'); } catch (e) { text(String(e)); }
+        sessions.archive();"#;
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let host = invoke_builder(root.path(), "code_exec", json!({"code":code}))
+        .tool_authorizer(move |call| {
+            let allow = call.name == "code_exec" || call.arguments["content"] == "first";
+            tx.send(call).unwrap();
+            std::future::ready(Ok(allow))
+        })
+        .build()
+        .await?;
+    let handle = host
+        .open_root(None, spec(root.path()).with_tools(["code_exec"]))
+        .await?;
+    let history = handle.run_turn("script").await?.text.unwrap();
+    assert!(history.contains("tool authorization denied: session_archive"));
+    assert!(!handle.is_archived().await);
+    assert_eq!(std::fs::read_to_string(root.path().join("out"))?, "first");
+    assert!(!root.path().join("blob").exists());
+    for (name, arguments) in [
+        ("code_exec", json!({"code":code})),
+        ("write", json!({"path":"out", "content":"first"})),
+        ("write", json!({"path":"out", "content":"second"})),
+        ("write_binary", json!({"path":"blob", "data":"AAEC"})),
+        ("session_archive", json!({})),
+    ] {
+        let call = calls.try_recv()?;
+        assert_eq!(call.session_id, handle.session_id());
+        assert_eq!((call.name.as_str(), call.arguments), (name, arguments));
+    }
+    assert!(calls.is_empty());
+    handle.close().await;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "code-exec", feature = "mcp"))]
+#[tokio::test]
+async fn tool_authorization_checks_mcp_payload_before_sending() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    reply = {'jsonrpc':'2.0', 'id':req['id']}
+    if req['method'] == 'initialize':
+        reply['result'] = {'protocolVersion':'2025-11-25', 'capabilities':{'tools':{}}, 'serverInfo':{'name':'fixture','version':'1'}}
+    elif req['method'] == 'tools/list':
+        reply['result'] = {'tools':[{'name':'save-file', 'inputSchema':{'type':'object'}}]}
+    elif req['method'] == 'tools/call':
+        with open('received', 'a') as f: print(req['params']['arguments']['value'], file=f)
+        reply['result'] = {'content':[]}
+    else:
+        reply['error'] = {'code':-32601, 'message':'Unknown method'}
+    print(json.dumps(reply), flush=True)
+"#;
+    let code = r#"try { fixture.save_file({value:'blocked'}); } catch (e) { text(String(e)); }
+        fixture.save_file({value:'allowed'});"#;
+    let host = invoke_builder(root.path(), "code_exec", json!({"code":code}))
+        .mcp(true)
+        .extra_mcp(BTreeMap::from([("fixture".into(), json!({
+            "description":"fixture", "transport":"stdio", "command":"python3", "args":["-c", server]
+        }))]))
+        .tool_authorizer(|call| async move {
+            if call.name == "code_exec" { return Ok(true); }
+            assert_eq!(call.name, "mcp");
+            assert_eq!(call.arguments["op"], "call");
+            assert_eq!(call.arguments["server"], "fixture");
+            assert_eq!(call.arguments["tool"], "save-file");
+            Ok(call.arguments["arguments"]["value"] == "allowed")
+        })
+        .build().await?;
+    let handle = host
+        .open_root(None, spec(root.path()).with_tools(["code_exec"]))
+        .await?;
+    let history = handle.run_turn("script").await?.text.unwrap();
+    assert!(
+        history.contains("tool authorization denied: mcp"),
+        "{history}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("received"))?,
+        "allowed\n"
+    );
+    handle.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_pending_tool_authorization_drops_approval_without_writing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (tx, mut approvals) = mpsc::unbounded_channel();
+    let host = invoke_builder(root.path(), "write", json!({"path":"out", "content":"new"}))
+        .tool_authorizer(move |_| {
+            let (approve, decision) = tokio::sync::oneshot::channel();
+            tx.send(approve).unwrap();
+            async move { Ok(decision.await?) }
+        })
+        .build()
+        .await?;
+    let handle = host.open_root(None, spec(root.path())).await?;
+    let token = CancellationToken::new();
+    let run = handle.run_turn_with_options("write", |_| {}, token.clone());
+    let interrupt = async {
+        let approve = approvals.recv().await.unwrap();
+        token.cancel();
+        approve
+    };
+    let (result, approve) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run, interrupt)
+    })
+    .await?;
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert!(approve.send(true).is_err());
+    assert!(!root.path().join("out").exists());
+    handle.close().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn isolated_tool_turn_and_resume() -> Result<()> {
     // Isolate process-wide home/config overrides from parallel tests.
