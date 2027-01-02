@@ -121,7 +121,6 @@ pub(crate) struct TaskLedgerUpsert {
     pub(crate) only_non_terminal: bool,
 }
 
-#[allow(dead_code)]
 impl TaskLedgerUpsert {
     pub(crate) fn insert(input_id: i64, kind: SubmitKind, state: &str) -> Self {
         Self {
@@ -1261,6 +1260,102 @@ impl Session {
         Ok(pending_id)
     }
 
+    pub(crate) async fn add_pending_task_input(
+        &self,
+        kind: SubmitKind,
+        text: &str,
+        content: &[UserContent],
+        visible: bool,
+        mut task_row: TaskLedgerUpsert,
+    ) -> Result<i64> {
+        let session_id = self.id.clone();
+        let text = text.to_string();
+        let content = serde_json::to_string(content).context("cannot serialize pending input")?;
+        let created_at = Utc::now().to_rfc3339();
+        let mut state = self.state.lock().await;
+        if state.persisted {
+            return self
+                .connection
+                .call(move |db| {
+                    with_immediate_transaction(db, |transaction| {
+                        insert_pending_input_row(
+                            &transaction,
+                            &session_id,
+                            kind,
+                            &text,
+                            &content,
+                            visible,
+                            &created_at,
+                        )?;
+                        let pending_id = transaction.last_insert_rowid();
+                        task_row.input_id = pending_id;
+                        insert_task_record_row(
+                            &transaction,
+                            &session_id,
+                            &task_row,
+                            None,
+                            None,
+                            &created_at,
+                        )?;
+                        transaction.commit()?;
+                        Ok::<_, tokio_rusqlite::rusqlite::Error>(pending_id)
+                    })
+                })
+                .await
+                .context("cannot persist pending task input");
+        }
+        if state.context.is_none() {
+            bail!("cannot persist a session before its startup context is ready");
+        }
+        let project = self.project.clone();
+        let spec = state.spec.clone();
+        let head_sequence = state.head_sequence.map_or(-1, |sequence| sequence as i64);
+        let stored_events = stored_event_rows(&state.events)?;
+        let private_records = serialized_private_records(&state.private_records)?;
+        let pending_id = self
+            .connection
+            .call(move |db| {
+                with_immediate_transaction(db, |transaction| {
+                    insert_prepared_session(
+                        &transaction,
+                        &session_id,
+                        &created_at,
+                        &project,
+                        &spec,
+                        head_sequence,
+                        &stored_events,
+                        &private_records,
+                        true,
+                    )?;
+                    insert_pending_input_row(
+                        &transaction,
+                        &session_id,
+                        kind,
+                        &text,
+                        &content,
+                        visible,
+                        &created_at,
+                    )?;
+                    let pending_id = transaction.last_insert_rowid();
+                    task_row.input_id = pending_id;
+                    insert_task_record_row(
+                        &transaction,
+                        &session_id,
+                        &task_row,
+                        None,
+                        None,
+                        &created_at,
+                    )?;
+                    transaction.commit()?;
+                    Ok::<_, tokio_rusqlite::rusqlite::Error>(pending_id)
+                })
+            })
+            .await
+            .context("cannot persist pending task input")?;
+        state.persisted = true;
+        Ok(pending_id)
+    }
+
     pub(crate) async fn pending_inputs(&self) -> Result<Vec<PendingInput>> {
         if !self.is_persisted().await {
             return Ok(Vec::new());
@@ -1961,7 +2056,6 @@ impl Session {
             .await
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn append_batch_with_tasks(
         &self,
         kinds: Vec<EventKind>,
@@ -2150,33 +2244,14 @@ impl Session {
                         )?;
                     }
                     for (update, start, end) in resolved_updates {
-                        let kind = match update.kind {
-                            SubmitKind::Prompt => "prompt",
-                            SubmitKind::Steer => "steer",
-                        };
                         if update.insert {
-                            execute_one(
+                            insert_task_record_row(
                                 &transaction,
-                                "INSERT INTO task_records
-                                 (session_id, input_id, kind, state, absorbed_by, budget_json,
-                                  result_text, reason, cause, output_schema_json,
-                                  start_sequence, end_sequence, updated_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                                params![
-                                    id,
-                                    update.input_id,
-                                    kind,
-                                    update.state,
-                                    update.absorbed_by,
-                                    update.budget_json,
-                                    update.result_text,
-                                    update.reason,
-                                    update.cause,
-                                    update.output_schema_json,
-                                    start,
-                                    end,
-                                    at_text
-                                ],
+                                &id,
+                                &update,
+                                start,
+                                end,
+                                &at_text,
                             )?;
                         } else {
                             let sql = if update.only_non_terminal {
@@ -2793,6 +2868,43 @@ fn insert_prepared_session(
         transaction.execute("DELETE FROM pending_drafts WHERE cwd = ?1", [project])?;
     }
     Ok(())
+}
+
+fn insert_task_record_row(
+    db: &SqliteConnection,
+    session_id: &str,
+    update: &TaskLedgerUpsert,
+    start: Option<i64>,
+    end: Option<i64>,
+    at_text: &str,
+) -> tokio_rusqlite::rusqlite::Result<()> {
+    let kind = match update.kind {
+        SubmitKind::Prompt => "prompt",
+        SubmitKind::Steer => "steer",
+    };
+    execute_one(
+        db,
+        "INSERT INTO task_records
+         (session_id, input_id, kind, state, absorbed_by, budget_json,
+          result_text, reason, cause, output_schema_json,
+          start_sequence, end_sequence, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            session_id,
+            update.input_id,
+            kind,
+            update.state,
+            update.absorbed_by,
+            update.budget_json,
+            update.result_text,
+            update.reason,
+            update.cause,
+            update.output_schema_json,
+            start,
+            end,
+            at_text
+        ],
+    )
 }
 
 fn insert_pending_input_row(

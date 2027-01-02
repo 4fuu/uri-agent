@@ -45,6 +45,14 @@ enum TaskOpenPolicy {
     Reconcile,
 }
 
+async fn has_task_session_marker(session: &Session) -> bool {
+    session
+        .private_record(crate::runtime::tasks::TASK_SESSION_MARKER)
+        .await
+        .as_ref()
+        == Some(&crate::runtime::tasks::task_session_marker_value())
+}
+
 async fn is_clean_session_tail(session: &Session) -> Result<bool> {
     let tail = session.tail_events(1).await?;
     Ok(match tail.last() {
@@ -512,7 +520,10 @@ impl AgentHost {
     ) -> Result<AgentHandle> {
         validate_spec(&spec)?;
         anyhow::ensure!(
-            requested != Some("latest") && !owner.trim().is_empty() && owner.trim() != CLEAN_CANCEL,
+            requested != Some("latest")
+                && !owner.trim().is_empty()
+                && owner.trim() != CLEAN_CANCEL
+                && owner.trim() != crate::runtime::tasks::TASK_SESSION_MARKER,
             "invalid session binding"
         );
         anyhow::ensure!(
@@ -581,7 +592,10 @@ impl AgentHost {
     ) -> Result<()> {
         validate_spec(spec)?;
         anyhow::ensure!(
-            requested != Some("latest") && !owner.trim().is_empty() && owner.trim() != CLEAN_CANCEL,
+            requested != Some("latest")
+                && !owner.trim().is_empty()
+                && owner.trim() != CLEAN_CANCEL
+                && owner.trim() != crate::runtime::tasks::TASK_SESSION_MARKER,
             "invalid session binding"
         );
         anyhow::ensure!(
@@ -639,10 +653,7 @@ impl AgentHost {
                     TaskOpenPolicy::Clean => {
                         anyhow::ensure!(
                             common_valid
-                                && session
-                                    .private_record(crate::runtime::tasks::TASK_SESSION_MARKER)
-                                    .await
-                                    .is_some()
+                                && has_task_session_marker(&session).await
                                 && session.pending_inputs().await?.is_empty()
                                 && clean
                                 && !session.has_unfinished_task_records().await?,
@@ -651,11 +662,7 @@ impl AgentHost {
                     }
                     TaskOpenPolicy::Reconcile => {
                         anyhow::ensure!(
-                            common_valid
-                                && session
-                                    .private_record(crate::runtime::tasks::TASK_SESSION_MARKER)
-                                    .await
-                                    .is_some(),
+                            common_valid && has_task_session_marker(&session).await,
                             "session unavailable or incompatible"
                         );
                     }
@@ -670,21 +677,21 @@ impl AgentHost {
                     session
                         .stage_private_record(
                             crate::runtime::tasks::TASK_SESSION_MARKER,
-                            serde_json::json!({"version": 1}),
+                            crate::runtime::tasks::task_session_marker_value(),
                         )
                         .await?;
                 }
             }
         }
-        let session_is_task = session
-            .private_record(crate::runtime::tasks::TASK_SESSION_MARKER)
-            .await
-            .is_some();
+        let session_is_task = has_task_session_marker(&session).await;
         let resume_pending = resume_pending
             && !session_is_task
             && !session.is_archived().await
             && !session.pending_inputs().await?.is_empty();
         let services = self.build_services(session.clone(), &options).await?;
+        services
+            .runtime
+            .set_task_authorized(!matches!(task_policy, TaskOpenPolicy::None));
         if session_is_task {
             services.runtime.set_task_session(true);
             let reconcile_required = matches!(task_policy, TaskOpenPolicy::Reconcile)
