@@ -48,12 +48,22 @@ pub struct SessionOptions {
 }
 
 #[derive(Default)]
+struct Operation {
+    input_id: u64,
+    cancelled: bool,
+    pending: Option<(u64, RequestKind, [u8; 32])>,
+}
+
+#[derive(Default)]
 struct State {
     id: u64,
     active: bool,
     waiting: bool,
     broken: bool,
-    pending: Option<(u64, RequestKind, [u8; 32])>,
+    operations: std::collections::HashMap<u64, Operation>,
+    commands: std::collections::HashMap<u64, Option<Id>>,
+    closing: bool,
+    closed: bool,
 }
 
 pub struct Turn {
@@ -64,6 +74,8 @@ pub struct Turn {
     cancelled: AtomicBool,
     answer: OnceLock<String>,
     v3: bool,
+    queue: bool,
+    reconcile_only: bool,
     image_input: bool,
     cancel_deadline: Mutex<Option<Instant>>,
 }
@@ -132,9 +144,9 @@ impl Turn {
     }
 
     fn start(request: Open, bytes: Vec<u8>) -> io::Result<Self> {
-        let (v3, image_input, resume) = match request {
-            Open::Legacy(req) => (false, false, req.resume),
-            Open::Agent { v3 } => (true, v3.image_input, v3.resume),
+        let (v3, image_input, resume, queue, reconcile_only) = match request {
+            Open::Legacy(req) => (false, false, req.resume, false, false),
+            Open::Agent { v3 } => (true, v3.image_input, v3.resume, v3.queue, v3.reconcile_only),
         };
         let (child, socket) = transport::spawn(v3)?;
         let mut turn = Turn {
@@ -145,6 +157,8 @@ impl Turn {
             cancelled: AtomicBool::new(false),
             answer: OnceLock::new(),
             v3,
+            queue,
+            reconcile_only,
             image_input,
             cancel_deadline: Mutex::default(),
         };
@@ -181,12 +195,42 @@ impl Turn {
         if state.broken {
             return Err(UNKNOWN);
         }
-        if state.active {
+        if state.closing {
+            return Err(INVALID);
+        }
+        if state.active && !self.queue {
             return Err(BUSY);
         }
         let id = state.id.checked_add(1).ok_or(FAILED)?;
-        let bytes = encode(&command(id)).map_err(|_| INVALID)?;
-        if self.v3 {
+        let command = command(id);
+        let bytes = encode(&command).map_err(|_| INVALID)?;
+        if let Control::Command { command, .. } = command {
+            let mut target = None;
+            if let Command::Cancel { op_id, input_id } = command {
+                target = input_id;
+                let op = match op_id {
+                    Some(Id(key)) => Some(state.operations.get_mut(&key).ok_or(INVALID)?),
+                    None => state
+                        .operations
+                        .values_mut()
+                        .find(|op| input_id.is_some_and(|i| op.input_id == i.0)),
+                };
+                if let Some(op) = op {
+                    op.cancelled = true;
+                    op.pending = None;
+                }
+            }
+            state.commands.insert(id, target);
+        } else if self.v3 {
+            state.operations.insert(
+                id,
+                Operation {
+                    input_id: if self.queue { 0 } else { id },
+                    ..Default::default()
+                },
+            );
+        }
+        if self.v3 && !self.queue {
             *self.cancel_deadline.lock().map_err(|_| FAILED)? = None;
         }
         self.cancelled.store(false, Ordering::Release);
@@ -196,13 +240,13 @@ impl Turn {
             return Err(UNKNOWN);
         }
         state.id = id;
-        state.active = true;
+        state.active = !self.queue;
         Ok(id)
     }
 
     fn cancel(&self, id: u64) -> Result<(), i32> {
         let state = self.state.lock().map_err(|_| FAILED)?;
-        if state.id != id || !state.active {
+        if self.queue || state.id != id || !state.active {
             return Err(INVALID);
         }
         if !self.cancelled.swap(true, Ordering::AcqRel) {
@@ -274,22 +318,28 @@ impl Turn {
         if state.broken {
             return Err(UNKNOWN);
         }
-        self.socket
-            .send(encode(&Control::Close).map_err(|_| FAILED)?, deadline)
-            .map_err(|_| UNKNOWN)?;
+        if !state.closing {
+            self.socket
+                .send(encode(&Control::Close).map_err(|_| FAILED)?, deadline)
+                .map_err(|_| UNKNOWN)?;
+        }
         let outcome = if state.active {
             self.receive(state.id, Some(deadline)).map(|_| ())
         } else {
             Ok(())
         };
-        if !matches!(
-            decode(Reader {
+        if !state.closed {
+            let mut reader = Reader {
                 session: self,
-                deadline: Some(deadline)
-            }),
-            Ok(Reply::Closed)
-        ) {
-            return Err(UNKNOWN);
+                deadline: Some(deadline),
+            };
+            loop {
+                match decode(&mut reader) {
+                    Ok(Reply::Closed) => break,
+                    Ok(_) if self.queue => continue,
+                    _ => return Err(UNKNOWN),
+                }
+            }
         }
         let child = self
             .child

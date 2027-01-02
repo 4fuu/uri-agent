@@ -4,6 +4,7 @@ use uat_core::types::{AgentPrompt, PromptContent, SystemPromptSelection};
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    mode: Option<uat_core::types::SubmitKind>,
     content: Vec<PromptContent>,
     output_schema: Option<serde_json::Map<String, serde_json::Value>>,
     budget: Option<serde_json::Map<String, serde_json::Value>>,
@@ -58,6 +59,7 @@ pub unsafe extern "C" fn uat_v3_open(
         .any(|s| s.trim().is_empty() || s.contains('\0'))
             || !Path::new(&opts.cwd).is_absolute()
             || !Path::new(&opts.data).is_absolute()
+            || opts.reconcile_only && (!opts.queue || opts.resume.is_none())
             || opts.context_window == Some(0)
             || opts.max_output_tokens == Some(0)
             || opts.api.as_deref().is_some_and(|api| {
@@ -104,6 +106,9 @@ pub unsafe extern "C" fn uat_v3_submit(
         id.write(0);
         let session = session.as_ref().filter(|s| s.v3).ok_or(INVALID)?;
         let input: Input = serde_json::from_str(&text(input)?).map_err(|_| INVALID)?;
+        if session.reconcile_only || (!session.queue && input.mode.is_some()) {
+            return Err(INVALID);
+        }
         let budget = input
             .budget
             .map(|fields| serde_json::from_value::<Budget>(fields.into()))
@@ -125,6 +130,7 @@ pub unsafe extern "C" fn uat_v3_submit(
         id.write(session.submit(|id| {
             Control::Input {
                 id,
+                mode: input.mode,
                 content: prompt.content,
                 budget,
                 output_schema: input
@@ -140,6 +146,87 @@ pub unsafe extern "C" fn uat_v3_submit(
 /// Requires a live session and disjoint writable frame. Never overlap close.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i32 {
+    unsafe { next(session, out, ptr::null_mut()) }
+}
+
+/// # Safety
+/// Requires a live queue handle and two disjoint writable outputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_next_ex(
+    session: *const Turn,
+    out: *mut Frame,
+    op_id: *mut u64,
+) -> i32 {
+    if op_id.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        op_id.write(0);
+        next(session, out, op_id)
+    }
+}
+
+/// # Safety
+/// Requires a live queue handle, UTF-8 JSON and disjoint writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_command(
+    session: *const Turn,
+    json: *const c_char,
+    op_id: *mut u64,
+) -> i32 {
+    boundary(|| unsafe {
+        if op_id.is_null() {
+            return Err(INVALID);
+        }
+        op_id.write(0);
+        let session = session.as_ref().filter(|s| s.queue).ok_or(INVALID)?;
+        let command: Command = serde_json::from_str(&text(json)?).map_err(|_| INVALID)?;
+        match &command {
+            Command::List {
+                limit: Some(limit), ..
+            } if !(1..=100).contains(limit) => return Err(INVALID),
+            Command::Cancel { op_id, input_id }
+                if session.reconcile_only || op_id.is_some() == input_id.is_some() =>
+            {
+                return Err(INVALID);
+            }
+            Command::Reconcile {} if !session.reconcile_only => return Err(INVALID),
+            _ => {}
+        }
+        op_id.write(session.submit(|id| Control::Command { id, command })?);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Requires a live queue handle. Never overlap close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uat_v3_shutdown(session: *const Turn) -> i32 {
+    boundary(|| unsafe {
+        let session = session.as_ref().filter(|s| s.queue).ok_or(INVALID)?;
+        let mut state = session.state.lock().map_err(|_| FAILED)?;
+        if state.broken {
+            return Err(UNKNOWN);
+        }
+        if !state.closing {
+            state.closing = true;
+            let deadline = Instant::now() + GRACE;
+            *session.cancel_deadline.lock().map_err(|_| FAILED)? = Some(deadline);
+            if session
+                .socket
+                .send(encode(&Control::Close).map_err(|_| FAILED)?, deadline)
+                .is_err()
+            {
+                state.broken = true;
+                session.terminate();
+                return Err(UNKNOWN);
+            }
+        }
+        Ok(())
+    })
+}
+
+unsafe fn next(session: *const Turn, out: *mut Frame, op_id: *mut u64) -> i32 {
     boundary(|| unsafe {
         if out.is_null() {
             return Err(INVALID);
@@ -153,17 +240,21 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
             len: 0,
         });
         let session = session.as_ref().ok_or(INVALID)?;
-        let id = {
+        {
             let mut state = session.state.lock().map_err(|_| FAILED)?;
             if state.broken {
                 return Err(UNKNOWN);
             }
-            if !session.v3 || !state.active || state.waiting {
+            if !session.v3
+                || session.queue == op_id.is_null()
+                || (!session.queue && !state.active)
+                || state.waiting
+                || state.closed
+            {
                 return Err(INVALID);
             }
             state.waiting = true;
-            state.id
-        };
+        }
         let mut reader = Reader {
             session,
             deadline: None,
@@ -171,39 +262,106 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
         let (reply, mut state) = loop {
             let reply = decode(&mut reader);
             let state = session.state.lock().map_err(|_| FAILED)?;
-            if session.cancelled.load(Ordering::Acquire)
-                && matches!(reply, Ok(Reply::Request { id: target, .. }) if target == id)
+            if let Ok(Reply::Request { id, .. }) = &reply
+                && (state.closing
+                    || session.cancelled.load(Ordering::Acquire)
+                    || state.operations.get(id).is_some_and(|op| op.cancelled))
             {
                 continue;
             }
             break (reply, state);
         };
         state.waiting = false;
-        (*out).input_id = id;
+        let id = match &reply {
+            Ok(
+                Reply::Accepted { id, .. }
+                | Reply::Request { id, .. }
+                | Reply::Update { id, .. }
+                | Reply::Settled { id, .. }
+                | Reply::Task { id, .. }
+                | Reply::Result { id, .. },
+            ) => *id,
+            _ => 0,
+        };
+        if session.queue {
+            op_id.write(id);
+        }
+        (*out).input_id = state.operations.get(&id).map_or(0, |op| op.input_id);
         let value = match reply {
-            Ok(Reply::Update { id: target, json }) if target == id => {
+            Ok(Reply::Closed)
+                if state.closing && state.operations.is_empty() && state.commands.is_empty() =>
+            {
+                state.closed = true;
+                (*out).kind = 7;
+                return Ok(());
+            }
+            Ok(Reply::Accepted { input_id, kind, .. })
+                if session.queue
+                    && input_id != 0
+                    && state
+                        .operations
+                        .get(&id)
+                        .is_some_and(|op| op.input_id == 0 && op.pending.is_none()) =>
+            {
+                let cancelled = state
+                    .commands
+                    .values()
+                    .any(|target| target.is_some_and(|i| i.0 == input_id));
+                let op = state.operations.get_mut(&id).unwrap();
+                op.input_id = input_id;
+                op.cancelled |= cancelled;
+                (*out).input_id = input_id;
+                (*out).kind = 5;
+                serde_json::json!({"input_id":Id(input_id),"kind":kind}).to_string()
+            }
+            Ok(Reply::Result { result, .. })
+                if session.queue && state.commands.remove(&id).is_some() =>
+            {
+                (*out).kind = 6;
+                match result {
+                    Ok(json) => json,
+                    Err(status) => {
+                        (*out).status = status;
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(Reply::Task { status, json, .. })
+                if session.queue && state.operations.remove(&id).is_some() =>
+            {
+                (*out).status = status;
+                let Some(json) = json else { return Ok(()) };
+                json
+            }
+            Ok(Reply::Update { json, .. })
+                if (*out).input_id != 0 || (session.queue && id == 0) =>
+            {
                 (*out).kind = 1;
                 json
             }
             Ok(Reply::Request {
-                id: target,
                 request,
                 kind,
                 json,
-            }) if target == id && state.pending.is_none() => {
+                ..
+            }) if state.operations.get(&id).is_some_and(|op| {
+                op.pending.is_none() && (op.input_id != 0 || kind == RequestKind::Hook)
+            }) =>
+            {
                 let mut token = [0; 32];
                 if getrandom::fill(&mut token).is_err() {
                     state.broken = true;
                     session.terminate();
                     return Err(UNKNOWN);
                 }
-                state.pending = Some((request, kind, token));
+                state.operations.get_mut(&id).unwrap().pending = Some((request, kind, token));
                 (*out).kind = kind as u32;
                 (*out).token = token;
                 json
             }
-            Ok(Reply::Settled { id: target, result })
-                if target == id
+            Ok(Reply::Settled { result, .. })
+                if !session.queue
+                    && id == state.id
                     && matches!(
                         result,
                         Ok(_)
@@ -217,7 +375,7 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
                     ) =>
             {
                 state.active = false;
-                state.pending = None;
+                state.operations.remove(&id);
                 match result {
                     Ok(text) => text,
                     Err(status) => {
@@ -229,7 +387,7 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
             _ => {
                 state.broken = true;
                 state.active = false;
-                state.pending = None;
+                state.operations.clear();
                 session.terminate();
                 return Err(UNKNOWN);
             }
@@ -328,9 +486,16 @@ pub unsafe extern "C" fn uat_v3_respond(
 
 fn answer(session: &Turn, id: u64, token: &[u8; 32], answer: Answer) -> Result<(), i32> {
     let mut state = session.state.lock().map_err(|_| FAILED)?;
-    let (request, kind, expected) = state.pending.ok_or(INVALID)?;
-    if state.id != id
-        || token != &expected
+    if state.closing || state.broken {
+        return Err(INVALID);
+    }
+    let op = state
+        .operations
+        .get_mut(&id)
+        .filter(|op| !op.cancelled)
+        .ok_or(INVALID)?;
+    let (request, kind, expected) = op.pending.ok_or(INVALID)?;
+    if token != &expected
         || session.cancelled.load(Ordering::Acquire)
         || matches!(kind, RequestKind::Approval | RequestKind::Hook)
             != matches!(answer, Answer::Decision(_))
@@ -343,7 +508,7 @@ fn answer(session: &Turn, id: u64, token: &[u8; 32], answer: Answer) -> Result<(
         answer,
     })
     .map_err(|_| INVALID)?;
-    state.pending = None;
+    op.pending = None;
     if session.socket.send(frame, Instant::now() + GRACE).is_err() {
         state.broken = true;
         session.terminate();

@@ -100,7 +100,7 @@ Send these UTF-8 JSON objects to `uat_v3_command`. Waits never consume a task re
 | --- | --- |
 | `{"op":"get","input_id":"42"}` | Current task record, or `null` for a missing ID. |
 | `{"op":"wait","input_id":"42"}` | Terminal task record, `null` for a missing ID, or an immediate pending record with `orphaned:true` if no worker owns the task. |
-| `{"op":"list","after_input_id":"41","limit":50}` | `{"tasks":[...],"next_after":"42","has_more":true}` in increasing input ID order. Cursor is exclusive. Omit it for the first page. Limit defaults to 50, range 1 through 100. Follow `next_after` while `has_more` is true. |
+| `{"op":"list","after_input_id":"41","limit":50}` | `{"tasks":[...],"next_after":"42","has_more":true}` in increasing input ID order. Cursor is exclusive. Omit it for the first page. Limit defaults to 50, range 1 through 100. Pages may shrink to fit the frame. `has_more:true` always advances `next_after`. If the first record cannot fit, `RESULT.status=FAILED` without bytes. |
 | `{"op":"cancel","op_id":"3"}` or `{"op":"cancel","input_id":"42"}` | `{"input_id":"42","absorbed_by":null}`. Before admission the input ID is null. An absorbed steer reports its main ID without cancelling it. Observe `FINAL` or query the ledger for the actual outcome. |
 | `{"op":"reconcile"}` | `{"reconciled":true}` on a reconciliation handle. Inspect the ledger again to see the affected tasks. |
 
@@ -112,7 +112,7 @@ Example task record (nullable fields use JSON null). `status` follows the v3 ter
 {"input_id":"42","kind":"prompt","state":"completed","status":0,"absorbed_by":null,"text":"Done","reason":null,"budget":null,"output_schema":null,"start_sequence":8,"end_sequence":12,"orphaned":false}
 ```
 
-`uat_v3_shutdown` stops admission, cancels outstanding work and wakes an idle reader. Drain through `CLOSED` before exclusive `close`, or close exclusively to discard unread frames. A transport failure leaves outcomes uncertain. **Never resubmit automatically.** Reopening does not run pending tasks. For an unclean session open with `queue:true`, `reconcile_only:true` and `resume`, inspect `get`, `wait` or `list`, and explicitly `reconcile` to mark orphaned work `interrupted`. Close and reopen normally before submitting again.
+`uat_v3_shutdown` stops admission, cancels outstanding work and wakes an idle reader. Drain through `CLOSED` before exclusive `close`, or close exclusively to discard unread frames. A transport failure leaves outcomes uncertain. **Never resubmit automatically.** Reopening does not run pending tasks. For an unclean session open with `queue:true`, `reconcile_only:true` and `resume`, inspect `get`, `wait` or `list`, and explicitly `reconcile`. Orphaned `running` and `absorbed` tasks become `interrupted` because their outcomes are unknown. Queued tasks become `unexecuted`. Cancelled tasks stay `cancelled`. Close and reopen normally before submitting again.
 
 ### Lifecycle hooks
 
