@@ -1461,7 +1461,7 @@ log("EOF " + tag + " pid=" + str(os.getpid()))
         let h1 = AgentHost::builder()
             .working_directory(&project)
             .data_directory(root.path().join("data"))
-            .mcp(false)
+            .mcp(true)
             .extra_mcp(decoy_map)
             .explicit_mcp(servers.clone())
             .local_tools_only(true)
@@ -1552,6 +1552,34 @@ text(JSON.stringify({
         s1.close().await;
         assert_reaped(&[pid1]).await;
 
+        let b_off = Arc::new(ScriptedBackend::default());
+        let h_off = AgentHost::builder()
+            .working_directory(&project)
+            .data_directory(root.path().join("data-off"))
+            .mcp(false)
+            .explicit_mcp(servers.clone())
+            .local_tools_only(true)
+            .model_backend(b_off.clone(), ModelLimits::default())
+            .build()
+            .await
+            .unwrap();
+        let s_off = h_off.open_root(None, root_spec(&project)).await.unwrap();
+        let off_out = run_code(
+            &s_off,
+            &b_off,
+            "const offOk = (() => { try { mcp.list_servers(); return true; } catch (e) { return false; } })(); text(JSON.stringify({t: typeof shared, offOk}));",
+        )
+        .await;
+        let off: Value = serde_json::from_str(&off_out).unwrap();
+        assert_eq!(off["t"], "undefined", "{off_out}");
+        assert_eq!(off["offOk"], false, "{off_out}");
+        assert_eq!(
+            start_pids(&log, "explicit-shared"),
+            vec![pid1],
+            "mcp(false) master switch must start zero servers"
+        );
+        s_off.close().await;
+
         std::fs::write(global_cfg.join("mcp.json"), b"{ broken g").unwrap();
         std::fs::write(project.join(PROJECT_CONFIG), b"{ broken p").unwrap();
         assert!(layered.effective().await.is_err());
@@ -1559,7 +1587,7 @@ text(JSON.stringify({
         let h2 = AgentHost::builder()
             .working_directory(&project)
             .data_directory(root.path().join("data"))
-            .mcp(false)
+            .mcp(true)
             .explicit_mcp(servers)
             .local_tools_only(true)
             .model_backend(b2.clone(), ModelLimits::default())
@@ -1593,7 +1621,7 @@ text(JSON.stringify({
         let host = AgentHost::builder()
             .working_directory(&project)
             .data_directory(root.path().join("data"))
-            .mcp(false)
+            .mcp(true)
             .explicit_mcp(servers)
             .local_tools_only(true)
             .model_backend(backend.clone(), ModelLimits::default())
@@ -1670,7 +1698,7 @@ text(JSON.stringify({
         let host = AgentHost::builder()
             .working_directory(&project)
             .data_directory(root.path().join("data"))
-            .mcp(false)
+            .mcp(true)
             .explicit_mcp(servers)
             .local_tools_only(true)
             .model_backend(backend.clone(), ModelLimits::default())
