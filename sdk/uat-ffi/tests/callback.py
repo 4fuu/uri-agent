@@ -277,7 +277,7 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
         try:
             child.stdin.write(json.dumps(gated) + '\n')
             for mode, actions, status in cases:
-                limit = 0 if mode == 'zero-limit' else 3 if mode == 'retry-hook' else 2
+                limit = 0 if mode == 'zero-limit' else 2 if mode == 'retry-hook' else 1
                 value = dict(content=[dict(type='text', text=mode)], budget=dict(max_model_calls=limit))
                 if mode.startswith('input-'):
                     value['output_schema'] = output_schema
