@@ -136,7 +136,6 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
     for mode in sys.argv[2:] or modes:
         cwd = Path(tmp) / mode
         cwd.mkdir()
-        (cwd/'variant').write_text(os.environ.get('VARIANT','original'))
         options = dict(model='fixture', key='offline', endpoint=f'http://127.0.0.1:{server.server_port}/v1',
                        data=str(cwd) + '-data', cwd=str(cwd), tools=[] if mode == 'unselected' else ['bash'])
         delay = 5 if mode == 'stopped' else 2
@@ -209,7 +208,6 @@ with tempfile.TemporaryDirectory() as tmp, Server(('127.0.0.1', 0), Provider) as
                 assert live(worker)
                 print(mode, 'live worker has no remaining command children')
         finally:
-            print('probe', [(p.name,p.read_text()) for p in cwd.glob('*_done')])
             rc = lib.uat_v3_close(handle)
         assert not (live(worker) if windows else worker.is_running())
         assert rc == (5 if mode in ('kill', 'stopped') else 0), rc

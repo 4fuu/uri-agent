@@ -1,56 +1,44 @@
-name: Windows shell environment probe
+name: Windows PowerShell cache verification
 on:
   push:
     branches: [sdk-agent-win-probe]
 permissions:
   contents: read
 jobs:
-  environment:
+  controls:
     runs-on: windows-2025
-    timeout-minutes: 4
+    timeout-minutes: 3
     steps:
       - shell: python
         run: |
-          import os, subprocess as sp, pathlib, tempfile, time, concurrent.futures
-          root = pathlib.Path(os.environ['SystemRoot'])
-          system = root / 'System32'
-          exe = system / 'WindowsPowerShell/v1.0/powershell.exe'
-          base = [exe, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command']
-          src = b'Write-Output out; exit 17'
+          import os, subprocess as sp, pathlib, tempfile, time
+          exe = pathlib.Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          base = [exe, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command','-']
           with tempfile.TemporaryDirectory() as cwd:
-              minimal = {k:os.environ[k] for k in ['SYSTEMROOT','TEMP','TMP','USERPROFILE']}
-              minimal['PATH'] = cwd
-              options = ['WINDIR','COMSPEC','PATHEXT','APPDATA','LOCALAPPDATA','PSMODULEPATH','PROGRAMFILES','PROGRAMDATA','HOMEDRIVE','HOMEPATH','PUBLIC','USERNAME','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','OS','SYSTEMDRIVE']
-              options += ['PATH','PROGRAMFILES(X86)','COMMONPROGRAMFILES','COMMONPROGRAMFILES(X86)','COMMONPROGRAMW6432','PROGRAMW6432','COMPUTERNAME','USERDOMAIN','ALLUSERSPROFILE','LOGONSERVER','USERDOMAIN_ROAMINGPROFILE','PROCESSOR_IDENTIFIER','PROCESSOR_LEVEL','PROCESSOR_REVISION','PSExecutionPolicyPreference']
-              def check(keys, label='subset', command=src):
-                  env = None if keys is None else minimal | {k:os.environ[k] for k in keys if k in os.environ}
-                  t = time.monotonic()
+              for mode in ['minimal','NUL','private','NUL','minimal']:
+                  env = {k:os.environ[k] for k in ['SYSTEMROOT','TEMP','TMP','USERPROFILE']}
+                  env['PATH'] = cwd
+                  if mode != 'minimal': env['PSModuleAnalysisCachePath'] = 'NUL' if mode=='NUL' else str(pathlib.Path(cwd)/'cache')
+                  t=time.monotonic()
                   try:
-                      p = sp.run([*base,'-'],input=command,env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW,capture_output=True,timeout=5)
-                      print(label, len(env or {}),round(time.monotonic()-t,2),p.returncode,len(p.stdout),len(p.stderr),flush=True)
-                      return p.returncode == 17
+                      p = sp.run(base,input=b'Write-Output out; exit 17',env=env,cwd=cwd,creationflags=sp.CREATE_NO_WINDOW,capture_output=True,timeout=6)
+                      print(mode,round(time.monotonic()-t,2),p.returncode,p.stdout[:60],len(p.stderr),flush=True)
                   except sp.TimeoutExpired:
-                      print(label, len(env or {}),'timeout',flush=True)
-                      return False
-              check(None,'inherited')
-              keys = sorted(set(os.environ) - {'SYSTEMROOT','TEMP','TMP','USERPROFILE'})
-              print('system entries',sorted(set(options)&set(keys)))
-              check(keys,'copied')
-              check([], 'minimal')
-              check([], 'console', b'[Console]::WriteLine(123); exit 17')
-              check([], 'output', b'123; exit 17')
-              check([], 'sleep', b'Start-Sleep -Milliseconds 10; exit 17')
-              check([], 'autoload', b'$PSModuleAutoLoadingPreference="None"; Write-Output out; exit 17')
-              with concurrent.futures.ThreadPoolExecutor(4) as pool:
-                  for step in range(15):
-                      if len(keys)<=1: break
-                      groups=[keys[i::4] for i in range(4) if keys[i::4]]
-                      result=list(pool.map(check,groups))
-                      if any(result): keys=groups[result.index(True)]
-                      else:
-                          for group in groups:
-                              smaller = sorted(set(keys)-set(group))
-                              if check(smaller): keys=smaller
-                          if not any(len(set(keys)&set(g))==0 for g in groups): break
-              print('remaining names',keys)
-              check(keys,'narrowed')
+                      print(mode,'timeout',flush=True)
+  sdk:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify SDK shell cleanup
+        working-directory: sdk/uat-ffi
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          python -m pip install psutil
+          cargo build --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -Bu tests/command_tree.py target/debug
