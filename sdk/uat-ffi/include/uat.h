@@ -59,7 +59,8 @@ enum { UAT_V3_OK, UAT_V3_INVALID, UAT_V3_FAILED, UAT_V3_CANCELLED, UAT_V3_BUSY, 
 /* FINAL.status only. See ABI.md for output_schema, budget and hooks. */
 enum { UAT_V3_INVALID_OUTPUT = 6, UAT_V3_INVALID_SCHEMA = 7, UAT_V3_BUDGET_EXCEEDED = 8,
        UAT_V3_HOOK_DENIED = 9, UAT_V3_HOOK_TIMEOUT = 10 };
-enum { UAT_V3_FINAL, UAT_V3_UPDATE, UAT_V3_APPROVAL, UAT_V3_CALLBACK, UAT_V3_HOOK };
+enum { UAT_V3_FINAL, UAT_V3_UPDATE, UAT_V3_APPROVAL, UAT_V3_CALLBACK, UAT_V3_HOOK,
+       UAT_V3_ACCEPTED = 5, UAT_V3_RESULT = 6, UAT_V3_CLOSED = 7 };
 typedef struct {
     uint64_t input_id;
     uint32_t kind;
@@ -72,14 +73,21 @@ typedef struct {
 /* UTF-8 JSON inputs are copied. See ABI.md for schemas and trust boundaries.
    session_id is borrowed until close. Use private storage outside the workspace. */
 int32_t uat_v3_open(const char *options_json, uat_v3_session **out, const char **session_id);
-int32_t uat_v3_submit(const uat_v3_session *session, const char *input_json, uint64_t *input_id);
-/* One blocking reader per session. OK transfers one frame. Free its bytes once.
-   FINAL carries the turn status and answer. Other frames carry JSON. */
+/* The returned ID is local to this handle. Pass it back for host decisions. */
+int32_t uat_v3_submit(const uat_v3_session *session, const char *input_json, uint64_t *op_id);
+/* Default mode only. One blocking reader per session. Free each buffer once. */
 int32_t uat_v3_next(const uat_v3_session *session, uat_v3_frame *out);
+/* Queue mode only. next_ex also blocks when idle. Frame input_id is durable
+   after ACCEPTED. Route by op_id. Commands complete asynchronously via RESULT. */
+int32_t uat_v3_next_ex(const uat_v3_session *session, uat_v3_frame *out, uint64_t *op_id);
+int32_t uat_v3_command(const uat_v3_session *session, const char *command_json, uint64_t *op_id);
+/* Queue mode only. May overlap next_ex. Drain through CLOSED, then close. */
+int32_t uat_v3_shutdown(const uat_v3_session *session);
 /* May overlap next. Use an APPROVAL or HOOK token once: 0 denies, 1 permits. */
-int32_t uat_v3_decide(const uat_v3_session *session, uint64_t input_id, const uint8_t token[32], uint32_t allow);
+int32_t uat_v3_decide(const uat_v3_session *session, uint64_t op_id, const uint8_t token[32], uint32_t allow);
 /* May overlap next. Use a CALLBACK token once with a UTF-8 JSON tool result. */
-int32_t uat_v3_respond(const uat_v3_session *session, uint64_t input_id, const uint8_t token[32], const char *response_json);
+int32_t uat_v3_respond(const uat_v3_session *session, uint64_t op_id, const uint8_t token[32], const char *response_json);
+/* Default mode only. Queue mode uses the cancel command. */
 int32_t uat_v3_cancel(const uat_v3_session *session, uint64_t input_id);
 void uat_v3_free(uint8_t *bytes, size_t len);
 /* Cancel and join a blocked reader first. Exclusive, consumes even on failure. */
