@@ -209,46 +209,83 @@ impl EffectiveServer {
 }
 
 #[derive(Clone)]
+enum McpConfigSource {
+    Layered {
+        project: PathBuf,
+        global: PathBuf,
+        extra: BTreeMap<String, Value>,
+    },
+    Explicit {
+        servers: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Clone)]
 pub(crate) struct McpConfigStore {
-    project: PathBuf,
-    global: PathBuf,
-    extra: BTreeMap<String, Value>,
+    base_dir: PathBuf,
+    source: McpConfigSource,
 }
 
 impl McpConfigStore {
     pub(crate) fn new(cwd: &Path, config_directory: &Path) -> Self {
         Self {
-            project: cwd.join(PROJECT_CONFIG),
-            global: config_directory.join(GLOBAL_CONFIG),
-            extra: BTreeMap::new(),
+            base_dir: cwd.to_path_buf(),
+            source: McpConfigSource::Layered {
+                project: cwd.join(PROJECT_CONFIG),
+                global: config_directory.join(GLOBAL_CONFIG),
+                extra: BTreeMap::new(),
+            },
         }
     }
 
+    pub(super) fn explicit(cwd: &Path, servers: BTreeMap<String, Value>) -> Self {
+        Self {
+            base_dir: cwd.to_path_buf(),
+            source: McpConfigSource::Explicit { servers },
+        }
+    }
+
+    pub(super) fn is_explicit(&self) -> bool {
+        matches!(self.source, McpConfigSource::Explicit { .. })
+    }
+
     pub(crate) fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
-        self.extra = extra;
+        if let McpConfigSource::Layered { extra: slot, .. } = &mut self.source {
+            *slot = extra;
+        }
         self
     }
 
     #[cfg(any(feature = "serve", test))]
-    fn path(&self, scope: ConfigScope) -> PathBuf {
-        match scope {
-            ConfigScope::Global => self.global.clone(),
-            ConfigScope::Project => self.project.clone(),
+    fn path(&self, scope: ConfigScope) -> Result<PathBuf> {
+        match &self.source {
+            McpConfigSource::Layered {
+                project, global, ..
+            } => Ok(match scope {
+                ConfigScope::Global => global.clone(),
+                ConfigScope::Project => project.clone(),
+            }),
+            McpConfigSource::Explicit { .. } => {
+                bail!("explicit MCP servers do not read or write configuration files")
+            }
         }
     }
 
-    pub(super) fn oauth_credentials_path(&self, server: &str) -> PathBuf {
+    pub(super) fn oauth_credentials_path(&self, server: &str) -> Result<PathBuf> {
+        let McpConfigSource::Layered { global, .. } = &self.source else {
+            bail!("explicit MCP servers do not use file-backed OAuth credentials");
+        };
         let digest = sha2::Sha256::digest(server.as_bytes());
-        self.global
+        Ok(global
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("mcp-oauth")
-            .join(format!("{}.json", crate::hex_lower(&digest)))
+            .join(format!("{}.json", crate::hex_lower(&digest))))
     }
 
     #[cfg(feature = "serve")]
     pub(crate) async fn document(&self, scope: ConfigScope) -> Result<Value> {
-        read_document(&self.path(scope)).await
+        read_document(&self.path(scope)?).await
     }
 
     #[cfg(any(feature = "serve", test))]
@@ -281,7 +318,7 @@ impl McpConfigStore {
         name: &str,
         config: Option<Value>,
     ) -> Result<bool> {
-        let path = self.path(scope);
+        let path = self.path(scope)?;
         let mut document = read_document(&path).await?;
         let object = document.as_object_mut().ok_or_else(|| {
             anyhow!(
@@ -313,35 +350,37 @@ impl McpConfigStore {
     }
 
     pub(super) fn effective_sync(&self) -> Result<BTreeMap<String, EffectiveServer>> {
-        let global = read_servers_sync(&self.global)?;
-        let project = read_servers_sync(&self.project)?;
-        let mut servers = layer_servers(global, project);
-        servers.extend(self.extra_servers());
-        Ok(servers)
+        match &self.source {
+            McpConfigSource::Layered {
+                project,
+                global,
+                extra,
+            } => {
+                let global = read_servers_sync(global)?;
+                let project = read_servers_sync(project)?;
+                let mut servers = layer_servers(global, project);
+                servers.extend(literal_servers(extra));
+                Ok(servers)
+            }
+            McpConfigSource::Explicit { servers } => Ok(literal_servers(servers)),
+        }
     }
 
     pub(super) async fn effective(&self) -> Result<BTreeMap<String, EffectiveServer>> {
-        let global = read_servers(&self.global).await?;
-        let project = read_servers(&self.project).await?;
-        let mut servers = layer_servers(global, project);
-        servers.extend(self.extra_servers());
-        Ok(servers)
-    }
-
-    fn extra_servers(&self) -> BTreeMap<String, EffectiveServer> {
-        self.extra
-            .iter()
-            .map(|(name, raw)| {
-                (
-                    name.clone(),
-                    EffectiveServer {
-                        name: name.clone(),
-                        raw: raw.clone(),
-                        value_mode: McpValueMode::Literal,
-                    },
-                )
-            })
-            .collect()
+        match &self.source {
+            McpConfigSource::Layered {
+                project,
+                global,
+                extra,
+            } => {
+                let global = read_servers(global).await?;
+                let project = read_servers(project).await?;
+                let mut servers = layer_servers(global, project);
+                servers.extend(literal_servers(extra));
+                Ok(servers)
+            }
+            McpConfigSource::Explicit { servers } => Ok(literal_servers(servers)),
+        }
     }
 
     pub(super) async fn resolve(&self, name: &str) -> Result<EffectiveServer> {
@@ -378,17 +417,28 @@ impl McpResolver {
     }
 
     pub(super) fn project_directory(&self) -> PathBuf {
-        self.store
-            .project
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf()
+        self.store.base_dir.clone()
     }
 
     pub(super) fn environment_revision(&self, environment: &PluginEnvironment) -> u64 {
         environment.revision()
     }
+}
+
+fn literal_servers(values: &BTreeMap<String, Value>) -> BTreeMap<String, EffectiveServer> {
+    values
+        .iter()
+        .map(|(name, raw)| {
+            (
+                name.clone(),
+                EffectiveServer {
+                    name: name.clone(),
+                    raw: raw.clone(),
+                    value_mode: McpValueMode::Literal,
+                },
+            )
+        })
+        .collect()
 }
 
 fn layer_servers(
@@ -589,5 +639,147 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("cannot exceed"));
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_store_ignores_layered_files_and_refuses_file_management() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        let config = temporary.path().join("config");
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let server_json = |command: &str, description: &str| {
+            json!({
+                "description": description,
+                "transport": "stdio",
+                "command": command
+            })
+        };
+        let global_path = config.join(GLOBAL_CONFIG);
+        let project_path = project.join(PROJECT_CONFIG);
+        std::fs::write(
+            &global_path,
+            json!({"servers": {
+                "global-only": server_json("decoy-global", "Global decoy"),
+                "shared": server_json("decoy-global-shared", "Global decoy shared"),
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &project_path,
+            json!({"servers": {
+                "project-only": server_json("decoy-project", "Project decoy"),
+                "shared": server_json("decoy-project-shared", "Project decoy shared"),
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let layered = McpConfigStore::new(&project, &config);
+        let layered_names: Vec<_> = layered.effective_sync().unwrap().into_keys().collect();
+        assert_eq!(layered_names, ["global-only", "project-only", "shared"]);
+        let layered_shared: McpServerConfig = layered
+            .effective_sync()
+            .unwrap()
+            .remove("shared")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let McpTransportConfig::Stdio {
+            command: layered_command,
+            ..
+        } = &layered_shared.transport
+        else {
+            panic!("layered stdio transport expected");
+        };
+        assert_eq!(layered_command, "decoy-project-shared");
+
+        let store = McpConfigStore::explicit(
+            &project,
+            BTreeMap::from([
+                (
+                    "shared".to_string(),
+                    server_json("explicit-command", "Explicit shared"),
+                ),
+                (
+                    "explicit-only".to_string(),
+                    server_json("explicit-only-command", "Explicit only"),
+                ),
+            ]),
+        );
+        assert!(store.is_explicit());
+        let resolver = McpResolver::new(store.clone());
+        assert_eq!(resolver.project_directory(), project);
+        let expected_names = ["explicit-only", "shared"];
+        assert_eq!(
+            store
+                .effective_sync()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            expected_names
+        );
+        let effective = store.effective().await.unwrap();
+        assert_eq!(
+            effective.keys().cloned().collect::<Vec<_>>(),
+            expected_names
+        );
+        assert_eq!(effective["shared"].value_mode, McpValueMode::Literal);
+        let parsed: McpServerConfig = effective["shared"].parse().unwrap();
+        assert_eq!(parsed.description, "Explicit shared");
+        assert!(store.resolve("global-only").await.is_err());
+        assert!(store.resolve("project-only").await.is_err());
+
+        let oauth_dir = config.join("mcp-oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        let sentinel_oauth = oauth_dir.join("sentinel.json");
+        std::fs::write(&sentinel_oauth, b"{\"token\":\"dummy-test-token\"}").unwrap();
+
+        let corrupt_global = b"{ not valid global json";
+        let corrupt_project = b"{ not valid project json";
+        std::fs::write(&global_path, corrupt_global).unwrap();
+        std::fs::write(&project_path, corrupt_project).unwrap();
+        assert!(layered.effective_sync().is_err());
+
+        assert_eq!(
+            store
+                .effective_sync()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            expected_names
+        );
+        assert_eq!(
+            store
+                .effective()
+                .await
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            expected_names
+        );
+        assert!(store.oauth_credentials_path("shared").is_err());
+        assert!(super::super::oauth::store_for(&store, "shared").is_err());
+        assert!(layered.oauth_credentials_path("shared").is_ok());
+        for scope in [ConfigScope::Global, ConfigScope::Project] {
+            assert!(
+                store
+                    .set_server(scope, "smuggled", server_json("smuggled", "Smuggled"))
+                    .await
+                    .is_err()
+            );
+            assert!(store.write_server(scope, "smuggled", None).await.is_err());
+            #[cfg(feature = "serve")]
+            assert!(store.document(scope).await.is_err());
+        }
+        assert_eq!(std::fs::read(&global_path).unwrap(), corrupt_global);
+        assert_eq!(std::fs::read(&project_path).unwrap(), corrupt_project);
+        assert_eq!(
+            std::fs::read(&sentinel_oauth).unwrap(),
+            b"{\"token\":\"dummy-test-token\"}"
+        );
+        let config_entries = std::fs::read_dir(&config).unwrap().count();
+        assert_eq!(config_entries, 2);
     }
 }

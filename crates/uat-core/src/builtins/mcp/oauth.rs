@@ -70,8 +70,10 @@ impl CredentialStore for FileCredentialStore {
     }
 }
 
-pub(super) fn store_for(store: &McpConfigStore, server: &str) -> FileCredentialStore {
-    FileCredentialStore::new(store.oauth_credentials_path(server))
+pub(super) fn store_for(store: &McpConfigStore, server: &str) -> Result<FileCredentialStore> {
+    Ok(FileCredentialStore::new(
+        store.oauth_credentials_path(server)?,
+    ))
 }
 
 pub async fn authorize(config: &Config, server: &str, redirect_uri: Option<String>) -> Result<()> {
@@ -95,7 +97,7 @@ pub async fn authorize(config: &Config, server: &str, redirect_uri: Option<Strin
     let mut manager = AuthorizationManager::new(url.clone())
         .await
         .context("cannot initialize MCP OAuth discovery")?;
-    manager.set_credential_store(store_for(&store, server));
+    manager.set_credential_store(store_for(&store, server)?);
     let metadata = manager
         .resolve_metadata()
         .await

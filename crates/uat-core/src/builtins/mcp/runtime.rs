@@ -25,7 +25,9 @@ use rmcp::service::{
     NotificationContext, RequestContext, RunningService, RxJsonRpcMessage, TxJsonRpcMessage,
 };
 use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::transport::auth::{AuthClient, AuthorizationManager, OAuthClientConfig};
+use rmcp::transport::auth::{
+    AuthClient, AuthorizationManager, InMemoryCredentialStore, OAuthClientConfig,
+};
 use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, Transport};
@@ -213,7 +215,12 @@ impl McpRuntime {
                 return Err(error);
             }
         };
-        let environment_revision = self.resolver.environment_revision(&self.environment);
+        let environment_revision = match value_mode {
+            McpValueMode::EnvironmentReferences => {
+                self.resolver.environment_revision(&self.environment)
+            }
+            McpValueMode::Literal => 0,
+        };
         let connection = self.connections.lock().await.get(name).cloned();
         if let Some(connection) = connection
             && connection.config == config
@@ -275,6 +282,7 @@ impl McpRuntime {
             McpValueMode::EnvironmentReferences => self.environment.snapshot_with_revision().await,
             McpValueMode::Literal => (BTreeMap::new(), 0),
         };
+        let explicit_only = self.resolver.store().is_explicit();
         let notifications = Arc::new(SyncMutex::new(Vec::new()));
         let client = McpHandler {
             info: mcp_client_info(),
@@ -308,7 +316,14 @@ impl McpRuntime {
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 let transport = self
-                    .stdio_transport(name, command, args, cwd.as_deref(), &process_environment)
+                    .stdio_transport(
+                        name,
+                        command,
+                        args,
+                        cwd.as_deref(),
+                        &process_environment,
+                        explicit_only,
+                    )
                     .await?;
                 Box::pin(client.serve_with_lifecycle(transport, lifecycle))
                     .await
@@ -326,8 +341,14 @@ impl McpRuntime {
                     let mut manager = AuthorizationManager::new(url.clone())
                         .await
                         .context("cannot initialize MCP OAuth discovery")?;
-                    manager
-                        .set_credential_store(super::oauth::store_for(self.resolver.store(), name));
+                    if explicit_only {
+                        manager.set_credential_store(InMemoryCredentialStore::new());
+                    } else {
+                        manager.set_credential_store(super::oauth::store_for(
+                            self.resolver.store(),
+                            name,
+                        )?);
+                    }
                     if manager.initialize_from_store().await? {
                         let (client_id, _) = manager.get_credentials().await?;
                         let client_secret = match &oauth.client_secret {
@@ -387,8 +408,12 @@ impl McpRuntime {
         args: &[String],
         cwd: Option<&Path>,
         environment: &BTreeMap<String, String>,
+        explicit_only: bool,
     ) -> Result<ProcessTreeTransport> {
         let mut command = Command::new(executable);
+        if explicit_only {
+            crate::process::sanitize_command_environment(&mut command);
+        }
         command
             .args(args)
             .current_dir(cwd.map_or_else(

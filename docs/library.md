@@ -429,6 +429,112 @@ Key builder and handle contracts:
     deleting append-only session events; `retrieval` is only needed for
     semantic/hybrid record search.
 
+### Explicit MCP servers with `.mcp(false)`
+
+With features `["agent", "code-exec", "mcp"]`, `uat_core::tools::mcp_explicit_plugin`
+(same `mcp` feature gate as `mcp_plugin`) installs an MCP plugin backed only by a
+server map supplied by your application. Use it with `.mcp(false)` so the built-in
+file-backed MCP plugin is not installed:
+
+```rust
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use serde_json::{json, Value};
+use uat_core::agent::AgentHost;
+use uat_core::catalog::ModelLimits;
+use uat_core::model::ModelBackend;
+use uat_core::tools::mcp_explicit_plugin;
+
+async fn build_host(
+    project_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+    backend: Arc<dyn ModelBackend>,
+    limits: ModelLimits,
+    host_supplied_literal_token: &str,
+) -> anyhow::Result<AgentHost> {
+    let mut servers = BTreeMap::<String, Value>::new();
+    servers.insert("docs".to_string(), json!({
+        "description": "Documentation search",
+        "transport": "stdio",
+        "command": "python3",
+        "args": ["-m", "docs_mcp_server"],
+        "environment": {"DOCS_TOKEN": host_supplied_literal_token},
+    }));
+
+    AgentHost::builder()
+        .working_directory(project_dir)
+        .data_directory(data_dir)
+        .model_backend(backend, limits)
+        .mcp(false)
+        .plugin(mcp_explicit_plugin(project_dir, &servers))
+        .tool_authorizer(|call| async move {
+            match call.name.as_str() {
+                "code_exec" => Ok(true),
+                "mcp" => {
+                    // Applies to nested tool calls and mcp.* management calls alike.
+                    Ok(call.arguments["server"] == "docs")
+                }
+                _ => Ok(false),
+            }
+        })
+        .build()
+        .await
+}
+```
+
+The first argument to `mcp_explicit_plugin(cwd, &servers)` is the base working
+directory: stdio servers default to it for their working directory, and relative
+stdio `cwd` values resolve against it. Contracts and boundaries:
+
+- **Only the supplied map is used**: neither the global `<config>/mcp.json` nor
+  `<cwd>/.agents/mcp.json` is read, merged, spawned, or written, whether those
+  files contain valid same-name/different-name decoys or corrupt JSON. This also
+  holds for `mcp.list_servers`, server resolution on every call, and catalog
+  refresh. Under `.mcp(false)` both `AgentHostBuilder::extra_mcp` and
+  `AgentOpenOptions::extra_mcp` are ignored as well. Explicit config stores reject
+  file-management reads/writes and file OAuth credential paths. Do not combine
+  this plugin with `.mcp(true)` or another `mcp` plugin on the same host, which
+  registers the same `"mcp"` tool name and fails registration.
+- **Literal values, no user auth inheritance**: `environment` and `headers`
+  entries are passed verbatim as literal strings (no `${NAME}` expansion from
+  `AgentEnvironment` or `environment.json`, so host-supplied header values such
+  as `Authorization` work directly). Cached connections for these literal
+  servers are reused and are not invalidated by `AgentEnvironment` changes. OAuth
+  on streamable-HTTP servers uses a fresh in-memory credential store per
+  connection instead of `<config>/mcp-oauth`, never loading previously stored
+  user OAuth tokens or writing token files.
+- **Stdio child environment boundary**: child processes start from the crate's
+  non-secret environment baseline (`PATH`, `HOME`, locale/temp variables) plus the
+  server's literal `environment` map; ambient process variables such as API keys
+  are cleared. This is not an OS sandbox — a local stdio server still runs with
+  your OS user's filesystem permissions and can read files that user can read.
+- **Discovery runs before approval**: opening a session freezes its script
+  catalog, which starts enabled explicit stdio servers and calls `tools/list`
+  before any model tool call (and before `tool_authorizer` runs). `enabled: false`
+  entries are neither started nor listed. Once the session runs, every nested
+  `code_exec` call — including `mcp.list_servers` and `mcp.list_tools` management
+  operations — goes through `tool_authorizer` individually with
+  `call.name == "mcp"` and the `op`/`server`/`tool`/`arguments` payload. Denied
+  calls never send `tools/call` to the server.
+- **Script-only calls and direct tool selection**: server tools and `mcp.*`
+  operations are exposed as `script_only` catalog entries (`server.tool(...)` and
+  the `mcp` object inside `code_exec`), with no extra direct tool names. On current
+  `ModelToolRegistry` versions, `mcp` is hidden from direct model tools through
+  tool selection rather than `script_only_builtin`: pass
+  `AgentSpec::with_tools(["code_exec", ...])` omitting `"mcp"` so direct model
+  dispatch of `mcp` is rejected and `tool_authorizer` sees every `mcp` call. Under
+  `CapabilitySelection::All` (the default `AgentSpec::root` tools setting),
+  `ModelToolRegistry` currently advertises `mcp` directly for both the default
+  and explicit plugins alike.
+- **Shutdown and cleanup**: `AgentHandle::close().await` calls plugin shutdown,
+  closing MCP connections and terminating/reaping stdio server process trees
+  (`CodeExecRunner::shutdown` does the same when used with `CodeExecRunner`).
+  Because `AgentHostBuilder::plugin` shares one plugin instance across the host's
+  sessions and each session's `close()` calls its `shutdown()`, closing one handle
+  closes connections for all sessions sharing that instance (a still-open session
+  reconnects on its next MCP call). Use one host per session if cross-session
+  connection isolation matters.
+
 ## Runtime requirements
 
 - All host, model, and session APIs are async and run on Tokio. Both
