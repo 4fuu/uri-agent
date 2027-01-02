@@ -126,8 +126,10 @@ Targeted cancellation lets the next queued task run. A queued task cancelled bef
 
 Example task record (nullable fields use JSON null). `status` follows the v3 terminal codes and is null until terminal. `unexecuted` and `interrupted` use `FAILED`. `budget` is null or an object with `usage` and `exceeded` as in [task budgets](#task-budgets). Sequence bounds are inclusive.
 
+Decode successful `text` as JSON when `structured` is true. This flag follows the main task for an absorbed steer. `output_schema` always preserves the individual input's requested schema.
+
 ```json
-{"input_id":"42","kind":"prompt","state":"completed","status":0,"absorbed_by":null,"text":"Done","reason":null,"budget":null,"output_schema":null,"start_sequence":8,"end_sequence":12,"orphaned":false}
+{"input_id":"42","kind":"prompt","state":"completed","status":0,"absorbed_by":null,"text":"Done","reason":null,"budget":null,"structured":false,"output_schema":null,"start_sequence":8,"end_sequence":12,"orphaned":false}
 ```
 
 `uat_v3_shutdown` stops admission, cancels outstanding work and wakes an idle reader. Drain through `CLOSED` before exclusive `close`, or close exclusively to discard unread frames. A transport failure leaves outcomes uncertain. **Never resubmit automatically.** Reopening does not run pending tasks. For an unclean session open with `queue:true`, `reconcile_only:true` and `resume`, inspect `get`, `wait` or `list`, and explicitly `reconcile`. Orphaned `running` and `absorbed` tasks become `interrupted` because their outcomes are unknown. Queued tasks become `unexecuted`. Cancelled tasks stay `cancelled`. Close and reopen normally before submitting again.

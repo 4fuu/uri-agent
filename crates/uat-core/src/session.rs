@@ -81,6 +81,7 @@ pub(crate) struct RawTaskRecord {
     pub(crate) reason: Option<String>,
     pub(crate) budget_json: Option<String>,
     pub(crate) output_schema_json: Option<String>,
+    pub(crate) structured: bool,
     pub(crate) cause: Option<String>,
     pub(crate) start_sequence: Option<i64>,
     pub(crate) end_sequence: Option<i64>,
@@ -2786,7 +2787,9 @@ const TASK_RECORD_SELECT_COLUMNS: &str = "SELECT r.input_id, r.kind, r.state, r.
             COALESCE(r.budget_json, m.budget_json),
             r.output_schema_json,
             COALESCE(r.cause, m.cause),
-            r.start_sequence, r.end_sequence
+            r.start_sequence, r.end_sequence,
+            CASE WHEN r.absorbed_by IS NULL THEN r.output_schema_json IS NOT NULL
+                 ELSE m.output_schema_json IS NOT NULL END
      FROM task_records r
      LEFT JOIN task_records m
        ON m.session_id = r.session_id AND m.input_id = r.absorbed_by";
@@ -2810,6 +2813,7 @@ fn raw_task_record_from_row(
         cause: row.get(8)?,
         start_sequence: row.get(9)?,
         end_sequence: row.get(10)?,
+        structured: row.get(11)?,
     })
 }
 

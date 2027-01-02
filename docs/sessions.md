@@ -289,7 +289,9 @@ Durable task queries read committed SQLite rows rather than `broadcast` channels
   Each `TaskRecord` is self-contained: rows with `absorbed_by` resolve `text`,
   `reason`, `budget`, and `cause` from their main task row in SQL, while those
   fields are stored only on the main row so large answers and costs are never
-  duplicated. `TaskRecord` also carries the immutable per-task `output_schema`,
+  duplicated. `structured` reports whether the task producing the answer has
+  an output schema. For an absorbed steer this follows its main task, even if
+  the steer requested a different format. `TaskRecord` also carries the immutable per-task `output_schema`,
   `start_sequence` / `end_sequence` sequence bounds, and `cause`
   (`TaskFailureKind`). `orphaned` is computed at query time: `true` for a
   non-terminal record that no live managed worker in this runtime currently owns.
