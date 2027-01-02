@@ -149,6 +149,8 @@ impl ModelTool for HostTool {
 
 struct SessionTools {
     read: read::SessionRead,
+    #[cfg(unix)]
+    bash_cwd: Option<std::path::PathBuf>,
     custom: Vec<CustomTool>,
     requests: mpsc::Sender<HostRequest>,
 }
@@ -211,6 +213,14 @@ impl Plugin for SessionTools {
 
     fn register(&self, host: &mut PluginHost<'_>) -> Result<()> {
         host.model_tools.replace(self.read.clone())?;
+        #[cfg(unix)]
+        if let Some(cwd) = &self.bash_cwd {
+            host.model_tools
+                .replace(uat_core::builtins::guarded_bash_tool(
+                    cwd,
+                    std::env::current_exe()?,
+                ))?;
+        }
         for descriptor in self.model_tool_descriptors() {
             host.model_tools.register(HostTool {
                 validator: compile_schema(&descriptor.parameters)?,
@@ -265,6 +275,12 @@ pub async fn serve(
         .local_tools_only(true)
         .plugin(SessionTools {
             read,
+            #[cfg(unix)]
+            bash_cwd: opts
+                .tools
+                .iter()
+                .any(|name| name == "bash")
+                .then(|| opts.cwd.clone().into()),
             custom: opts.custom_tools,
             requests: requests.clone(),
         })
