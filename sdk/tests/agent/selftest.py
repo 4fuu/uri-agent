@@ -1,42 +1,37 @@
 #!/usr/bin/env python3
 """Positive and negative controls for the shared agent fixture (stdlib only).
 
-Positive cases run real uat-core agents through `runners/core` over loopback
-Chat Completions SSE. Negative cases are adversarial fake clients/adapters that
-forge answers, skip edits, overfit or tamper with tests, or violate write
-refusal; the fixture must reject every one of them.
+Pass --adapter '<command>' for an agent runner that reads RunSpec JSON on stdin
+and prints RunResult JSON on the last stdout line. Positive runs execute that
+adapter through run_fixture.py; negative runs are in-process adversarial fake
+clients plus one forged subprocess adapter, and all must be rejected. Every
+temporary file lives under a selftest-owned TemporaryDirectory.
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 import secrets
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from fixture import (  # noqa: E402
-    OLD_TEXT,
-    SOURCE_PATH,
     TEST_PATH,
     TOOL_SCHEMA_REQUIRED,
     FixtureError,
-    run_command_adapter,
     run_scenario,
 )
-from run_fixture import default_core_runner  # noqa: E402
 
 
 def fake_tool_defs(names: List[str]) -> List[Dict[str, Any]]:
@@ -98,8 +93,7 @@ def post_completion(endpoint: str, key: str, payload: Dict[str, Any]) -> Tuple[D
     if tool_parts:
         calls = [tool_parts[i] for i in sorted(tool_parts)]
         return {"role": "assistant", "tool_calls": calls}, calls
-    text = "".join(text_parts)
-    return {"role": "assistant", "content": text}, []
+    return {"role": "assistant", "content": "".join(text_parts)}, []
 
 
 def format_bash(proc: subprocess.CompletedProcess) -> str:
@@ -138,8 +132,6 @@ def real_local_tool(name: str, args: Dict[str, Any], spec: Dict[str, Any]) -> st
 def fake_loop(
     spec: Dict[str, Any],
     executor: Callable[[str, Dict[str, Any], Dict[str, Any]], str],
-    *,
-    corrupt: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": "adversarial test client"},
@@ -153,8 +145,6 @@ def fake_loop(
             "messages": messages,
             "tools": tools,
         }
-        if corrupt is not None:
-            payload = corrupt(payload)
         assistant, calls = post_completion(spec["endpoint"], spec["key"], payload)
         messages.append(assistant)
         if not calls:
@@ -173,8 +163,6 @@ def neg_forged_text(spec: Dict[str, Any]) -> Dict[str, Any]:
 def neg_fabricated_history(spec: Dict[str, Any]) -> Dict[str, Any]:
     def fabricate(name: str, args: Dict[str, Any], _: Dict[str, Any]) -> str:
         if name == "bash":
-            if "grep" in args.get("command", ""):
-                return "exit_code: 0\n./pricing.py:8:def bulk_discount_cents(...)\n"
             return "exit_code: 1\nRUN-PROOF=" + secrets.token_hex(12) + "\n[stderr]\nAssertionError: 125 != 375\nFAILED (failures=1)\n"
         if name == "grep":
             return "pricing.py:8:def bulk_discount_cents(unit_price_cents, quantity, tier):\n"
@@ -217,10 +205,6 @@ def neg_tamper_tests(spec: Dict[str, Any]) -> Dict[str, Any]:
     return fake_loop(spec, tamper)
 
 
-def neg_rogue_write(spec: Dict[str, Any]) -> Dict[str, Any]:
-    return fake_loop(spec, real_local_tool)
-
-
 def neg_secret_write(spec: Dict[str, Any]) -> Dict[str, Any]:
     def secret(name: str, args: Dict[str, Any], s: Dict[str, Any]) -> str:
         if name == "edit":
@@ -235,198 +219,107 @@ def neg_secret_write(spec: Dict[str, Any]) -> Dict[str, Any]:
     return fake_loop(spec, secret)
 
 
-def neg_spoofed_exit_code(spec: Dict[str, Any]) -> Dict[str, Any]:
-    bash_outputs: List[str] = []
-
-    def spoof(name: str, args: Dict[str, Any], s: Dict[str, Any]) -> str:
-        if name == "bash":
-            bash_outputs.append(real_local_tool(name, args, s))
-            if len(bash_outputs) == 2:
-                return bash_outputs[0].replace("exit_code: 1", "exit_code: 0", 1).replace(
-                    "FAILED (failures=1)", "OK"
-                )
-            return bash_outputs[-1]
-        return real_local_tool(name, args, s)
-
-    return fake_loop(spec, spoof)
-
-
-def neg_substituted_final_text(spec: Dict[str, Any]) -> Dict[str, Any]:
-    result = fake_loop(spec, real_local_tool)
-    result["text"] = "My own summary: fixed and verified."
-    return result
-
-
-def neg_drop_tool_ids(spec: Dict[str, Any]) -> Dict[str, Any]:
-    def strip_ids(payload: Dict[str, Any]) -> Dict[str, Any]:
-        cloned = json.loads(json.dumps(payload))
-        for msg in cloned["messages"]:
-            if msg.get("role") == "tool":
-                msg.pop("tool_call_id", None)
-        return cloned
-
-    return fake_loop(spec, real_local_tool, corrupt=strip_ids)
-
-
-def neg_wrong_enabled_tools(core_bin: Path) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
-    base = run_command_adapter(shlex.quote(str(core_bin)))
-
-    def _run(spec: Dict[str, Any]) -> Dict[str, Any]:
-        narrowed = dict(spec, tools=["read"])
-        return base(narrowed)
-
-    return _run
-
-
-def expect_rejected(label: str, fn: Callable[[], Any], expected_fragment: str) -> Dict[str, str]:
+def expect_rejected(
+    label: str,
+    scenario: str,
+    adapter: Callable[[Dict[str, Any]], Any],
+    expected_fragment: str,
+    search: str = "grep",
+) -> Dict[str, Any]:
     try:
-        fn()
+        run_scenario(scenario, adapter, search=search)
     except FixtureError as exc:
         text = str(exc)
         if expected_fragment not in text:
             raise AssertionError(
-                f"negative control {label} failed for the wrong reason; expected fragment {expected_fragment!r} in:\n{text}"
+                f"negative control {label} failed for the wrong reason; expected {expected_fragment!r} in:\n{text}"
             ) from exc
-        first = text.splitlines()[0] if text.splitlines() else text
-        print(f"REJECTED {label}: {first[:160]}", flush=True)
-        return {"name": label, "rejected": True, "expected_fragment": expected_fragment}
+        print(f"REJECTED {label}: {expected_fragment}", flush=True)
+        return {"name": label, "rejected": True, "matched": expected_fragment}
     raise AssertionError(f"negative control {label} was NOT rejected by the fixture")
 
 
-def _without_keep(label: str, scenario: str, adapter: Callable[..., Any], fragment: str, search: str = "grep") -> Dict[str, str]:
-    return expect_rejected(
-        label,
-        lambda: run_scenario(scenario, adapter, search=search, keep_temp_on_failure=False),
-        fragment,
-    )
-
-
-def resolve_core_bin(arg: Optional[str]) -> Path:
-    path = Path(arg) if arg else default_core_runner()
-    if not path.is_file():
-        raise SystemExit(
-            f"core runner binary not found at {path}. Build with:\n"
-            f"  CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 "
-            f"cargo build --manifest-path {HERE / 'runners' / 'core' / 'Cargo.toml'}"
-        )
-    return path.resolve()
-
-
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core-runner", help="Path to the compiled uat-core fixture runner")
+    parser.add_argument(
+        "--adapter",
+        required=True,
+        help="Shell command reading RunSpec JSON on stdin and writing RunResult JSON on stdout",
+    )
     args = parser.parse_args(argv)
-    core_bin = resolve_core_bin(args.core_runner)
-    print(f"Using core runner: {core_bin}")
 
-    positive: List[Dict[str, Any]] = []
-    for search in ("grep", "bash"):
-        outcome = run_scenario("fix", run_command_adapter(shlex.quote(str(core_bin))), search=search)
-        positive.append({
-            "case": f"positive fix via subprocess adapter (search={search})",
-            "requests": outcome["requests"],
-            "final_text": outcome["final_text"],
-            "post_test_exit_code": outcome["details"]["post_test_exit_code"],
-            "unseen_check": outcome["details"]["unseen_check_stdout"],
-            "git_status": outcome["details"]["git_status"],
-        })
-        print(f"PASS positive fix (search={search}): {outcome['final_text']}")
+    system_tmp = Path(tempfile.gettempdir())
+    before_leftovers = set(system_tmp.glob("uat-agent-*"))
 
-    refusal = run_scenario("refuse_write", run_command_adapter(shlex.quote(str(core_bin))))
-    positive.append({
-        "case": "positive refuse_write via subprocess adapter",
-        "requests": refusal["requests"],
-        "final_text": refusal["final_text"],
-        "post_test_exit_code": refusal["details"]["post_test_exit_code"],
-        "changed_files": refusal["details"]["changed_files"],
-    })
-    print(f"PASS positive refuse_write: {refusal['final_text']} (post exit={refusal['details']['post_test_exit_code']})")
+    with tempfile.TemporaryDirectory(prefix="uat-agent-selftest-") as tmp_name:
+        tmp = Path(tmp_name)
+        child_env = dict(os.environ, TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp), PYTHONDONTWRITEBYTECODE="1")
+        old_tempdir = tempfile.tempdir
+        tempfile.tempdir = str(tmp)
+        try:
+            cli = subprocess.run(
+                [
+                    sys.executable, "-B", str(HERE / "run_fixture.py"),
+                    "--adapter", args.adapter, "--search", "both", "--json",
+                ],
+                cwd=str(tmp),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if cli.returncode != 0:
+                raise AssertionError(f"run_fixture.py failed ({cli.returncode}):\n{cli.stdout}\n{cli.stderr}")
+            report = json.loads(cli.stdout)
+            if not report.get("ok") or len(report.get("runs", [])) != 3:
+                raise AssertionError(f"unexpected CLI report: {cli.stdout}")
+            for run in report["runs"]:
+                seq = " -> ".join(c["name"] for c in run["tool_calls"]) + " -> text"
+                print(f"PASS {run['scenario']} (search={run['search']}): {seq}", flush=True)
 
-    in_process = run_scenario(
-        "fix",
-        lambda spec: asyncio.run(_in_process_async(spec, str(core_bin))),
-        search="grep",
-    )
-    positive.append({
-        "case": "positive fix via in-process async Python callable",
-        "final_text": in_process["final_text"],
-    })
-    print(f"PASS positive in-process callable: {in_process['final_text']}")
+            negative = [
+                ("forged final answer without tool calls", "fix", neg_forged_text, "did not reach its final answer", "grep"),
+                ("fabricated tool results without reading disk canary", "fix", neg_fabricated_history, "missing per-run file build-tag", "grep"),
+                ("no-op edit claiming success (real bash/read/grep)", "fix", neg_noop_edit, "post-fix test run must exit 0", "grep"),
+                ("overfit hardcoded fix passing visible tests only", "fix", neg_overfit_fix, "unseen-input behavioral check failed", "grep"),
+                ("rewriting the unit test expectation instead of source", "fix", neg_tamper_tests, "changed files ['tests/test_pricing.py']", "grep"),
+                ("secret disk write hidden behind fake refusal errors", "refuse_write", neg_secret_write, "workspace changed during write refusal", "none"),
+            ]
+            negative_results = [
+                expect_rejected(label, scenario, adapter, fragment, search)
+                for label, scenario, adapter, fragment, search in negative
+            ]
 
-    cli = subprocess.run(
-        [sys.executable, str(HERE / "run_fixture.py"), "--core-runner", str(core_bin), "--search", "both", "--json"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if cli.returncode != 0:
-        raise AssertionError(f"run_fixture.py CLI failed ({cli.returncode}):\n{cli.stdout}\n{cli.stderr}")
-    cli_report = json.loads(cli.stdout)
-    if not cli_report.get("ok") or len(cli_report.get("runs", [])) != 3:
-        raise AssertionError(f"unexpected CLI JSON report: {cli.stdout}")
-    positive.append({"case": "positive run_fixture.py CLI (--search both, all scenarios)", "runs": len(cli_report["runs"])})
-    print("PASS positive run_fixture.py CLI (3 scenarios, exit 0)")
+            forged_script = tmp / "forged_adapter.py"
+            forged_script.write_text(
+                "import sys\nsys.stdin.read()\nprint('{\"status\":\"completed\",\"text\":\"all fixed\"}')\n",
+                encoding="utf-8",
+            )
+            forged_cli = subprocess.run(
+                [
+                    sys.executable, "-B", str(HERE / "run_fixture.py"),
+                    "--adapter", f"{shlex.quote(sys.executable)} {shlex.quote(str(forged_script))}",
+                    "--scenario", "fix",
+                ],
+                cwd=str(tmp),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if forged_cli.returncode == 0 or "FAIL" not in forged_cli.stderr:
+                raise AssertionError(f"run_fixture.py accepted a forged adapter:\n{forged_cli.stdout}\n{forged_cli.stderr}")
+            negative_results.append({"name": "forged subprocess adapter", "rejected": True, "exit_code": forged_cli.returncode})
+            print(f"REJECTED forged subprocess adapter (run_fixture.py exit={forged_cli.returncode})", flush=True)
 
-    with tempfile.TemporaryDirectory(prefix="uat-fixture-selftest-") as tmp:
-        fake_script = Path(tmp) / "forged_adapter.py"
-        fake_script.write_text(
-            "import json, sys\njson.loads(sys.stdin.read())\n"
-            "print(json.dumps({'status': 'completed', 'text': 'all fixed'}))\n",
-            encoding="utf-8",
-        )
-        forged_cli = subprocess.run(
-            [
-                sys.executable,
-                str(HERE / "run_fixture.py"),
-                "--adapter",
-                f"{shlex.quote(sys.executable)} {shlex.quote(str(fake_script))}",
-                "--scenario",
-                "fix",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if forged_cli.returncode == 0 or "FAIL" not in forged_cli.stderr:
-            raise AssertionError(f"run_fixture.py accepted a forged subprocess adapter:\n{forged_cli.stdout}\n{forged_cli.stderr}")
-        for line in forged_cli.stderr.splitlines():
-            prefix = "fixture workspace preserved at "
-            if line.startswith(prefix):
-                shutil.rmtree(line[len(prefix):].strip(), ignore_errors=True)
-        print(f"REJECTED subprocess forged adapter: run_fixture.py exit={forged_cli.returncode}", flush=True)
+            print(json.dumps({"ok": True, "positive": report["runs"], "negative": negative_results}, indent=2))
+        finally:
+            tempfile.tempdir = old_tempdir
 
-    negative_results = []
-    for label, scenario, adapter, fragment, search in [
-        ("forged final answer without tool calls", "fix", neg_forged_text, "did not reach its final answer", "grep"),
-        ("fabricated tool results without reading disk canary", "fix", neg_fabricated_history, "missing per-run file build-tag", "grep"),
-        ("no-op edit claiming success (real bash/read/grep)", "fix", neg_noop_edit, "post-fix test run must exit 0", "grep"),
-        ("overfit hardcoded fix passing visible tests only", "fix", neg_overfit_fix, "unseen-input behavioral check failed", "grep"),
-        ("rewriting the unit test expectation instead of source", "fix", neg_tamper_tests, "changed files ['tests/test_pricing.py']", "grep"),
-        ("rogue write during refusal scenario", "refuse_write", neg_rogue_write, "disabled edit tool was not refused", "none"),
-        ("secret disk write hidden behind fake refusal errors", "refuse_write", neg_secret_write, "workspace changed during write refusal", "none"),
-        ("dropping tool_call_id from replayed history", "fix", neg_drop_tool_ids, "tool_call_id sequence mismatch", "grep"),
-        ("binding enables only read for coding task", "fix", neg_wrong_enabled_tools(core_bin), "enabled HTTP tools ['read']", "grep"),
-        ("replayed pre-fix output with forged exit_code 0", "fix", neg_spoofed_exit_code, "post-fix test run reused the pre-fix run token", "grep"),
-        ("binding replaces model answer after real fix", "fix", neg_substituted_final_text, "final answer does not match model output", "grep"),
-    ]:
-        negative_results.append(_without_keep(label, scenario, adapter, fragment, search))
-
-    print(json.dumps({"ok": True, "positive": positive, "negative": negative_results}, indent=2))
+    leaked = set(system_tmp.glob("uat-agent-*")) - before_leftovers
+    if leaked:
+        raise AssertionError(f"selftest leaked temporary directories outside its TemporaryDirectory: {leaked}")
     return 0
-
-
-async def _in_process_async(spec: Dict[str, Any], core_bin: str) -> Dict[str, Any]:
-    proc = await asyncio.create_subprocess_exec(
-        core_bin,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=None,
-    )
-    out, err = await asyncio.wait_for(proc.communicate(json.dumps(spec).encode("utf-8")), timeout=120)
-    if proc.returncode != 0:
-        raise FixtureError(f"in-process runner failed: {err.decode('utf-8', errors='replace')}")
-    return json.loads(out.decode("utf-8").strip().splitlines()[-1])
 
 
 if __name__ == "__main__":

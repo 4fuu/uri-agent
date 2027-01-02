@@ -887,13 +887,11 @@ def run_scenario(
     *,
     search: str = "grep",
     keep_temp: bool = False,
-    keep_temp_on_failure: bool = True,
 ) -> Dict[str, Any]:
     tmp = Path(tempfile.mkdtemp(prefix=f"uat-agent-{scenario}-"))
     server: Optional[FixtureServer] = None
     result: Any = None
     run_error: Optional[BaseException] = None
-    success = False
     plan: Optional[ScenarioPlan] = None
     try:
         ws = build_workspace(tmp)
@@ -920,8 +918,6 @@ def run_scenario(
                     f"provider errors: {'; '.join(plan.errors)}"
                 ) from run_error
             raise
-        success = True
-
         return {
             "scenario": scenario,
             "search": plan.search,
@@ -944,8 +940,8 @@ def run_scenario(
     finally:
         if server is not None:
             server.close()
-        if keep_temp or (not success and keep_temp_on_failure):
-            print(f"fixture workspace preserved at {tmp}", file=sys.stderr)
+        if keep_temp:
+            print(f"fixture workspace kept at {tmp}", file=sys.stderr)
         else:
             shutil.rmtree(tmp, ignore_errors=True)
 

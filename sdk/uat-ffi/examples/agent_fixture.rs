@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use uat_core::prelude::{
-    AgentHost, AgentSpec, DirectModelBuilder, ThinkingLevel, TurnOutcome,
-};
+use uat_core::prelude::{AgentHost, AgentSpec, DirectModelBuilder, ThinkingLevel, TurnOutcome};
 
 #[derive(Deserialize)]
 struct RunSpec {
@@ -33,8 +31,6 @@ struct RunResult {
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_id: Option<String>,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -66,46 +62,37 @@ async fn main() -> Result<()> {
     let selection = AgentSpec::root("custom", &spec.model, ThinkingLevel::Off, &cwd)
         .with_tools(spec.tools.iter().cloned());
     let agent = host.open_root(None, selection).await?;
-    let session_id = agent.session_id().to_string();
     let cancel = CancellationToken::new();
     let turn = agent.settle_turn(spec.prompt, cancel.clone());
     let settled = tokio::time::timeout(Duration::from_millis(spec.timeout_ms), turn).await;
 
     let output = match settled {
-        Ok(Ok(turn)) => {
-            let session_id = Some(turn.session_id.clone());
-            match turn.outcome {
-                TurnOutcome::Completed => RunResult {
-                    status: "completed",
-                    text: turn.text,
-                    error: None,
-                    session_id,
-                },
-                TurnOutcome::Cancelled => RunResult {
-                    status: "cancelled",
-                    text: None,
-                    error: None,
-                    session_id,
-                },
-                TurnOutcome::Failed(message) => RunResult {
-                    status: "failed",
-                    text: None,
-                    error: Some(message),
-                    session_id,
-                },
-                TurnOutcome::Archived => RunResult {
-                    status: "failed",
-                    text: None,
-                    error: Some("session archived".to_string()),
-                    session_id,
-                },
-            }
-        }
+        Ok(Ok(turn)) => match turn.outcome {
+            TurnOutcome::Completed => RunResult {
+                status: "completed",
+                text: turn.text,
+                error: None,
+            },
+            TurnOutcome::Cancelled => RunResult {
+                status: "cancelled",
+                text: None,
+                error: None,
+            },
+            TurnOutcome::Failed(message) => RunResult {
+                status: "failed",
+                text: None,
+                error: Some(message),
+            },
+            TurnOutcome::Archived => RunResult {
+                status: "failed",
+                text: None,
+                error: Some("session archived".to_string()),
+            },
+        },
         Ok(Err(error)) => RunResult {
             status: "failed",
             text: None,
             error: Some(format!("{error:#}")),
-            session_id: Some(session_id),
         },
         Err(_) => {
             cancel.cancel();
@@ -113,7 +100,6 @@ async fn main() -> Result<()> {
                 status: "timeout",
                 text: None,
                 error: Some(format!("turn exceeded {} ms", spec.timeout_ms)),
-                session_id: Some(session_id),
             }
         }
     };

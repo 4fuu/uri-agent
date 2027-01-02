@@ -10,61 +10,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import shlex
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixture import FixtureError, run_command_adapter, run_scenario  # noqa: E402
-
-
-def default_core_runner() -> Path:
-    here = Path(__file__).resolve().parent
-    exe_name = "uat-agent-fixture-core-runner.exe" if os.name == "nt" else "uat-agent-fixture-core-runner"
-    env_bin = os.environ.get("UAT_AGENT_FIXTURE_CORE_RUNNER")
-    if env_bin:
-        return Path(env_bin)
-    target_dir = os.environ.get("CARGO_TARGET_DIR")
-    candidates = []
-    if target_dir:
-        candidates.append(Path(target_dir) / "debug" / exe_name)
-        candidates.append(Path(target_dir) / "release" / exe_name)
-    candidates.append(here / "runners" / "core" / "target" / "debug" / exe_name)
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return candidates[0]
-
-
-def resolve_adapter(args: argparse.Namespace) -> str:
-    if args.adapter:
-        return args.adapter
-    if args.core_runner is not None:
-        path = default_core_runner() if args.core_runner == "auto" else Path(args.core_runner)
-        if not path.is_file():
-            raise FixtureError(
-                f"core runner binary not found at {path}; build it with: "
-                f"cargo build --manifest-path {Path(__file__).resolve().parent / 'runners' / 'core' / 'Cargo.toml'}"
-            )
-        return shlex.quote(str(path))
-    raise FixtureError("pass --adapter '<command>' or --core-runner [PATH]")
+from fixture import run_command_adapter, run_scenario  # noqa: E402
 
 
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument(
+    parser.add_argument(
         "--adapter",
+        required=True,
         help="Shell command reading RunSpec JSON on stdin and writing RunResult JSON on stdout",
-    )
-    source.add_argument(
-        "--core-runner",
-        nargs="?",
-        const="auto",
-        metavar="PATH",
-        help="Use the bundled uat-core reference runner (optional path to binary)",
     )
     parser.add_argument(
         "--scenario",
@@ -78,15 +37,11 @@ def main(argv: List[str] | None = None) -> int:
         default="grep",
         help="Search tool variant for the fix scenario (default: grep)",
     )
-    parser.add_argument("--keep-temp", action="store_true", help="Keep temporary repositories on success")
+    parser.add_argument("--keep-temp", action="store_true", help="Keep temporary repositories after runs")
     parser.add_argument("--json", action="store_true", help="Print one summary JSON object on stdout")
     args = parser.parse_args(argv)
 
-    try:
-        adapter = run_command_adapter(resolve_adapter(args))
-    except FixtureError as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
-        return 1
+    adapter = run_command_adapter(args.adapter)
 
     runs: List[Tuple[str, str]] = []
     if args.scenario in ("all", "fix"):
