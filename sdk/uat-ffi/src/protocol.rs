@@ -1,5 +1,31 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
+use uat_core::types::{PromptContent, SystemPromptSelection, ThinkingLevel};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentOptions {
+    pub model: String,
+    pub endpoint: String,
+    pub key: String,
+    pub cwd: String,
+    pub data: String,
+    pub resume: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub system_prompt: SystemPromptSelection,
+    pub api: Option<String>,
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub thinking: ThinkingLevel,
+    pub context_window: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub image_input: bool,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Request {
@@ -11,9 +37,13 @@ pub struct Request {
     pub resume: Option<String>,
     pub persistent: bool,
     pub read: bool,
-    #[cfg(feature = "agent-sample")]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sample: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Open {
+    Agent { v3: Box<AgentOptions> },
+    Legacy(Request),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -22,8 +52,11 @@ pub enum Control {
         id: u64,
         prompt: String,
     },
+    Input {
+        id: u64,
+        content: Vec<PromptContent>,
+    },
     Cancel(u64),
-    #[cfg(feature = "agent-sample")]
     Decide {
         id: u64,
         request: u64,
@@ -35,14 +68,11 @@ pub enum Control {
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     Ready(String),
-    #[cfg(feature = "agent-sample")]
     ReadyV3(String),
-    #[cfg(feature = "agent-sample")]
     Update {
         id: u64,
         json: String,
     },
-    #[cfg(feature = "agent-sample")]
     Approval {
         id: u64,
         request: u64,

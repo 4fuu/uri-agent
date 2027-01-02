@@ -1,12 +1,11 @@
 mod protocol;
-#[cfg(feature = "agent-sample")]
-mod sample;
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod transport;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod transport;
+mod v3;
 
 use protocol::*;
 use std::ffi::{CStr, CString, c_char};
@@ -54,7 +53,6 @@ struct State {
     active: bool,
     waiting: bool,
     broken: bool,
-    #[cfg(feature = "agent-sample")]
     pending: Option<(u64, [u8; 32])>,
 }
 
@@ -65,9 +63,8 @@ pub struct Turn {
     state: Mutex<State>,
     cancelled: AtomicBool,
     answer: OnceLock<String>,
-    #[cfg(feature = "agent-sample")]
-    sample: bool,
-    #[cfg(feature = "agent-sample")]
+    v3: bool,
+    image_input: bool,
     cancel_deadline: Mutex<Option<Instant>>,
 }
 
@@ -79,8 +76,7 @@ struct Reader<'a> {
 impl Read for Reader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.session.socket.read(bytes, || {
-            #[cfg(feature = "agent-sample")]
-            if self.session.sample && self.deadline.is_none() {
+            if self.session.v3 && self.deadline.is_none() {
                 return remaining(*self.session.cancel_deadline.lock().unwrap());
             }
             if self.deadline.is_none() && self.session.cancelled.load(Ordering::Acquire) {
@@ -135,9 +131,12 @@ impl Turn {
         }
     }
 
-    fn start(request: Request) -> io::Result<Self> {
-        let bytes = encode(&request)?;
-        let (child, socket) = transport::spawn()?;
+    fn start(request: Open, bytes: Vec<u8>) -> io::Result<Self> {
+        let (v3, image_input, resume) = match request {
+            Open::Legacy(req) => (false, false, req.resume),
+            Open::Agent { v3 } => (true, v3.image_input, v3.resume),
+        };
+        let (child, socket) = transport::spawn(v3)?;
         let mut turn = Turn {
             child: Mutex::new(Some(child)),
             socket,
@@ -145,9 +144,8 @@ impl Turn {
             state: Mutex::default(),
             cancelled: AtomicBool::new(false),
             answer: OnceLock::new(),
-            #[cfg(feature = "agent-sample")]
-            sample: request.sample,
-            #[cfg(feature = "agent-sample")]
+            v3,
+            image_input,
             cancel_deadline: Mutex::default(),
         };
         let deadline = Instant::now()
@@ -167,21 +165,18 @@ impl Turn {
         }
         turn.socket.send(bytes, deadline)?;
         let id = match decode(input)? {
-            #[cfg(feature = "agent-sample")]
-            Reply::ReadyV3(id) if request.sample => id,
-            #[cfg(feature = "agent-sample")]
-            _ if request.sample => return Err(io::ErrorKind::InvalidData.into()),
-            Reply::Ready(id) => id,
+            Reply::ReadyV3(id) if v3 => id,
+            Reply::Ready(id) if !v3 => id,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        if id.is_empty() || request.resume.is_some_and(|expected| expected != id) {
+        if id.is_empty() || resume.is_some_and(|expected| expected != id) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         turn.session_id = CString::new(id)?;
         Ok(turn)
     }
 
-    fn submit(&self, prompt: String) -> Result<u64, i32> {
+    fn submit(&self, command: impl FnOnce(u64) -> Control) -> Result<u64, i32> {
         let mut state = self.state.lock().map_err(|_| FAILED)?;
         if state.broken {
             return Err(UNKNOWN);
@@ -190,9 +185,8 @@ impl Turn {
             return Err(BUSY);
         }
         let id = state.id.checked_add(1).ok_or(FAILED)?;
-        let bytes = encode(&Control::Submit { id, prompt }).map_err(|_| INVALID)?;
-        #[cfg(feature = "agent-sample")]
-        if self.sample {
+        let bytes = encode(&command(id)).map_err(|_| INVALID)?;
+        if self.v3 {
             *self.cancel_deadline.lock().map_err(|_| FAILED)? = None;
         }
         self.cancelled.store(false, Ordering::Release);
@@ -212,8 +206,7 @@ impl Turn {
             return Err(INVALID);
         }
         if !self.cancelled.swap(true, Ordering::AcqRel) {
-            #[cfg(feature = "agent-sample")]
-            if self.sample {
+            if self.v3 {
                 *self.cancel_deadline.lock().map_err(|_| FAILED)? = Some(Instant::now() + GRACE);
             }
             let bytes = encode(&Control::Cancel(id)).map_err(|_| FAILED)?;
@@ -229,11 +222,8 @@ impl Turn {
             session: self,
             deadline,
         };
-        let reply = decode(&mut reader);
-        #[cfg(feature = "agent-sample")]
-        let mut reply = reply;
-        #[cfg(feature = "agent-sample")]
-        while self.sample
+        let mut reply = decode(&mut reader);
+        while self.v3
             && matches!(reply, Ok(Reply::Update { id: actual, .. } | Reply::Approval { id: actual, .. }) if actual == id)
         {
             reply = decode(&mut reader);
@@ -252,8 +242,7 @@ impl Turn {
     }
 
     fn wait(&self, id: u64) -> Result<String, i32> {
-        #[cfg(feature = "agent-sample")]
-        if self.sample {
+        if self.v3 {
             return Err(INVALID);
         }
         {
@@ -328,12 +317,10 @@ unsafe fn text(p: *const c_char) -> Result<String, i32> {
     Ok(s.to_owned())
 }
 
-unsafe fn request(options: &SessionOptions, persistent: bool) -> Result<Request, i32> {
+unsafe fn open(options: &SessionOptions, persistent: bool) -> Result<Turn, i32> {
     let request = unsafe {
         Request {
             persistent,
-            #[cfg(feature = "agent-sample")]
-            sample: false,
             model: text(options.model)?,
             endpoint: text(options.endpoint)?,
             key: text(options.key)?,
@@ -354,12 +341,8 @@ unsafe fn request(options: &SessionOptions, persistent: bool) -> Result<Request,
     if !Path::new(&request.cwd).is_absolute() || !Path::new(&request.data).is_absolute() {
         return Err(INVALID);
     }
-    Ok(request)
-}
-
-unsafe fn open(options: &SessionOptions, persistent: bool) -> Result<Turn, i32> {
-    let request = unsafe { request(options, persistent)? };
-    Turn::start(request).map_err(|_| FAILED)
+    let bytes = encode(&request).map_err(|_| FAILED)?;
+    Turn::start(Open::Legacy(request), bytes).map_err(|_| FAILED)
 }
 
 fn legacy(code: i32) -> i32 {
@@ -391,7 +374,8 @@ pub unsafe extern "C" fn uat_v1_start(options: *const Options, out: *mut *mut Tu
                 false,
             )?
         };
-        turn.submit(prompt).map_err(legacy)?;
+        turn.submit(|id| Control::Submit { id, prompt })
+            .map_err(legacy)?;
         unsafe { out.write(Box::into_raw(Box::new(turn))) };
         Ok(())
     })
@@ -478,7 +462,12 @@ pub unsafe extern "C" fn uat_v2_submit(
             return Err(INVALID);
         }
         id.write(0);
-        id.write(session.as_ref().ok_or(INVALID)?.submit(text(prompt)?)?);
+        let session = session.as_ref().ok_or(INVALID)?;
+        if session.v3 {
+            return Err(INVALID);
+        }
+        let prompt = text(prompt)?;
+        id.write(session.submit(|id| Control::Submit { id, prompt })?);
         Ok(())
     })
 }
@@ -518,7 +507,7 @@ pub unsafe extern "C" fn uat_v2_wait(
 }
 
 /// # Safety
-/// Pass the exact pointer and length from a successful v2 wait or sample next once.
+/// Pass the exact pointer and length from a successful v2 wait once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn uat_v2_free(bytes: *mut u8, len: usize) {
     if !bytes.is_null() {

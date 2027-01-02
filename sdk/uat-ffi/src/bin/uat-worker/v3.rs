@@ -1,57 +1,71 @@
 use super::*;
 use anyhow::Context;
-use serde_json::{Value, json};
-use std::path::PathBuf;
+use serde_json::json;
 use tokio::sync::{broadcast, oneshot};
-use uat_core::prelude::{ModelTool, ModelToolDescriptor, ModelToolOutput, Plugin, PluginHost};
+use uat_core::prelude::{AgentPrompt, Plugin, PluginHost, ToolAuthorization};
 use uat_core::session::SessionUpdate;
 
-const FILE: &str = "uat-approved.txt";
+struct ProtectStorage(read::SessionRead);
 
-#[derive(Clone)]
-pub struct Marker {
-    pub cwd: PathBuf,
-    pub requests: mpsc::Sender<oneshot::Sender<bool>>,
-}
-
-impl Plugin for Marker {
-    fn model_tool_descriptors(&self) -> Vec<ModelToolDescriptor> {
-        vec![self.descriptor()]
-    }
-
+impl Plugin for ProtectStorage {
     fn register(&self, host: &mut PluginHost<'_>) -> Result<()> {
-        host.model_tools.register(self.clone())
-    }
-}
-
-#[async_trait::async_trait]
-impl ModelTool for Marker {
-    fn descriptor(&self) -> ModelToolDescriptor {
-        ModelToolDescriptor {
-            name: "create_marker".into(),
-            description: format!(
-                "Create an empty {FILE} with host approval. Never replace a file."
-            ),
-            parameters: json!({"type":"object", "properties":{}, "required":[], "additionalProperties":false}),
-        }
-    }
-
-    async fn execute(&self, arguments: &Value) -> Result<ModelToolOutput> {
-        ensure!(arguments == &json!({}), "no arguments allowed");
-        let (decision, response) = oneshot::channel();
-        self.requests.send(decision).await?;
-        ensure!(response.await?, "denied by host");
-        File::create_new(self.cwd.join(FILE))?;
-        Ok(ModelToolOutput::new("marker created".into()))
+        host.model_tools.replace(self.0.clone())
     }
 }
 
 pub async fn serve(
-    agent: AgentHandle,
+    opts: AgentOptions,
+    read: read::SessionRead,
     mut socket: impl Write + Send + 'static,
     commands: mpsc::Receiver<Control>,
-    approvals: mpsc::Receiver<oneshot::Sender<bool>>,
 ) -> Result<()> {
+    let provider = opts.provider.as_deref().unwrap_or("custom");
+    let api = opts.api.as_deref().unwrap_or("openai-completions");
+    let binding = json!({"endpoint_sha256":Sha256::digest(opts.endpoint.as_bytes()).as_slice(),
+        "api":api, "context_window":opts.context_window, "image_input":opts.image_input});
+    let mut model = DirectModelBuilder::new(&opts.model, opts.endpoint, opts.key)
+        .api(api)
+        .provider(provider)
+        .thinking(opts.thinking)
+        .image_input(opts.image_input)
+        .headers(opts.headers);
+    if let Some(tokens) = opts.context_window {
+        model = model.context_window(tokens);
+    }
+    if let Some(tokens) = opts.max_output_tokens {
+        model = model.max_output_tokens(tokens as u64);
+    }
+    let backend = model.build().await?;
+    let limits = backend.limits().clone();
+    let (requests, approvals) = mpsc::channel(1);
+    let host = AgentHost::builder()
+        .working_directory(&opts.cwd)
+        .data_directory(opts.data)
+        .builtin_plugins(true)
+        .mcp(false)
+        .local_tools_only(true)
+        .plugin(ProtectStorage(read))
+        .model_backend(Arc::new(backend), limits)
+        .tool_authorizer(move |call| {
+            let requests = requests.clone();
+            async move {
+                let (decision, response) = oneshot::channel();
+                requests
+                    .send((call, decision))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("session closed"))?;
+                Ok(response.await?)
+            }
+        })
+        .build()
+        .await?;
+    let mut spec =
+        AgentSpec::root(provider, opts.model, opts.thinking, &opts.cwd).with_tools(opts.tools);
+    spec.system_prompt = opts.system_prompt;
+    spec.max_output_tokens = opts.max_output_tokens;
+    let agent = host
+        .open_bound_root(opts.resume.as_deref(), spec, "uat-ffi/3", binding)
+        .await?;
     let (output, mut frames) = mpsc::channel::<Vec<u8>>(8);
     let writer = std::thread::spawn(move || -> io::Result<()> {
         while let Some(frame) = frames.blocking_recv() {
@@ -77,7 +91,7 @@ async fn run(
     agent: &AgentHandle,
     output: &mpsc::Sender<Vec<u8>>,
     mut commands: mpsc::Receiver<Control>,
-    mut approvals: mpsc::Receiver<oneshot::Sender<bool>>,
+    mut approvals: mpsc::Receiver<(ToolAuthorization, oneshot::Sender<bool>)>,
 ) -> Result<()> {
     let mut last = 0;
     let mut request = 0_u64;
@@ -92,7 +106,7 @@ async fn run(
         let (id, prompt) = match command {
             Control::Close => break,
             Control::Cancel(id) | Control::Decide { id, .. } if id <= last => continue,
-            Control::Submit { id, prompt } if id > last => (id, prompt),
+            Control::Input { id, content } if id > last => (id, AgentPrompt::from_content(content)),
             _ => anyhow::bail!("unexpected command"),
         };
         last = id;
@@ -130,11 +144,16 @@ async fn run(
                 },
                 slot = output.reserve(), if outgoing.is_some() => slot?.send(outgoing.take().unwrap()),
                 result = &mut turn, if settled.is_none() => settled = Some(result?),
-                page = session.events_after(sequence, 1), if replay && outgoing.is_none() => {
+                (live, page) = async {
+                    // Only resume deltas from a subscription made after the last replayed record.
+                    let live = session.subscribe();
+                    (live, session.events_after(sequence, 1).await)
+                }, if replay && outgoing.is_none() => {
                     if let Some(event) = page?.pop() {
                         sequence = event.sequence;
                         outgoing = Some(update(SessionUpdate::Persisted(event))?);
                     } else {
+                        updates = live;
                         replay = false;
                     }
                 }
@@ -149,7 +168,6 @@ async fn run(
                         outgoing = Some(update(event)?);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        updates = session.subscribe();
                         replay = true;
                         outgoing = Some(encode(&Reply::Update { id,
                             json: json!({"update":"gap", "after":sequence}).to_string()
@@ -157,14 +175,14 @@ async fn run(
                     }
                     Err(error) => return Err(error.into()),
                 },
-                Some(reply) = approvals.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
+                Some((call, reply)) = approvals.recv(), if !replay && outgoing.is_none() && pending.is_none() && !cancel.is_cancelled() && settled.is_none() => {
                     if reply.is_closed() {
                         continue;
                     }
                     request = request.checked_add(1).ok_or_else(|| anyhow::anyhow!("request overflow"))?;
                     pending = Some(reply);
                     outgoing = Some(encode(&Reply::Approval { id, request,
-                        json: json!({"tool":"create_marker", "arguments":{}, "path":FILE}).to_string()
+                        json: json!({"name":call.name, "arguments":call.arguments}).to_string()
                     })?);
                 }
             }

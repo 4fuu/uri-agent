@@ -2,9 +2,8 @@
 mod protocol;
 #[path = "uat-worker/read.rs"]
 mod read;
-#[cfg(feature = "agent-sample")]
-#[path = "uat-worker/sample.rs"]
-mod sample;
+#[path = "uat-worker/v3.rs"]
+mod v3;
 
 use anyhow::{Result, ensure};
 use protocol::*;
@@ -146,7 +145,7 @@ fn lock(data: &Path) -> Result<File> {
 async fn main() -> Result<()> {
     let (mut input, mut socket) = transport()?;
     socket.write_all(HELLO)?;
-    let req: Request = decode(&mut input)?;
+    let open: Open = decode(&mut input)?;
     let (tx, commands) = mpsc::channel(2);
     std::thread::spawn(move || {
         while let Ok(command) = decode(&mut input) {
@@ -158,8 +157,12 @@ async fn main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(5));
         std::process::exit(1);
     });
-    let data = Path::new(&req.data);
-    if req.resume.is_some() {
+    let (data, cwd, resume) = match &open {
+        Open::Legacy(req) => (&req.data, &req.cwd, &req.resume),
+        Open::Agent { v3 } => (&v3.data, &v3.cwd, &v3.resume),
+    };
+    let data = Path::new(data);
+    if resume.is_some() {
         ensure!(data.join("sessions.db").is_file(), "missing store");
     } else {
         let mut builder = fs::DirBuilder::new();
@@ -169,7 +172,11 @@ async fn main() -> Result<()> {
     }
     ensure!(data.is_dir(), "expected data directory");
     let _ownership = lock(data)?;
-    let read = read::SessionRead::new(req.cwd.clone().into(), data.into())?;
+    let read = read::SessionRead::new(cwd.into(), data.into())?;
+    let req = match open {
+        Open::Agent { v3 } => return v3::serve(*v3, read, socket, commands).await,
+        Open::Legacy(req) => req,
+    };
     let binding =
         serde_json::json!({"endpoint_sha256": Sha256::digest(req.endpoint.as_bytes()).as_slice()});
     let backend = DirectModelBuilder::new(&req.model, req.endpoint, req.key)
@@ -183,30 +190,6 @@ async fn main() -> Result<()> {
         .local_tools_only(true)
         .model_backend(Arc::new(backend), limits);
     let spec = AgentSpec::root("custom", req.model, Default::default(), &req.cwd);
-    #[cfg(feature = "agent-sample")]
-    if req.sample {
-        ensure!(
-            !req.read && req.persistent && req.resume.is_none(),
-            "invalid sample options"
-        );
-        let (requests, approvals) = mpsc::channel(1);
-        let host = builder
-            .plugin(sample::Marker {
-                cwd: req.cwd.into(),
-                requests,
-            })
-            .build()
-            .await?;
-        let agent = host
-            .open_bound_root(
-                None,
-                spec.with_tools(["create_marker"]),
-                "uat-ffi/sample-3",
-                binding,
-            )
-            .await?;
-        return sample::serve(agent, socket, commands, approvals).await;
-    }
     let host = builder.plugin(read).build().await?;
     let spec = spec.with_tools(req.read.then_some("read"));
     let agent = if req.persistent {
