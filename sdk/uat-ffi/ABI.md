@@ -63,7 +63,8 @@ Optional fields:
 
 | Field | JSON value |
 | --- | --- |
-| `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch` and tools declared in `custom_tools`. No MCP or script execution. |
+| `tools` | Array of distinct names, default `[]`. Choose from `read`, `write`, `edit`, `bash`, `grep`, `apply_patch` and tools declared in `custom_tools`. `"code_exec"` is also allowed only when `explicit_mcp` is set. `mcp` itself is never selectable. |
+| `explicit_mcp` | Optional object mapping server names to MCP server config objects (same schema as UAT `mcp.json` server entries). Default omitted/null: MCP is disabled and no MCP server starts. When set, MCP uses only this map — global/project `mcp.json` and `extra_mcp` are never read or merged. Requires `code_exec` in `tools` to call MCP from scripts. |
 | `custom_tools` | Array of host tool declarations, default `[]`. Declaration alone never enables a tool. |
 | `system_prompt` | `{"mode":"inherit"}` (default), `{"mode":"append","content":"..."}` or `{"mode":"replace","content":"..."}`. The session freezes the prompt. |
 | `api` | `openai-completions` (default), `openai-responses`, `anthropic-messages` or `google-generative-ai` |
@@ -88,6 +89,8 @@ Optional fields:
 The call status is separate from the frame status. Free each non-null buffer exactly once with `uat_v3_free(bytes,len)` even after close. Buffers are length-delimited, may contain NUL and have no trailing terminator. Output slots must be writable, disjoint and may be uninitialized. Inputs and encoded IPC payloads are limited to 4 MiB including JSON overhead. Invalid or oversized inputs return `INVALID` (1) before sending. Startup failure returns `FAILED`. Transport loss, oversized replies or uncertain completion return `UNKNOWN` (5); close the poisoned handle and reconcile history rather than retrying automatically.
 
 **Every selected tool requires authorization.** Only `APPROVAL` frames request permission; updates, model text and replay never authorize or invoke a tool. An accepted decision means permission was sent, not that execution succeeded. This is not a sandbox. Commands and file tools can reach anything accessible to the worker, including private storage. Isolate the worker and inspect arguments before approving. Treat event payloads, including tool output and provider errors, as sensitive.
+
+With `explicit_mcp`, server tools run through `code_exec` (`server.tool(...)` or `mcp.*` inside the script). Each nested `mcp` call sends its own `APPROVAL` frame with `{"name":"mcp","arguments":{"op":"call","server":"...","tool":"...","arguments":{...}}}`; deny (`allow=0`) prevents the server receiving `tools/call`. Nested non-`mcp` calls are allowed only for tool names in `tools`, and `mcp` calls only for servers in `explicit_mcp` (plus `mcp.list_servers`); out-of-whitelist calls are denied without an `APPROVAL` frame and without executing. Each session owns its MCP processes: `close`/`shutdown` closes and reaps that session's servers. On Linux, explicit stdio children also use parent-death signals so killing the worker does not leave them running.
 
 If a slow reader falls behind the live broadcast, an update `{"update":"gap","after":N}` marks the last persisted sequence delivered. Discard provisional progress. The worker replays later persisted events in sequence before delivering another approval or final result. Replay cannot authorize a tool.
 

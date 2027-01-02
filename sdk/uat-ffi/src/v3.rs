@@ -128,10 +128,11 @@ pub unsafe extern "C" fn uat_v3_open(
             })
             || matches!(&opts.system_prompt, SystemPromptSelection::Append(s) | SystemPromptSelection::Replace(s) if s.trim().is_empty())
             || opts.tools.iter().any(|name| {
-                !matches!(
+                (!matches!(
                     name.as_str(),
                     "read" | "write" | "edit" | "bash" | "grep" | "apply_patch"
-                ) && !custom.contains(name)
+                ) && !(name == "code_exec" && opts.explicit_mcp.is_some())
+                    && !custom.contains(name))
                     || !seen.insert(name)
             })
         {
