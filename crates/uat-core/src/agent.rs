@@ -339,6 +339,8 @@ struct AgentHostInner {
     mcp_enabled: bool,
     #[cfg(feature = "mcp")]
     extra_mcp: BTreeMap<String, serde_json::Value>,
+    #[cfg(feature = "mcp")]
+    explicit_mcp: Option<BTreeMap<String, serde_json::Value>>,
     environment: Arc<AgentEnvironment>,
     catalog: tokio::sync::OnceCell<Arc<ModelCatalog>>,
     control: Arc<ControlPlane>,
@@ -974,6 +976,15 @@ impl AgentHost {
     fn builtin_plugins(&self, options: &AgentOpenOptions) -> PluginRegistry {
         if !self.inner.builtin_plugins {
             return PluginRegistry::new();
+        }
+        #[cfg(feature = "mcp")]
+        if let Some(explicit) = &self.inner.explicit_mcp {
+            let mut plugins = crate::builtins::plugins_without_mcp(&self.inner.cwd);
+            plugins.add(crate::builtins::mcp::explicit_mcp_plugin(
+                &self.inner.cwd,
+                explicit,
+            ));
+            return plugins;
         }
         #[cfg(feature = "mcp")]
         if self.inner.mcp_enabled {

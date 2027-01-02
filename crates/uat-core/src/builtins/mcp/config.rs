@@ -209,46 +209,97 @@ impl EffectiveServer {
 }
 
 #[derive(Clone)]
+enum McpConfigSource {
+    Layered {
+        project: PathBuf,
+        global: PathBuf,
+        extra: BTreeMap<String, Value>,
+    },
+    #[cfg(any(feature = "agent", test))]
+    Explicit { servers: BTreeMap<String, Value> },
+}
+
+#[derive(Clone)]
 pub(crate) struct McpConfigStore {
-    project: PathBuf,
-    global: PathBuf,
-    extra: BTreeMap<String, Value>,
+    base_dir: PathBuf,
+    source: McpConfigSource,
 }
 
 impl McpConfigStore {
     pub(crate) fn new(cwd: &Path, config_directory: &Path) -> Self {
         Self {
-            project: cwd.join(PROJECT_CONFIG),
-            global: config_directory.join(GLOBAL_CONFIG),
-            extra: BTreeMap::new(),
+            base_dir: cwd.to_path_buf(),
+            source: McpConfigSource::Layered {
+                project: cwd.join(PROJECT_CONFIG),
+                global: config_directory.join(GLOBAL_CONFIG),
+                extra: BTreeMap::new(),
+            },
+        }
+    }
+
+    #[cfg(any(feature = "agent", test))]
+    pub(super) fn explicit(cwd: &Path, servers: BTreeMap<String, Value>) -> Self {
+        Self {
+            base_dir: cwd.to_path_buf(),
+            source: McpConfigSource::Explicit { servers },
+        }
+    }
+
+    pub(super) fn is_explicit(&self) -> bool {
+        #[cfg(any(feature = "agent", test))]
+        {
+            matches!(self.source, McpConfigSource::Explicit { .. })
+        }
+        #[cfg(not(any(feature = "agent", test)))]
+        {
+            false
         }
     }
 
     pub(crate) fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
-        self.extra = extra;
+        match &mut self.source {
+            McpConfigSource::Layered { extra: slot, .. } => *slot = extra,
+            #[cfg(any(feature = "agent", test))]
+            McpConfigSource::Explicit { .. } => {}
+        }
         self
     }
 
     #[cfg(any(feature = "serve", test))]
-    fn path(&self, scope: ConfigScope) -> PathBuf {
-        match scope {
-            ConfigScope::Global => self.global.clone(),
-            ConfigScope::Project => self.project.clone(),
+    fn path(&self, scope: ConfigScope) -> Result<PathBuf> {
+        match &self.source {
+            McpConfigSource::Layered {
+                project, global, ..
+            } => Ok(match scope {
+                ConfigScope::Global => global.clone(),
+                ConfigScope::Project => project.clone(),
+            }),
+            #[cfg(any(feature = "agent", test))]
+            McpConfigSource::Explicit { .. } => {
+                bail!("explicit MCP servers do not read or write configuration files")
+            }
         }
     }
 
-    pub(super) fn oauth_credentials_path(&self, server: &str) -> PathBuf {
+    pub(super) fn oauth_credentials_path(&self, server: &str) -> Result<PathBuf> {
+        let global = match &self.source {
+            McpConfigSource::Layered { global, .. } => global,
+            #[cfg(any(feature = "agent", test))]
+            McpConfigSource::Explicit { .. } => {
+                bail!("explicit MCP servers do not use file-backed OAuth credentials")
+            }
+        };
         let digest = sha2::Sha256::digest(server.as_bytes());
-        self.global
+        Ok(global
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("mcp-oauth")
-            .join(format!("{}.json", crate::hex_lower(&digest)))
+            .join(format!("{}.json", crate::hex_lower(&digest))))
     }
 
     #[cfg(feature = "serve")]
     pub(crate) async fn document(&self, scope: ConfigScope) -> Result<Value> {
-        read_document(&self.path(scope)).await
+        read_document(&self.path(scope)?).await
     }
 
     #[cfg(any(feature = "serve", test))]
@@ -281,7 +332,7 @@ impl McpConfigStore {
         name: &str,
         config: Option<Value>,
     ) -> Result<bool> {
-        let path = self.path(scope);
+        let path = self.path(scope)?;
         let mut document = read_document(&path).await?;
         let object = document.as_object_mut().ok_or_else(|| {
             anyhow!(
@@ -313,35 +364,39 @@ impl McpConfigStore {
     }
 
     pub(super) fn effective_sync(&self) -> Result<BTreeMap<String, EffectiveServer>> {
-        let global = read_servers_sync(&self.global)?;
-        let project = read_servers_sync(&self.project)?;
-        let mut servers = layer_servers(global, project);
-        servers.extend(self.extra_servers());
-        Ok(servers)
+        match &self.source {
+            McpConfigSource::Layered {
+                project,
+                global,
+                extra,
+            } => {
+                let global = read_servers_sync(global)?;
+                let project = read_servers_sync(project)?;
+                let mut servers = layer_servers(global, project);
+                servers.extend(literal_servers(extra));
+                Ok(servers)
+            }
+            #[cfg(any(feature = "agent", test))]
+            McpConfigSource::Explicit { servers } => Ok(literal_servers(servers)),
+        }
     }
 
     pub(super) async fn effective(&self) -> Result<BTreeMap<String, EffectiveServer>> {
-        let global = read_servers(&self.global).await?;
-        let project = read_servers(&self.project).await?;
-        let mut servers = layer_servers(global, project);
-        servers.extend(self.extra_servers());
-        Ok(servers)
-    }
-
-    fn extra_servers(&self) -> BTreeMap<String, EffectiveServer> {
-        self.extra
-            .iter()
-            .map(|(name, raw)| {
-                (
-                    name.clone(),
-                    EffectiveServer {
-                        name: name.clone(),
-                        raw: raw.clone(),
-                        value_mode: McpValueMode::Literal,
-                    },
-                )
-            })
-            .collect()
+        match &self.source {
+            McpConfigSource::Layered {
+                project,
+                global,
+                extra,
+            } => {
+                let global = read_servers(global).await?;
+                let project = read_servers(project).await?;
+                let mut servers = layer_servers(global, project);
+                servers.extend(literal_servers(extra));
+                Ok(servers)
+            }
+            #[cfg(any(feature = "agent", test))]
+            McpConfigSource::Explicit { servers } => Ok(literal_servers(servers)),
+        }
     }
 
     pub(super) async fn resolve(&self, name: &str) -> Result<EffectiveServer> {
@@ -378,17 +433,28 @@ impl McpResolver {
     }
 
     pub(super) fn project_directory(&self) -> PathBuf {
-        self.store
-            .project
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf()
+        self.store.base_dir.clone()
     }
 
     pub(super) fn environment_revision(&self, environment: &PluginEnvironment) -> u64 {
         environment.revision()
     }
+}
+
+fn literal_servers(values: &BTreeMap<String, Value>) -> BTreeMap<String, EffectiveServer> {
+    values
+        .iter()
+        .map(|(name, raw)| {
+            (
+                name.clone(),
+                EffectiveServer {
+                    name: name.clone(),
+                    raw: raw.clone(),
+                    value_mode: McpValueMode::Literal,
+                },
+            )
+        })
+        .collect()
 }
 
 fn layer_servers(
@@ -589,5 +655,141 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("cannot exceed"));
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_store_ignores_layered_files_and_refuses_file_management() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let config = temp.path().join("config");
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let entry = |cmd: &str, desc: &str| json!({"description": desc, "transport": "stdio", "command": cmd});
+        let global_file = config.join(GLOBAL_CONFIG);
+        let project_file = project.join(PROJECT_CONFIG);
+        std::fs::write(
+            &global_file,
+            json!({"servers": {
+                "global-only": entry("decoy-g", "Decoy G"), "shared": entry("decoy-gs", "Decoy GS")
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &project_file,
+            json!({"servers": {
+                "project-only": entry("decoy-p", "Decoy P"), "shared": entry("decoy-ps", "Decoy PS")
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let layered = McpConfigStore::new(&project, &config);
+        assert_eq!(
+            layered
+                .effective_sync()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["global-only", "project-only", "shared"]
+        );
+        let layered_shared = layered
+            .effective_sync()
+            .unwrap()
+            .remove("shared")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            layered_shared.description, "Decoy PS",
+            "project decoy overrides global"
+        );
+
+        let store = McpConfigStore::explicit(
+            &project,
+            BTreeMap::from([
+                ("shared".into(), entry("explicit-cmd", "Explicit shared")),
+                (
+                    "only-explicit".into(),
+                    entry("explicit-only-cmd", "Explicit only"),
+                ),
+            ]),
+        );
+        assert!(store.is_explicit());
+        assert_eq!(McpResolver::new(store.clone()).project_directory(), project);
+        let expected = vec!["only-explicit".to_string(), "shared".to_string()];
+        for names in [
+            store
+                .effective_sync()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            store
+                .effective()
+                .await
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+        ] {
+            assert_eq!(names, expected);
+        }
+        let shared = store.effective().await.unwrap().remove("shared").unwrap();
+        assert_eq!(shared.value_mode, McpValueMode::Literal);
+        assert_eq!(shared.parse().unwrap().description, "Explicit shared");
+        assert!(store.resolve("global-only").await.is_err());
+        assert!(store.resolve("project-only").await.is_err());
+
+        let oauth_dir = config.join("mcp-oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        let sentinel = oauth_dir.join("sentinel.json");
+        std::fs::write(&sentinel, b"dummy-oauth-bytes").unwrap();
+        let corrupt_g = b"{ broken global";
+        let corrupt_p = b"{ broken project";
+        std::fs::write(&global_file, corrupt_g).unwrap();
+        std::fs::write(&project_file, corrupt_p).unwrap();
+        assert!(
+            layered.effective_sync().is_err(),
+            "layered control sees corruption"
+        );
+        assert_eq!(
+            store
+                .effective()
+                .await
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            store
+                .effective_sync()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        assert!(store.oauth_credentials_path("shared").is_err());
+        assert!(super::super::oauth::store_for(&store, "shared").is_err());
+        assert!(layered.oauth_credentials_path("shared").is_ok());
+        for scope in [ConfigScope::Global, ConfigScope::Project] {
+            assert!(
+                store
+                    .set_server(scope, "smuggled", entry("smuggled", "S"))
+                    .await
+                    .is_err()
+            );
+            assert!(store.write_server(scope, "smuggled", None).await.is_err());
+            #[cfg(feature = "serve")]
+            assert!(store.document(scope).await.is_err());
+        }
+        assert_eq!(std::fs::read(&global_file).unwrap(), corrupt_g);
+        assert_eq!(std::fs::read(&project_file).unwrap(), corrupt_p);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"dummy-oauth-bytes");
+        assert_eq!(
+            std::fs::read_dir(&config).unwrap().count(),
+            2,
+            "no files written to config"
+        );
     }
 }
