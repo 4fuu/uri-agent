@@ -1,4 +1,6 @@
 mod protocol;
+#[cfg(feature = "agent-sample")]
+mod sample;
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod transport;
@@ -52,6 +54,8 @@ struct State {
     active: bool,
     waiting: bool,
     broken: bool,
+    #[cfg(feature = "agent-sample")]
+    pending: Option<(u64, [u8; 32])>,
 }
 
 pub struct Turn {
@@ -61,6 +65,10 @@ pub struct Turn {
     state: Mutex<State>,
     cancelled: AtomicBool,
     answer: OnceLock<String>,
+    #[cfg(feature = "agent-sample")]
+    sample: bool,
+    #[cfg(feature = "agent-sample")]
+    cancel_deadline: Mutex<Option<Instant>>,
 }
 
 struct Reader<'a> {
@@ -71,6 +79,10 @@ struct Reader<'a> {
 impl Read for Reader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.session.socket.read(bytes, || {
+            #[cfg(feature = "agent-sample")]
+            if self.session.sample && self.deadline.is_none() {
+                return remaining(*self.session.cancel_deadline.lock().unwrap());
+            }
             if self.deadline.is_none() && self.session.cancelled.load(Ordering::Acquire) {
                 self.deadline = Some(Instant::now() + GRACE);
             }
@@ -133,6 +145,10 @@ impl Turn {
             state: Mutex::default(),
             cancelled: AtomicBool::new(false),
             answer: OnceLock::new(),
+            #[cfg(feature = "agent-sample")]
+            sample: request.sample,
+            #[cfg(feature = "agent-sample")]
+            cancel_deadline: Mutex::default(),
         };
         let deadline = Instant::now()
             + if cfg!(windows) {
@@ -150,8 +166,13 @@ impl Turn {
             return Err(io::ErrorKind::InvalidData.into());
         }
         turn.socket.send(bytes, deadline)?;
-        let Reply::Ready(id) = decode(input)? else {
-            return Err(io::ErrorKind::InvalidData.into());
+        let id = match decode(input)? {
+            #[cfg(feature = "agent-sample")]
+            Reply::ReadyV3(id) if request.sample => id,
+            #[cfg(feature = "agent-sample")]
+            _ if request.sample => return Err(io::ErrorKind::InvalidData.into()),
+            Reply::Ready(id) => id,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
         };
         if id.is_empty() || request.resume.is_some_and(|expected| expected != id) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -170,6 +191,10 @@ impl Turn {
         }
         let id = state.id.checked_add(1).ok_or(FAILED)?;
         let bytes = encode(&Control::Submit { id, prompt }).map_err(|_| INVALID)?;
+        #[cfg(feature = "agent-sample")]
+        if self.sample {
+            *self.cancel_deadline.lock().map_err(|_| FAILED)? = None;
+        }
         self.cancelled.store(false, Ordering::Release);
         if self.socket.send(bytes, Instant::now() + GRACE).is_err() {
             state.broken = true;
@@ -187,6 +212,10 @@ impl Turn {
             return Err(INVALID);
         }
         if !self.cancelled.swap(true, Ordering::AcqRel) {
+            #[cfg(feature = "agent-sample")]
+            if self.sample {
+                *self.cancel_deadline.lock().map_err(|_| FAILED)? = Some(Instant::now() + GRACE);
+            }
             let bytes = encode(&Control::Cancel(id)).map_err(|_| FAILED)?;
             if self.socket.send(bytes, Instant::now() + TICK).is_err() {
                 self.terminate();
@@ -196,10 +225,20 @@ impl Turn {
     }
 
     fn receive(&self, id: u64, deadline: Option<Instant>) -> Result<String, i32> {
-        match decode(Reader {
+        let mut reader = Reader {
             session: self,
             deadline,
-        }) {
+        };
+        let reply = decode(&mut reader);
+        #[cfg(feature = "agent-sample")]
+        let mut reply = reply;
+        #[cfg(feature = "agent-sample")]
+        while self.sample
+            && matches!(reply, Ok(Reply::Update { id: actual, .. } | Reply::Approval { id: actual, .. }) if actual == id)
+        {
+            reply = decode(&mut reader);
+        }
+        match reply {
             Ok(Reply::Settled { id: actual, result })
                 if actual == id && matches!(result, Ok(_) | Err(FAILED | CANCELLED)) =>
             {
@@ -213,6 +252,10 @@ impl Turn {
     }
 
     fn wait(&self, id: u64) -> Result<String, i32> {
+        #[cfg(feature = "agent-sample")]
+        if self.sample {
+            return Err(INVALID);
+        }
         {
             let mut state = self.state.lock().map_err(|_| FAILED)?;
             if state.id != id || !state.active || state.waiting {
@@ -285,10 +328,12 @@ unsafe fn text(p: *const c_char) -> Result<String, i32> {
     Ok(s.to_owned())
 }
 
-unsafe fn open(options: &SessionOptions, persistent: bool) -> Result<Turn, i32> {
+unsafe fn request(options: &SessionOptions, persistent: bool) -> Result<Request, i32> {
     let request = unsafe {
         Request {
             persistent,
+            #[cfg(feature = "agent-sample")]
+            sample: false,
             model: text(options.model)?,
             endpoint: text(options.endpoint)?,
             key: text(options.key)?,
@@ -309,6 +354,11 @@ unsafe fn open(options: &SessionOptions, persistent: bool) -> Result<Turn, i32> 
     if !Path::new(&request.cwd).is_absolute() || !Path::new(&request.data).is_absolute() {
         return Err(INVALID);
     }
+    Ok(request)
+}
+
+unsafe fn open(options: &SessionOptions, persistent: bool) -> Result<Turn, i32> {
+    let request = unsafe { request(options, persistent)? };
     Turn::start(request).map_err(|_| FAILED)
 }
 
@@ -468,7 +518,7 @@ pub unsafe extern "C" fn uat_v2_wait(
 }
 
 /// # Safety
-/// Pass the exact pointer and length from a successful v2 wait once.
+/// Pass the exact pointer and length from a successful v2 wait or sample next once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn uat_v2_free(bytes: *mut u8, len: usize) {
     if !bytes.is_null() {

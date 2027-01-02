@@ -10,6 +10,9 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+agent-sample = []
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"

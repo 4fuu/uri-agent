@@ -37,6 +37,14 @@ python3 tests/session.py
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
 
+### Experimental host approval fixture
+
+Run `cargo build --locked --offline --features agent-sample` and `python3 tests/sample.py` on Linux. This opt-in build adds a [test-only interface](tests/sample.h) and a [C host](tests/sample.c). Do not distribute it. The default build omits these symbols and the fixture tool. The worker disables built-ins and selects only `create_marker({})`, which requires approval to create an empty `uat-approved.txt` in the trusted working directory. It never replaces an existing file. This is not a sandbox.
+
+`uat_v3_open` requires a fresh session and no v2 tools. Submit one turn with `uat_v2_submit`. Call `uat_v3_next` until a final answer or terminal status. It returns live session updates and separate approval requests; only an approval frame can be answered with `uat_v3_decide`. The token identifies one request in one turn on this handle. A successful decision sends permission, not confirmation of execution. Free every successful frame's bytes exactly once with `uat_v2_free`, even if the session has closed. `uat_v2_wait` rejects sample handles.
+
+While awaiting approval, decide or cancel before blocking again on the same thread. `uat_v2_cancel` may overlap a reader. The first cancellation starts a single three-second deadline for reading the outcome, even across successive frames. Join the reader before exclusive `uat_v2_close`, which cancels and drains unread frames within its own deadline. Lost updates, oversized frames and uncertain termination fail the transport with `UNKNOWN`; do not retry automatically. This fixture does not support resume, steer or queued turns.
+
 ## Native platform limits
 
 Load the platform library by absolute path. Install its matching executable

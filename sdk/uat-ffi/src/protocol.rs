@@ -11,18 +11,43 @@ pub struct Request {
     pub resume: Option<String>,
     pub persistent: bool,
     pub read: bool,
+    #[cfg(feature = "agent-sample")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sample: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Control {
-    Submit { id: u64, prompt: String },
+    Submit {
+        id: u64,
+        prompt: String,
+    },
     Cancel(u64),
+    #[cfg(feature = "agent-sample")]
+    Decide {
+        id: u64,
+        request: u64,
+        allow: bool,
+    },
     Close,
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     Ready(String),
+    #[cfg(feature = "agent-sample")]
+    ReadyV3(String),
+    #[cfg(feature = "agent-sample")]
+    Update {
+        id: u64,
+        json: String,
+    },
+    #[cfg(feature = "agent-sample")]
+    Approval {
+        id: u64,
+        request: u64,
+        json: String,
+    },
     Settled {
         id: u64,
         result: Result<String, i32>,

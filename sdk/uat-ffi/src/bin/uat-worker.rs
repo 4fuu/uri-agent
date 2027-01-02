@@ -2,6 +2,9 @@
 mod protocol;
 #[path = "uat-worker/read.rs"]
 mod read;
+#[cfg(feature = "agent-sample")]
+#[path = "uat-worker/sample.rs"]
+mod sample;
 
 use anyhow::{Result, ensure};
 use protocol::*;
@@ -173,17 +176,39 @@ async fn main() -> Result<()> {
         .build()
         .await?;
     let limits = backend.limits().clone();
-    let host = AgentHost::builder()
+    let builder = AgentHost::builder()
         .working_directory(&req.cwd)
         .data_directory(req.data)
         .builtin_plugins(false)
         .local_tools_only(true)
-        .plugin(read)
-        .model_backend(Arc::new(backend), limits)
-        .build()
-        .await?;
-    let spec = AgentSpec::root("custom", req.model, Default::default(), &req.cwd)
-        .with_tools(req.read.then_some("read"));
+        .model_backend(Arc::new(backend), limits);
+    let spec = AgentSpec::root("custom", req.model, Default::default(), &req.cwd);
+    #[cfg(feature = "agent-sample")]
+    if req.sample {
+        ensure!(
+            !req.read && req.persistent && req.resume.is_none(),
+            "invalid sample options"
+        );
+        let (requests, approvals) = mpsc::channel(1);
+        let host = builder
+            .plugin(sample::Marker {
+                cwd: req.cwd.into(),
+                requests,
+            })
+            .build()
+            .await?;
+        let agent = host
+            .open_bound_root(
+                None,
+                spec.with_tools(["create_marker"]),
+                "uat-ffi/sample-3",
+                binding,
+            )
+            .await?;
+        return sample::serve(agent, socket, commands, approvals).await;
+    }
+    let host = builder.plugin(read).build().await?;
+    let spec = spec.with_tools(req.read.then_some("read"));
     let agent = if req.persistent {
         host.open_bound_root(req.resume.as_deref(), spec, "uat-ffi/2", binding)
             .await?
