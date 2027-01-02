@@ -25,20 +25,21 @@
         "0BSD",
         "Unicode-3.0",
         "CDLA-Permissive-2.0",
-        "MPL-2.0"
+        "MPL-2.0",
+        "MIT-0"
       ],
       "crossbeam_include_third_party_file": false,
       "retain_option_ext_mpl": true
     },
     "rustc_commit": "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25",
     "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-    "sdk_uat_ffi_cargo_toml_sha256": "f95ab56f9ae0dd3c1530e62060b3bb12f987d5afb36dd7b030b748e4ae6e392f",
-    "seeded_lockfile_sha256": "da3a7e9cc5aa2a9e55a02863910468d47342fc1991f515473302c26c086ea4e9",
-    "target_candidate_count": 199,
-    "target_candidate_set_sha256": "ab4b4c5cd7e0de1401088d1a0f60a556334a9114bcd646949fce7ee4ec8b1843",
+    "sdk_uat_ffi_cargo_toml_sha256": "26b34effea1c51c784563cfbd47a8d9cd09641449ced7eb93b4ee4277a3e407a",
+    "seeded_lockfile_sha256": "8e7a0052389b59126e881a2706d703e46ed6da55ca73761a6e1a02fdaf89189d",
+    "target_candidate_count": 235,
+    "target_candidate_set_sha256": "2733caefece0e850398fc75e433a261da3319a389a7a57462e4e4f07c22efc3e",
     "targets": {
       "aarch64-apple-darwin": {
-        "count": 189,
+        "count": 225,
         "excluded_from_union": [
           "core_detect@1.0.0",
           "multiversion@0.9.0",
@@ -51,10 +52,10 @@
           "windows-strings@0.5.1",
           "windows-sys@0.61.2"
         ],
-        "sha256": "20be54c9271bdcf55a9e87af1c4a973080e4df6f8ad6a320ca5a839ea56e5045"
+        "sha256": "db173b4cd456f71e3d864ec546d71e6d673eca68d28e5dcd06bf8521d6764352"
       },
       "x86_64-pc-windows-msvc": {
-        "count": 187,
+        "count": 223,
         "excluded_from_union": [
           "core-foundation-sys@0.8.7",
           "core-foundation@0.10.1",
@@ -69,10 +70,10 @@
           "system-configuration-sys@0.6.0",
           "system-configuration@0.7.0"
         ],
-        "sha256": "eea5e129043ee9eba313e331987d736b78ff62c766702fba62617ad2a10c178f"
+        "sha256": "9569048555e1b3d70906f7c56ad4da1ffed59426d106a4688fe8342e39f28ba5"
       },
       "x86_64-unknown-linux-gnu": {
-        "count": 186,
+        "count": 222,
         "excluded_from_union": [
           "core-foundation-sys@0.8.7",
           "core-foundation@0.10.1",
@@ -88,7 +89,7 @@
           "windows-strings@0.5.1",
           "windows-sys@0.61.2"
         ],
-        "sha256": "04d8ace6c1270e3550087e0c102ff3a9160acc7a1d96310f319391b1bf6bc661"
+        "sha256": "1b7925ae199628dd20516842ceb9c19b9809982e4ddaa70f1c93c7eb16fc3a7e"
       }
     }
   },
@@ -154,8 +155,11 @@
     "node-native": {
       "crates": [
         "adler2@2.0.1",
+        "ahash@0.8.12",
+        "aho-corasick@1.1.5",
         "alloc-no-stdlib@2.0.4",
         "alloc-stdlib@0.2.4",
+        "allocator-api2@0.2.21",
         "anyhow@1.0.104",
         "as-any@0.3.2",
         "async-compression@0.4.48",
@@ -165,11 +169,15 @@
         "aws-lc-sys@0.45.0",
         "base64@0.22.1",
         "base64@0.23.1",
+        "bit-set@0.8.0",
+        "bit-vec@0.8.0",
         "bitflags@2.13.2",
         "block-buffer@0.10.4",
         "block-buffer@0.12.1",
+        "borrow-or-share@0.2.4",
         "brotli-decompressor@5.0.3",
         "brotli@8.0.4",
+        "bytecount@0.6.9",
         "bytemuck@1.25.2",
         "byteorder-lite@0.1.0",
         "bytes@1.12.1",
@@ -197,19 +205,23 @@
         "dirs-sys@0.5.0",
         "dirs@7.0.0",
         "dyn-clone@1.0.20",
+        "email_address@0.2.10",
         "encoding_rs@0.8.41",
         "equivalent@1.0.2",
         "errno@0.3.14",
         "eventsource-stream@0.2.3",
         "fallible-iterator@0.3.0",
         "fallible-streaming-iterator@0.1.9",
+        "fancy-regex@0.20.2",
         "fastrand@2.5.0",
         "fdeflate@0.3.7",
         "filetime@0.2.29",
         "flate2@1.1.10",
+        "fluent-uri@0.4.1",
         "fnv@1.0.7",
         "foldhash@0.2.0",
         "form_urlencoded@1.2.2",
+        "fraction@0.17.0",
         "fs2@0.4.3",
         "futures-channel@0.3.34",
         "futures-core@0.3.34",
@@ -221,6 +233,7 @@
         "futures-util@0.3.34",
         "futures@0.3.34",
         "generic-array@0.14.7",
+        "getrandom@0.3.4",
         "getrandom@0.4.3",
         "gif@0.14.2",
         "glob@0.3.4",
@@ -250,11 +263,16 @@
         "indexmap@2.14.2",
         "ipnet@2.12.2",
         "itoa@1.0.18",
+        "jsonschema-regex@0.64.0",
+        "jsonschema-value@0.64.0",
+        "jsonschema@0.64.0",
         "libc@0.2.189",
         "libsqlite3-sys@0.38.2",
         "litemap@0.8.3",
+        "lock_api@0.4.14",
         "log@0.4.34",
         "memchr@2.8.3",
+        "micromap@0.3.0",
         "mime@0.3.17",
         "mime_guess@2.0.5",
         "minimal-lexical@0.2.1",
@@ -264,11 +282,21 @@
         "moxcms@0.8.1",
         "multiversion@0.9.0",
         "nom@7.1.3",
+        "num-bigint@0.4.8",
+        "num-cmp@0.1.0",
+        "num-complex@0.4.6",
+        "num-integer@0.1.47",
+        "num-iter@0.1.46",
+        "num-rational@0.4.2",
         "num-traits@0.2.19",
+        "num@0.4.3",
         "once_cell@1.21.4",
         "openssl-probe@0.2.1",
         "option-ext@0.2.0",
         "ordered-float@5.5.0",
+        "outref@0.5.2",
+        "parking_lot@0.12.5",
+        "parking_lot_core@0.9.12",
         "percent-encoding@2.3.2",
         "pin-project-lite@0.2.17",
         "pin-project@1.1.13",
@@ -279,6 +307,10 @@
         "rand@0.10.3",
         "rand_core@0.10.1",
         "ref-cast@1.0.27",
+        "referencing@0.64.0",
+        "regex-automata@0.4.19",
+        "regex-syntax@0.8.12",
+        "regex@1.13.2",
         "reqwest@0.13.5",
         "rig-core@0.42.0",
         "rusqlite@0.40.2",
@@ -304,6 +336,7 @@
         "smallvec@1.16.1",
         "socket2@0.6.5",
         "stable_deref_trait@1.2.1",
+        "strum@0.28.0",
         "subtle@2.6.1",
         "sync_wrapper@1.0.2",
         "system-configuration-sys@0.6.0",
@@ -328,10 +361,13 @@
         "typed-path@0.12.3",
         "typenum@1.20.1",
         "unicase@2.9.0",
+        "unicode-general-category@1.1.0",
         "untrusted@0.9.0",
         "url@2.5.8",
         "utf8_iter@1.0.4",
+        "uuid-simd@0.8.0",
         "uuid@1.26.1",
+        "vsimd@0.8.0",
         "want@0.3.1",
         "webpki-roots@0.26.11",
         "webpki-roots@1.0.9",
@@ -344,6 +380,7 @@
         "windows-sys@0.61.2",
         "writeable@0.6.4",
         "yoke@0.8.3",
+        "zerocopy@0.8.57",
         "zerofrom@0.1.8",
         "zeroize@1.9.0",
         "zerotrie@0.2.5",
@@ -498,7 +535,25 @@
         "mpl-source:LICENSE.txt",
         "mpl-source:src/impl.rs",
         "mpl-source:src/lib.rs",
-        "doc-verbatim-41c6380384dc6065"
+        "doc-verbatim-41c6380384dc6065",
+        "doc-verbatim-b40930bbcf80744c",
+        "doc-verbatim-010492e490b92ec8",
+        "doc-verbatim-0444c6991eead682",
+        "doc-verbatim-117829c3ca21efb1",
+        "doc-verbatim-1a2f5c12ddc934d5",
+        "doc-verbatim-29e9fe5074bd27e0",
+        "doc-verbatim-36516aefdc84c5d5",
+        "doc-verbatim-3bb1e548250b3acc",
+        "doc-verbatim-3bc70e239e912727",
+        "doc-verbatim-71674605ec4c087f",
+        "doc-verbatim-8bce3b45e49ecd14",
+        "doc-verbatim-9387c2d197e2370a",
+        "doc-verbatim-9fa38f610a00115d",
+        "doc-verbatim-a00511478c83ebb4",
+        "doc-verbatim-a5dea80c1f383cb5",
+        "doc-verbatim-c9a75f18b9ab2927",
+        "doc-verbatim-d7750dc93743ed53",
+        "doc-verbatim-f51ac2c59a222f74"
       ],
       "first_party_sources": {
         "LICENSE-APACHE": "first_party:LICENSE-APACHE",
@@ -553,8 +608,11 @@
     "worker-and-client": {
       "crates": [
         "adler2@2.0.1",
+        "ahash@0.8.12",
+        "aho-corasick@1.1.5",
         "alloc-no-stdlib@2.0.4",
         "alloc-stdlib@0.2.4",
+        "allocator-api2@0.2.21",
         "anyhow@1.0.104",
         "as-any@0.3.2",
         "async-compression@0.4.48",
@@ -564,11 +622,15 @@
         "aws-lc-sys@0.45.0",
         "base64@0.22.1",
         "base64@0.23.1",
+        "bit-set@0.8.0",
+        "bit-vec@0.8.0",
         "bitflags@2.13.2",
         "block-buffer@0.10.4",
         "block-buffer@0.12.1",
+        "borrow-or-share@0.2.4",
         "brotli-decompressor@5.0.3",
         "brotli@8.0.4",
+        "bytecount@0.6.9",
         "bytemuck@1.25.2",
         "byteorder-lite@0.1.0",
         "bytes@1.12.1",
@@ -596,19 +658,23 @@
         "dirs-sys@0.5.0",
         "dirs@7.0.0",
         "dyn-clone@1.0.20",
+        "email_address@0.2.10",
         "encoding_rs@0.8.41",
         "equivalent@1.0.2",
         "errno@0.3.14",
         "eventsource-stream@0.2.3",
         "fallible-iterator@0.3.0",
         "fallible-streaming-iterator@0.1.9",
+        "fancy-regex@0.20.2",
         "fastrand@2.5.0",
         "fdeflate@0.3.7",
         "filetime@0.2.29",
         "flate2@1.1.10",
+        "fluent-uri@0.4.1",
         "fnv@1.0.7",
         "foldhash@0.2.0",
         "form_urlencoded@1.2.2",
+        "fraction@0.17.0",
         "fs2@0.4.3",
         "futures-channel@0.3.34",
         "futures-core@0.3.34",
@@ -620,6 +686,7 @@
         "futures-util@0.3.34",
         "futures@0.3.34",
         "generic-array@0.14.7",
+        "getrandom@0.3.4",
         "getrandom@0.4.3",
         "gif@0.14.2",
         "glob@0.3.4",
@@ -649,11 +716,16 @@
         "indexmap@2.14.2",
         "ipnet@2.12.2",
         "itoa@1.0.18",
+        "jsonschema-regex@0.64.0",
+        "jsonschema-value@0.64.0",
+        "jsonschema@0.64.0",
         "libc@0.2.189",
         "libsqlite3-sys@0.38.2",
         "litemap@0.8.3",
+        "lock_api@0.4.14",
         "log@0.4.34",
         "memchr@2.8.3",
+        "micromap@0.3.0",
         "mime@0.3.17",
         "mime_guess@2.0.5",
         "minimal-lexical@0.2.1",
@@ -663,11 +735,21 @@
         "moxcms@0.8.1",
         "multiversion@0.9.0",
         "nom@7.1.3",
+        "num-bigint@0.4.8",
+        "num-cmp@0.1.0",
+        "num-complex@0.4.6",
+        "num-integer@0.1.47",
+        "num-iter@0.1.46",
+        "num-rational@0.4.2",
         "num-traits@0.2.19",
+        "num@0.4.3",
         "once_cell@1.21.4",
         "openssl-probe@0.2.1",
         "option-ext@0.2.0",
         "ordered-float@5.5.0",
+        "outref@0.5.2",
+        "parking_lot@0.12.5",
+        "parking_lot_core@0.9.12",
         "percent-encoding@2.3.2",
         "pin-project-lite@0.2.17",
         "pin-project@1.1.13",
@@ -678,6 +760,10 @@
         "rand@0.10.3",
         "rand_core@0.10.1",
         "ref-cast@1.0.27",
+        "referencing@0.64.0",
+        "regex-automata@0.4.19",
+        "regex-syntax@0.8.12",
+        "regex@1.13.2",
         "reqwest@0.13.5",
         "rig-core@0.42.0",
         "rusqlite@0.40.2",
@@ -703,6 +789,7 @@
         "smallvec@1.16.1",
         "socket2@0.6.5",
         "stable_deref_trait@1.2.1",
+        "strum@0.28.0",
         "subtle@2.6.1",
         "sync_wrapper@1.0.2",
         "system-configuration-sys@0.6.0",
@@ -727,10 +814,13 @@
         "typed-path@0.12.3",
         "typenum@1.20.1",
         "unicase@2.9.0",
+        "unicode-general-category@1.1.0",
         "untrusted@0.9.0",
         "url@2.5.8",
         "utf8_iter@1.0.4",
+        "uuid-simd@0.8.0",
         "uuid@1.26.1",
+        "vsimd@0.8.0",
         "want@0.3.1",
         "webpki-roots@0.26.11",
         "webpki-roots@1.0.9",
@@ -743,6 +833,7 @@
         "windows-sys@0.61.2",
         "writeable@0.6.4",
         "yoke@0.8.3",
+        "zerocopy@0.8.57",
         "zerofrom@0.1.8",
         "zeroize@1.9.0",
         "zerotrie@0.2.5",
@@ -894,7 +985,25 @@
         "mpl-source:LICENSE.txt",
         "mpl-source:src/impl.rs",
         "mpl-source:src/lib.rs",
-        "doc-verbatim-41c6380384dc6065"
+        "doc-verbatim-41c6380384dc6065",
+        "doc-verbatim-b40930bbcf80744c",
+        "doc-verbatim-010492e490b92ec8",
+        "doc-verbatim-0444c6991eead682",
+        "doc-verbatim-117829c3ca21efb1",
+        "doc-verbatim-1a2f5c12ddc934d5",
+        "doc-verbatim-29e9fe5074bd27e0",
+        "doc-verbatim-36516aefdc84c5d5",
+        "doc-verbatim-3bb1e548250b3acc",
+        "doc-verbatim-3bc70e239e912727",
+        "doc-verbatim-71674605ec4c087f",
+        "doc-verbatim-8bce3b45e49ecd14",
+        "doc-verbatim-9387c2d197e2370a",
+        "doc-verbatim-9fa38f610a00115d",
+        "doc-verbatim-a00511478c83ebb4",
+        "doc-verbatim-a5dea80c1f383cb5",
+        "doc-verbatim-c9a75f18b9ab2927",
+        "doc-verbatim-d7750dc93743ed53",
+        "doc-verbatim-f51ac2c59a222f74"
       ],
       "first_party_sources": {
         "LICENSE-APACHE": "first_party:LICENSE-APACHE",
@@ -954,6 +1063,34 @@
       "selected_expression": "0BSD OR MIT OR Apache-2.0",
       "version": "2.0.1"
     },
+    "ahash@0.8.12": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-0444c6991eead682"
+      ],
+      "name": "ahash",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.8.12"
+    },
+    "aho-corasick@1.1.5": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "Unlicense OR MIT",
+      "documents": [
+        "doc-verbatim-0f96a83840e146e4"
+      ],
+      "name": "aho-corasick",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "Unlicense OR MIT",
+      "version": "1.1.5"
+    },
     "alloc-no-stdlib@2.0.4": {
       "chosen_leaves": [
         "BSD-3-Clause"
@@ -981,6 +1118,20 @@
       "notes": [],
       "selected_expression": "BSD-3-Clause",
       "version": "0.2.4"
+    },
+    "allocator-api2@0.2.21": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-36516aefdc84c5d5"
+      ],
+      "name": "allocator-api2",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.2.21"
     },
     "anyhow@1.0.104": {
       "chosen_leaves": [
@@ -1116,6 +1267,34 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "0.23.1"
     },
+    "bit-set@0.8.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "Apache-2.0 OR MIT",
+      "documents": [
+        "doc-verbatim-f51ac2c59a222f74"
+      ],
+      "name": "bit-set",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "Apache-2.0 OR MIT",
+      "version": "0.8.0"
+    },
+    "bit-vec@0.8.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "Apache-2.0 OR MIT",
+      "documents": [
+        "doc-verbatim-f51ac2c59a222f74"
+      ],
+      "name": "bit-vec",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "Apache-2.0 OR MIT",
+      "version": "0.8.0"
+    },
     "bitflags@2.13.2": {
       "chosen_leaves": [
         "MIT"
@@ -1158,6 +1337,20 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "0.12.1"
     },
+    "borrow-or-share@0.2.4": {
+      "chosen_leaves": [
+        "MIT-0"
+      ],
+      "declared_license": "MIT-0",
+      "documents": [
+        "doc-verbatim-010492e490b92ec8"
+      ],
+      "name": "borrow-or-share",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT-0",
+      "version": "0.2.4"
+    },
     "brotli-decompressor@5.0.3": {
       "chosen_leaves": [
         "BSD-3-Clause"
@@ -1189,6 +1382,22 @@
       "notes": [],
       "selected_expression": "BSD-3-Clause AND MIT",
       "version": "8.0.4"
+    },
+    "bytecount@0.6.9": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "Apache-2.0/MIT",
+      "documents": [
+        "doc-verbatim-a5dea80c1f383cb5"
+      ],
+      "name": "bytecount",
+      "needs_counsel": false,
+      "notes": [
+        "Normalized legacy 'Apache-2.0/MIT' to 'Apache-2.0 OR MIT' based on the upstream dual license."
+      ],
+      "selected_expression": "Apache-2.0 OR MIT",
+      "version": "0.6.9"
     },
     "bytemuck@1.25.2": {
       "chosen_leaves": [
@@ -1570,6 +1779,20 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "1.0.20"
     },
+    "email_address@0.2.10": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-d7750dc93743ed53"
+      ],
+      "name": "email_address",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.2.10"
+    },
     "encoding_rs@0.8.41": {
       "chosen_leaves": [
         "BSD-3-Clause",
@@ -1661,6 +1884,20 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "0.1.9"
     },
+    "fancy-regex@0.20.2": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-3bc70e239e912727"
+      ],
+      "name": "fancy-regex",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT",
+      "version": "0.20.2"
+    },
     "fastrand@2.5.0": {
       "chosen_leaves": [
         "MIT"
@@ -1719,6 +1956,20 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "1.1.10"
     },
+    "fluent-uri@0.4.1": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-9fa38f610a00115d"
+      ],
+      "name": "fluent-uri",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT",
+      "version": "0.4.1"
+    },
     "fnv@1.0.7": {
       "chosen_leaves": [
         "MIT"
@@ -1762,6 +2013,20 @@
       "notes": [],
       "selected_expression": "MIT OR Apache-2.0",
       "version": "1.2.2"
+    },
+    "fraction@0.17.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "fraction",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.17.0"
     },
     "fs2@0.4.3": {
       "chosen_leaves": [
@@ -1920,6 +2185,20 @@
       "notes": [],
       "selected_expression": "MIT",
       "version": "0.14.7"
+    },
+    "getrandom@0.3.4": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-29e9fe5074bd27e0"
+      ],
+      "name": "getrandom",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.3.4"
     },
     "getrandom@0.4.3": {
       "chosen_leaves": [
@@ -2327,6 +2606,52 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "1.0.18"
     },
+    "jsonschema-regex@0.64.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-117829c3ca21efb1"
+      ],
+      "name": "jsonschema-regex",
+      "needs_counsel": false,
+      "notes": [
+        "Repository root MIT license at the published crate revision."
+      ],
+      "selected_expression": "MIT",
+      "version": "0.64.0"
+    },
+    "jsonschema-value@0.64.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-117829c3ca21efb1"
+      ],
+      "name": "jsonschema-value",
+      "needs_counsel": false,
+      "notes": [
+        "Repository root MIT license at the published crate revision."
+      ],
+      "selected_expression": "MIT",
+      "version": "0.64.0"
+    },
+    "jsonschema@0.64.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-117829c3ca21efb1"
+      ],
+      "name": "jsonschema",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT",
+      "version": "0.64.0"
+    },
     "libc@0.2.189": {
       "chosen_leaves": [
         "MIT"
@@ -2369,6 +2694,20 @@
       "selected_expression": "Unicode-3.0",
       "version": "0.8.3"
     },
+    "lock_api@0.4.14": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c9a75f18b9ab2927"
+      ],
+      "name": "lock_api",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.4.14"
+    },
     "log@0.4.34": {
       "chosen_leaves": [
         "MIT"
@@ -2396,6 +2735,20 @@
       "notes": [],
       "selected_expression": "Unlicense OR MIT",
       "version": "2.8.3"
+    },
+    "micromap@0.3.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-9387c2d197e2370a"
+      ],
+      "name": "micromap",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT",
+      "version": "0.3.0"
     },
     "mime@0.3.17": {
       "chosen_leaves": [
@@ -2529,6 +2882,92 @@
       "selected_expression": "MIT",
       "version": "7.1.3"
     },
+    "num-bigint@0.4.8": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "num-bigint",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.4.8"
+    },
+    "num-cmp@0.1.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT/Apache-2.0",
+      "documents": [
+        "doc-verbatim-3bb1e548250b3acc"
+      ],
+      "name": "num-cmp",
+      "needs_counsel": false,
+      "notes": [
+        "Normalized legacy 'MIT/Apache-2.0' to 'MIT OR Apache-2.0' based on the upstream dual license."
+      ],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.1.0"
+    },
+    "num-complex@0.4.6": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "num-complex",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.4.6"
+    },
+    "num-integer@0.1.47": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "num-integer",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.1.47"
+    },
+    "num-iter@0.1.46": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "num-iter",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.1.46"
+    },
+    "num-rational@0.4.2": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "num-rational",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.4.2"
+    },
     "num-traits@0.2.19": {
       "chosen_leaves": [
         "MIT"
@@ -2542,6 +2981,20 @@
       "notes": [],
       "selected_expression": "MIT OR Apache-2.0",
       "version": "0.2.19"
+    },
+    "num@0.4.3": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "num",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.4.3"
     },
     "once_cell@1.21.4": {
       "chosen_leaves": [
@@ -2600,6 +3053,48 @@
       "notes": [],
       "selected_expression": "MIT",
       "version": "5.5.0"
+    },
+    "outref@0.5.2": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-a00511478c83ebb4"
+      ],
+      "name": "outref",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT",
+      "version": "0.5.2"
+    },
+    "parking_lot@0.12.5": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c9a75f18b9ab2927"
+      ],
+      "name": "parking_lot",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.12.5"
+    },
+    "parking_lot_core@0.9.12": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-c9a75f18b9ab2927"
+      ],
+      "name": "parking_lot_core",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.9.12"
     },
     "percent-encoding@2.3.2": {
       "chosen_leaves": [
@@ -2742,6 +3237,62 @@
       "notes": [],
       "selected_expression": "MIT OR Apache-2.0",
       "version": "1.0.27"
+    },
+    "referencing@0.64.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-117829c3ca21efb1"
+      ],
+      "name": "referencing",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT",
+      "version": "0.64.0"
+    },
+    "regex-automata@0.4.19": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "regex-automata",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.4.19"
+    },
+    "regex-syntax@0.8.12": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "regex-syntax",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "0.8.12"
+    },
+    "regex@1.13.2": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT OR Apache-2.0",
+      "documents": [
+        "doc-verbatim-6485b8ed310d3f03"
+      ],
+      "name": "regex",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT OR Apache-2.0",
+      "version": "1.13.2"
     },
     "reqwest@0.13.5": {
       "chosen_leaves": [
@@ -3095,6 +3646,20 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "1.2.1"
     },
+    "strum@0.28.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-8bce3b45e49ecd14"
+      ],
+      "name": "strum",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "MIT",
+      "version": "0.28.0"
+    },
     "subtle@2.6.1": {
       "chosen_leaves": [
         "BSD-3-Clause"
@@ -3431,6 +3996,20 @@
       "selected_expression": "MIT OR Apache-2.0",
       "version": "2.9.0"
     },
+    "unicode-general-category@1.1.0": {
+      "chosen_leaves": [
+        "Apache-2.0"
+      ],
+      "declared_license": "Apache-2.0",
+      "documents": [
+        "doc-verbatim-b40930bbcf80744c"
+      ],
+      "name": "unicode-general-category",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "Apache-2.0",
+      "version": "1.1.0"
+    },
     "untrusted@0.9.0": {
       "chosen_leaves": [
         "ISC"
@@ -3473,6 +4052,22 @@
       "selected_expression": "Apache-2.0 OR MIT",
       "version": "1.0.4"
     },
+    "uuid-simd@0.8.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-71674605ec4c087f"
+      ],
+      "name": "uuid-simd",
+      "needs_counsel": false,
+      "notes": [
+        "Repository root MIT license at the published crate revision."
+      ],
+      "selected_expression": "MIT",
+      "version": "0.8.0"
+    },
     "uuid@1.26.1": {
       "chosen_leaves": [
         "MIT"
@@ -3486,6 +4081,22 @@
       "notes": [],
       "selected_expression": "Apache-2.0 OR MIT",
       "version": "1.26.1"
+    },
+    "vsimd@0.8.0": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "MIT",
+      "documents": [
+        "doc-verbatim-71674605ec4c087f"
+      ],
+      "name": "vsimd",
+      "needs_counsel": false,
+      "notes": [
+        "Repository root MIT license at the published crate revision."
+      ],
+      "selected_expression": "MIT",
+      "version": "0.8.0"
     },
     "want@0.3.1": {
       "chosen_leaves": [
@@ -3657,6 +4268,20 @@
       "selected_expression": "Unicode-3.0",
       "version": "0.8.3"
     },
+    "zerocopy@0.8.57": {
+      "chosen_leaves": [
+        "MIT"
+      ],
+      "declared_license": "BSD-2-Clause OR Apache-2.0 OR MIT",
+      "documents": [
+        "doc-verbatim-1a2f5c12ddc934d5"
+      ],
+      "name": "zerocopy",
+      "needs_counsel": false,
+      "notes": [],
+      "selected_expression": "BSD-2-Clause OR Apache-2.0 OR MIT",
+      "version": "0.8.57"
+    },
     "zerofrom@0.1.8": {
       "chosen_leaves": [
         "Unicode-3.0"
@@ -3797,6 +4422,24 @@
       "sha256": "000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824",
       "source": "crate:system-configuration-sys@0.6.0"
     },
+    "doc-verbatim-010492e490b92ec8": {
+      "id": "doc-verbatim-010492e490b92ec8",
+      "kind": "verbatim",
+      "label": "borrow-or-share@0.2.4 license text",
+      "member": "borrow-or-share-0.2.4/LICENSE",
+      "output_name": "MIT-0-010492e490b9.txt",
+      "output_sha256": "010492e490b92ec85db01daad2a290ea5959f29314a1c4ff25e7a172e223abf9",
+      "output_size": 904,
+      "provenance": [
+        {
+          "member": "borrow-or-share-0.2.4/LICENSE",
+          "sha256": "010492e490b92ec85db01daad2a290ea5959f29314a1c4ff25e7a172e223abf9",
+          "source": "crate:borrow-or-share@0.2.4"
+        }
+      ],
+      "sha256": "010492e490b92ec85db01daad2a290ea5959f29314a1c4ff25e7a172e223abf9",
+      "source": "crate:borrow-or-share@0.2.4"
+    },
     "doc-verbatim-025436edff4cfcdd": {
       "id": "doc-verbatim-025436edff4cfcdd",
       "kind": "verbatim",
@@ -3814,6 +4457,24 @@
       ],
       "sha256": "025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112",
       "source": "crate:flate2@1.1.10"
+    },
+    "doc-verbatim-0444c6991eead682": {
+      "id": "doc-verbatim-0444c6991eead682",
+      "kind": "verbatim",
+      "label": "ahash@0.8.12 license text",
+      "member": "ahash-0.8.12/LICENSE-MIT",
+      "output_name": "MIT-0444c6991eea.txt",
+      "output_sha256": "0444c6991eead6822f7b9102e654448d51624431119546492e8b231db42c48bb",
+      "output_size": 1057,
+      "provenance": [
+        {
+          "member": "ahash-0.8.12/LICENSE-MIT",
+          "sha256": "0444c6991eead6822f7b9102e654448d51624431119546492e8b231db42c48bb",
+          "source": "crate:ahash@0.8.12"
+        }
+      ],
+      "sha256": "0444c6991eead6822f7b9102e654448d51624431119546492e8b231db42c48bb",
+      "source": "crate:ahash@0.8.12"
     },
     "doc-verbatim-058f01fe181608d0": {
       "id": "doc-verbatim-058f01fe181608d0",
@@ -3977,10 +4638,43 @@
           "member": "memchr-2.8.3/LICENSE-MIT",
           "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f",
           "source": "crate:memchr@2.8.3"
+        },
+        {
+          "member": "aho-corasick-1.1.5/LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f",
+          "source": "crate:aho-corasick@1.1.5"
         }
       ],
       "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f",
       "source": "crate:byteorder-lite@0.1.0"
+    },
+    "doc-verbatim-117829c3ca21efb1": {
+      "id": "doc-verbatim-117829c3ca21efb1",
+      "kind": "verbatim",
+      "label": "jsonschema-regex@0.64.0 license text",
+      "member": null,
+      "output_name": "MIT-117829c3ca21.txt",
+      "output_sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+      "output_size": 1075,
+      "provenance": [
+        {
+          "member": null,
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "source": "url:Stranger6667/jsonschema-LICENSE"
+        },
+        {
+          "member": "jsonschema-0.64.0/LICENSE",
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "source": "crate:jsonschema@0.64.0"
+        },
+        {
+          "member": "referencing-0.64.0/LICENSE",
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "source": "crate:referencing@0.64.0"
+        }
+      ],
+      "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+      "source": "url:Stranger6667/jsonschema-LICENSE"
     },
     "doc-verbatim-11789f45bb180841": {
       "id": "doc-verbatim-11789f45bb180841",
@@ -4071,6 +4765,24 @@
       ],
       "sha256": "1954992a2b32e8a2af24a4c11b726902e344c1934b947a77f04d404908f8db30",
       "source": "crate:schemars@1.2.2"
+    },
+    "doc-verbatim-1a2f5c12ddc934d5": {
+      "id": "doc-verbatim-1a2f5c12ddc934d5",
+      "kind": "verbatim",
+      "label": "zerocopy@0.8.57 license text",
+      "member": "zerocopy-0.8.57/LICENSE-MIT",
+      "output_name": "MIT-1a2f5c12ddc9.txt",
+      "output_sha256": "1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df",
+      "output_size": 1060,
+      "provenance": [
+        {
+          "member": "zerocopy-0.8.57/LICENSE-MIT",
+          "sha256": "1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df",
+          "source": "crate:zerocopy@0.8.57"
+        }
+      ],
+      "sha256": "1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df",
+      "source": "crate:zerocopy@0.8.57"
     },
     "doc-verbatim-1c7cf76689c837a6": {
       "id": "doc-verbatim-1c7cf76689c837a6",
@@ -4283,6 +4995,24 @@
       "sha256": "29662666b44dff84977b46e05642cdef910bc3a93a17b5fd86e632bafa59cf21",
       "source": "crate:std_detect@0.1.5"
     },
+    "doc-verbatim-29e9fe5074bd27e0": {
+      "id": "doc-verbatim-29e9fe5074bd27e0",
+      "kind": "verbatim",
+      "label": "getrandom@0.3.4 license text",
+      "member": "getrandom-0.3.4/LICENSE-MIT",
+      "output_name": "MIT-29e9fe5074bd.txt",
+      "output_sha256": "29e9fe5074bd27e0e5d5d110394fbbcd841baee2651a3c4b4560a632702cede4",
+      "output_size": 1130,
+      "provenance": [
+        {
+          "member": "getrandom-0.3.4/LICENSE-MIT",
+          "sha256": "29e9fe5074bd27e0e5d5d110394fbbcd841baee2651a3c4b4560a632702cede4",
+          "source": "crate:getrandom@0.3.4"
+        }
+      ],
+      "sha256": "29e9fe5074bd27e0e5d5d110394fbbcd841baee2651a3c4b4560a632702cede4",
+      "source": "crate:getrandom@0.3.4"
+    },
     "doc-verbatim-2d01890414494742": {
       "id": "doc-verbatim-2d01890414494742",
       "kind": "verbatim",
@@ -4318,6 +5048,24 @@
       ],
       "sha256": "3521672491a3479422d5fe1aca6645dd2984090f85da6e5205abfb18fb7a6897",
       "source": "crate:crypto-common@0.1.7"
+    },
+    "doc-verbatim-36516aefdc84c5d5": {
+      "id": "doc-verbatim-36516aefdc84c5d5",
+      "kind": "verbatim",
+      "label": "allocator-api2@0.2.21 license text",
+      "member": "allocator-api2-0.2.21/LICENSE-MIT",
+      "output_name": "MIT-36516aefdc84.txt",
+      "output_sha256": "36516aefdc84c5d5a1e7485425913a22dbda69eb1930c5e84d6ae4972b5194b9",
+      "output_size": 1046,
+      "provenance": [
+        {
+          "member": "allocator-api2-0.2.21/LICENSE-MIT",
+          "sha256": "36516aefdc84c5d5a1e7485425913a22dbda69eb1930c5e84d6ae4972b5194b9",
+          "source": "crate:allocator-api2@0.2.21"
+        }
+      ],
+      "sha256": "36516aefdc84c5d5a1e7485425913a22dbda69eb1930c5e84d6ae4972b5194b9",
+      "source": "crate:allocator-api2@0.2.21"
     },
     "doc-verbatim-378f5840b258e277": {
       "id": "doc-verbatim-378f5840b258e277",
@@ -4415,6 +5163,42 @@
       ],
       "sha256": "3970ecb00e1ebaa4eeec6819aad0a572a0436b29077e8fade4853143fa776b30",
       "source": "crate:tokio-rusqlite@0.8.0"
+    },
+    "doc-verbatim-3bb1e548250b3acc": {
+      "id": "doc-verbatim-3bb1e548250b3acc",
+      "kind": "verbatim",
+      "label": "num-cmp@0.1.0 license text",
+      "member": "num-cmp-0.1.0/LICENSE.txt",
+      "output_name": "MIT-3bb1e548250b.txt",
+      "output_sha256": "3bb1e548250b3acc43febde65a5cdba9f2e0a3288018aa41f009a3c59ffab51a",
+      "output_size": 20512,
+      "provenance": [
+        {
+          "member": "num-cmp-0.1.0/LICENSE.txt",
+          "sha256": "3bb1e548250b3acc43febde65a5cdba9f2e0a3288018aa41f009a3c59ffab51a",
+          "source": "crate:num-cmp@0.1.0"
+        }
+      ],
+      "sha256": "3bb1e548250b3acc43febde65a5cdba9f2e0a3288018aa41f009a3c59ffab51a",
+      "source": "crate:num-cmp@0.1.0"
+    },
+    "doc-verbatim-3bc70e239e912727": {
+      "id": "doc-verbatim-3bc70e239e912727",
+      "kind": "verbatim",
+      "label": "fancy-regex@0.20.2 license text",
+      "member": "fancy-regex-0.20.2/LICENSE",
+      "output_name": "MIT-3bc70e239e91.txt",
+      "output_sha256": "3bc70e239e91272782006c638fc0452a714d384224f11f0923036b7be07cf9b5",
+      "output_size": 1081,
+      "provenance": [
+        {
+          "member": "fancy-regex-0.20.2/LICENSE",
+          "sha256": "3bc70e239e91272782006c638fc0452a714d384224f11f0923036b7be07cf9b5",
+          "source": "crate:fancy-regex@0.20.2"
+        }
+      ],
+      "sha256": "3bc70e239e91272782006c638fc0452a714d384224f11f0923036b7be07cf9b5",
+      "source": "crate:fancy-regex@0.20.2"
     },
     "doc-verbatim-3c92a19e541755a9": {
       "id": "doc-verbatim-3c92a19e541755a9",
@@ -4929,6 +5713,56 @@
           "member": "num-traits-0.2.19/LICENSE-MIT",
           "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
           "source": "crate:num-traits@0.2.19"
+        },
+        {
+          "member": "fraction-0.17.0/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:fraction@0.17.0"
+        },
+        {
+          "member": "num-bigint-0.4.8/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:num-bigint@0.4.8"
+        },
+        {
+          "member": "num-complex-0.4.6/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:num-complex@0.4.6"
+        },
+        {
+          "member": "num-integer-0.1.47/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:num-integer@0.1.47"
+        },
+        {
+          "member": "num-iter-0.1.46/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:num-iter@0.1.46"
+        },
+        {
+          "member": "num-rational-0.4.2/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:num-rational@0.4.2"
+        },
+        {
+          "member": "num-0.4.3/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:num@0.4.3"
+        },
+        {
+          "member": "regex-automata-0.4.19/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:regex-automata@0.4.19"
+        },
+        {
+          "member": "regex-syntax-0.8.12/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:regex-syntax@0.8.12"
+        },
+        {
+          "member": "regex-1.13.2/LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
+          "source": "crate:regex@1.13.2"
         }
       ],
       "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb",
@@ -5091,6 +5925,24 @@
       ],
       "sha256": "70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9",
       "source": "crate:hybrid-array@0.4.15"
+    },
+    "doc-verbatim-71674605ec4c087f": {
+      "id": "doc-verbatim-71674605ec4c087f",
+      "kind": "verbatim",
+      "label": "uuid-simd@0.8.0 license text",
+      "member": null,
+      "output_name": "MIT-71674605ec4c.txt",
+      "output_sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+      "output_size": 1062,
+      "provenance": [
+        {
+          "member": null,
+          "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+          "source": "url:Nugine/simd-LICENSE"
+        }
+      ],
+      "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+      "source": "url:Nugine/simd-LICENSE"
     },
     "doc-verbatim-728536b4160e051f": {
       "id": "doc-verbatim-728536b4160e051f",
@@ -5451,6 +6303,24 @@
       "sha256": "8b6e9feec03e7c9a5facb26855cecd31662bf989b636bcfe79521bdf8ac863f0",
       "source": "crate:rand_core@0.10.1"
     },
+    "doc-verbatim-8bce3b45e49ecd14": {
+      "id": "doc-verbatim-8bce3b45e49ecd14",
+      "kind": "verbatim",
+      "label": "strum@0.28.0 license text",
+      "member": "strum-0.28.0/LICENSE",
+      "output_name": "MIT-8bce3b45e49e.txt",
+      "output_sha256": "8bce3b45e49ecd1461f223b46de133d8f62cd39f745cfdaf81bee554b908bd42",
+      "output_size": 1072,
+      "provenance": [
+        {
+          "member": "strum-0.28.0/LICENSE",
+          "sha256": "8bce3b45e49ecd1461f223b46de133d8f62cd39f745cfdaf81bee554b908bd42",
+          "source": "crate:strum@0.28.0"
+        }
+      ],
+      "sha256": "8bce3b45e49ecd1461f223b46de133d8f62cd39f745cfdaf81bee554b908bd42",
+      "source": "crate:strum@0.28.0"
+    },
     "doc-verbatim-8c7516d4b27b1e49": {
       "id": "doc-verbatim-8c7516d4b27b1e49",
       "kind": "verbatim",
@@ -5587,6 +6457,24 @@
       "sha256": "91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69",
       "source": "crate:security-framework-sys@2.17.0"
     },
+    "doc-verbatim-9387c2d197e2370a": {
+      "id": "doc-verbatim-9387c2d197e2370a",
+      "kind": "verbatim",
+      "label": "micromap@0.3.0 license text",
+      "member": "micromap-0.3.0/LICENSE.txt",
+      "output_name": "MIT-9387c2d197e2.txt",
+      "output_sha256": "9387c2d197e2370a740ca457dae1662c56de56b811ee4862024343961307f9bf",
+      "output_size": 1065,
+      "provenance": [
+        {
+          "member": "micromap-0.3.0/LICENSE.txt",
+          "sha256": "9387c2d197e2370a740ca457dae1662c56de56b811ee4862024343961307f9bf",
+          "source": "crate:micromap@0.3.0"
+        }
+      ],
+      "sha256": "9387c2d197e2370a740ca457dae1662c56de56b811ee4862024343961307f9bf",
+      "source": "crate:micromap@0.3.0"
+    },
     "doc-verbatim-946c9835d8034d24": {
       "id": "doc-verbatim-946c9835d8034d24",
       "kind": "verbatim",
@@ -5676,6 +6564,60 @@
       ],
       "sha256": "9e0dfd2dd4173a530e238cb6adb37aa78c34c6bc7444e0e10c1ab5d8881f63ba",
       "source": "crate:digest@0.10.7"
+    },
+    "doc-verbatim-9fa38f610a00115d": {
+      "id": "doc-verbatim-9fa38f610a00115d",
+      "kind": "verbatim",
+      "label": "fluent-uri@0.4.1 license text",
+      "member": "fluent-uri-0.4.1/LICENSE",
+      "output_name": "MIT-9fa38f610a00.txt",
+      "output_sha256": "9fa38f610a00115dd1f612bdd3559e3b381ea579538b6ff25a5899da250a5fce",
+      "output_size": 1066,
+      "provenance": [
+        {
+          "member": "fluent-uri-0.4.1/LICENSE",
+          "sha256": "9fa38f610a00115dd1f612bdd3559e3b381ea579538b6ff25a5899da250a5fce",
+          "source": "crate:fluent-uri@0.4.1"
+        }
+      ],
+      "sha256": "9fa38f610a00115dd1f612bdd3559e3b381ea579538b6ff25a5899da250a5fce",
+      "source": "crate:fluent-uri@0.4.1"
+    },
+    "doc-verbatim-a00511478c83ebb4": {
+      "id": "doc-verbatim-a00511478c83ebb4",
+      "kind": "verbatim",
+      "label": "outref@0.5.2 license text",
+      "member": "outref-0.5.2/LICENSE",
+      "output_name": "MIT-a00511478c83.txt",
+      "output_sha256": "a00511478c83ebb464ef19d840f061c7444adc4636bb561900e75c5808cfc6cc",
+      "output_size": 1062,
+      "provenance": [
+        {
+          "member": "outref-0.5.2/LICENSE",
+          "sha256": "a00511478c83ebb464ef19d840f061c7444adc4636bb561900e75c5808cfc6cc",
+          "source": "crate:outref@0.5.2"
+        }
+      ],
+      "sha256": "a00511478c83ebb464ef19d840f061c7444adc4636bb561900e75c5808cfc6cc",
+      "source": "crate:outref@0.5.2"
+    },
+    "doc-verbatim-a5dea80c1f383cb5": {
+      "id": "doc-verbatim-a5dea80c1f383cb5",
+      "kind": "verbatim",
+      "label": "bytecount@0.6.9 license text",
+      "member": "bytecount-0.6.9/LICENSE.MIT",
+      "output_name": "MIT-a5dea80c1f38.txt",
+      "output_sha256": "a5dea80c1f383cb5f80a6bb0da5e55a2beb9f24adb123ce6300af2cbaaa3bf65",
+      "output_size": 1068,
+      "provenance": [
+        {
+          "member": "bytecount-0.6.9/LICENSE.MIT",
+          "sha256": "a5dea80c1f383cb5f80a6bb0da5e55a2beb9f24adb123ce6300af2cbaaa3bf65",
+          "source": "crate:bytecount@0.6.9"
+        }
+      ],
+      "sha256": "a5dea80c1f383cb5f80a6bb0da5e55a2beb9f24adb123ce6300af2cbaaa3bf65",
+      "source": "crate:bytecount@0.6.9"
     },
     "doc-verbatim-a65f5d0a945d2677": {
       "id": "doc-verbatim-a65f5d0a945d2677",
@@ -5866,6 +6808,24 @@
       ],
       "sha256": "b38f11f6096706e6de553dabe2a7ed142d59b6fa8c97e290c67496154745cdd5",
       "source": "crate:idna@1.1.0"
+    },
+    "doc-verbatim-b40930bbcf80744c": {
+      "id": "doc-verbatim-b40930bbcf80744c",
+      "kind": "verbatim",
+      "label": "unicode-general-category@1.1.0 license text",
+      "member": "unicode-general-category-1.1.0/LICENSE",
+      "output_name": "Apache-2.0-b40930bbcf80.txt",
+      "output_sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "output_size": 11357,
+      "provenance": [
+        {
+          "member": "unicode-general-category-1.1.0/LICENSE",
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+          "source": "crate:unicode-general-category@1.1.0"
+        }
+      ],
+      "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+      "source": "crate:unicode-general-category@1.1.0"
     },
     "doc-verbatim-b4eb00df6e2a4d22": {
       "id": "doc-verbatim-b4eb00df6e2a4d22",
@@ -6097,6 +7057,34 @@
       "sha256": "c816a0749cdc6bf062a5111c159723de51b2bfac66a1dac2655abd9e6b1583eb",
       "source": "crate:try-lock@0.2.5"
     },
+    "doc-verbatim-c9a75f18b9ab2927": {
+      "id": "doc-verbatim-c9a75f18b9ab2927",
+      "kind": "verbatim",
+      "label": "lock_api@0.4.14 license text",
+      "member": "lock_api-0.4.14/LICENSE-MIT",
+      "output_name": "MIT-c9a75f18b9ab.txt",
+      "output_sha256": "c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5",
+      "output_size": 1071,
+      "provenance": [
+        {
+          "member": "lock_api-0.4.14/LICENSE-MIT",
+          "sha256": "c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5",
+          "source": "crate:lock_api@0.4.14"
+        },
+        {
+          "member": "parking_lot-0.12.5/LICENSE-MIT",
+          "sha256": "c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5",
+          "source": "crate:parking_lot@0.12.5"
+        },
+        {
+          "member": "parking_lot_core-0.9.12/LICENSE-MIT",
+          "sha256": "c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5",
+          "source": "crate:parking_lot_core@0.9.12"
+        }
+      ],
+      "sha256": "c9a75f18b9ab2927829a208fc6aa2cf4e63b8420887ba29cdb265d6619ae82d5",
+      "source": "crate:lock_api@0.4.14"
+    },
     "doc-verbatim-ce7bc3499fee93d5": {
       "id": "doc-verbatim-ce7bc3499fee93d5",
       "kind": "verbatim",
@@ -6191,6 +7179,24 @@
       ],
       "sha256": "d5c22aa3118d240e877ad41c5d9fa232f9c77d757d4aac0c2f943afc0a95e0ef",
       "source": "crate:block-buffer@0.10.4"
+    },
+    "doc-verbatim-d7750dc93743ed53": {
+      "id": "doc-verbatim-d7750dc93743ed53",
+      "kind": "verbatim",
+      "label": "email_address@0.2.10 license text",
+      "member": "email_address-0.2.10/LICENSE-MIT",
+      "output_name": "MIT-d7750dc93743.txt",
+      "output_sha256": "d7750dc93743ed53763ec9be90d033678ff07fb7ddca8486b75d0457ffa9b46c",
+      "output_size": 1078,
+      "provenance": [
+        {
+          "member": "email_address-0.2.10/LICENSE-MIT",
+          "sha256": "d7750dc93743ed53763ec9be90d033678ff07fb7ddca8486b75d0457ffa9b46c",
+          "source": "crate:email_address@0.2.10"
+        }
+      ],
+      "sha256": "d7750dc93743ed53763ec9be90d033678ff07fb7ddca8486b75d0457ffa9b46c",
+      "source": "crate:email_address@0.2.10"
     },
     "doc-verbatim-da28ccc6b158fc2d": {
       "id": "doc-verbatim-da28ccc6b158fc2d",
@@ -6500,6 +7506,29 @@
       ],
       "sha256": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443",
       "source": "toolchain:unicode-3.0"
+    },
+    "doc-verbatim-f51ac2c59a222f74": {
+      "id": "doc-verbatim-f51ac2c59a222f74",
+      "kind": "verbatim",
+      "label": "bit-set@0.8.0 license text",
+      "member": "bit-set-0.8.0/LICENSE-MIT",
+      "output_name": "MIT-f51ac2c59a22.txt",
+      "output_sha256": "f51ac2c59a222f7476ce507ca879960e2b64ea64bb2786eefdbeb7b0b538d1b7",
+      "output_size": 1071,
+      "provenance": [
+        {
+          "member": "bit-set-0.8.0/LICENSE-MIT",
+          "sha256": "f51ac2c59a222f7476ce507ca879960e2b64ea64bb2786eefdbeb7b0b538d1b7",
+          "source": "crate:bit-set@0.8.0"
+        },
+        {
+          "member": "bit-vec-0.8.0/LICENSE-MIT",
+          "sha256": "f51ac2c59a222f7476ce507ca879960e2b64ea64bb2786eefdbeb7b0b538d1b7",
+          "source": "crate:bit-vec@0.8.0"
+        }
+      ],
+      "sha256": "f51ac2c59a222f7476ce507ca879960e2b64ea64bb2786eefdbeb7b0b538d1b7",
+      "source": "crate:bit-set@0.8.0"
     },
     "doc-verbatim-f7715d38a3fa1b4a": {
       "id": "doc-verbatim-f7715d38a3fa1b4a",
@@ -6974,11 +8003,11 @@
     {
       "detail": [
         "brotli-decompressor declares BSD-3-Clause/MIT (ambiguous OR vs AND): draft selects verbatim crate LICENSE BSD-3-Clause (Dropbox) and flags for counsel; MIT option text is NOT substituted with mismatched copyright.",
-        "fnv (Apache-2.0 / MIT) and 9 crates with MIT/Apache-2.0 are normalized to MIT OR Apache-2.0 (standard Rust legacy dual-license convention); MIT branch selected via accepted priority list with crate LICENSE-MIT verbatim text and copyright lines.",
+        "fnv, bytecount and 10 crates with MIT/Apache-2.0 use legacy slash syntax. The bundle selects MIT and preserves the upstream notices, including the complete num-cmp dual license.",
         "Counsel confirm slash normalization and brotli-decompressor branch selection, or ask counsel whether to include an additional MIT block from brotli upstream."
       ],
       "id": "LR-04",
-      "title": "Non-SPDX slash license strings (11 of 199 target candidates)"
+      "title": "Non-SPDX slash license strings (13 of 235 target candidates)"
     },
     {
       "detail": [
@@ -7046,6 +8075,34 @@
         "Both fetched verbatim from pinned aws-lc commit 02561621ffa4cf17c0c4f70bc11a82df36b42ae9 (sha256 41c6380384... and 088d208b... respectively) and included alongside aws-lc-sys/LICENSE and third_party/fiat/LICENSE."
       ],
       "status": "resolved-from-pinned-upstream"
+    },
+    {
+      "component": "jsonschema-regex@0.64.0",
+      "details": [
+        "The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used for https://raw.githubusercontent.com/Stranger6667/jsonschema/b37f7c0a67ee2730bd2f2888d90503ffae7fa719/LICENSE."
+      ],
+      "status": "resolved-from-pinned-upstream"
+    },
+    {
+      "component": "jsonschema-value@0.64.0",
+      "details": [
+        "The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used for https://raw.githubusercontent.com/Stranger6667/jsonschema/b37f7c0a67ee2730bd2f2888d90503ffae7fa719/LICENSE."
+      ],
+      "status": "resolved-from-pinned-upstream"
+    },
+    {
+      "component": "uuid-simd@0.8.0",
+      "details": [
+        "The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used for https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE."
+      ],
+      "status": "resolved-from-pinned-upstream"
+    },
+    {
+      "component": "vsimd@0.8.0",
+      "details": [
+        "The crate omits LICENSE. Its .cargo_vcs_info.json identifies the upstream revision used for https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE."
+      ],
+      "status": "resolved-from-pinned-upstream"
     }
   ],
   "mpl_source_materials": {
@@ -7111,6 +8168,24 @@
       "url": "https://static.crates.io/crates/adler2/2.0.1/download",
       "version": "2.0.1"
     },
+    "crate:ahash@0.8.12": {
+      "api_url": "https://crates.io/api/v1/crates/ahash/0.8.12",
+      "kind": "crate",
+      "name": "ahash",
+      "sha256": "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75",
+      "size": 43413,
+      "url": "https://static.crates.io/crates/ahash/0.8.12/download",
+      "version": "0.8.12"
+    },
+    "crate:aho-corasick@1.1.5": {
+      "api_url": "https://crates.io/api/v1/crates/aho-corasick/1.1.5",
+      "kind": "crate",
+      "name": "aho-corasick",
+      "sha256": "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba",
+      "size": 184315,
+      "url": "https://static.crates.io/crates/aho-corasick/1.1.5/download",
+      "version": "1.1.5"
+    },
     "crate:alloc-no-stdlib@2.0.4": {
       "api_url": "https://crates.io/api/v1/crates/alloc-no-stdlib/2.0.4",
       "kind": "crate",
@@ -7128,6 +8203,15 @@
       "size": 6730,
       "url": "https://static.crates.io/crates/alloc-stdlib/0.2.4/download",
       "version": "0.2.4"
+    },
+    "crate:allocator-api2@0.2.21": {
+      "api_url": "https://crates.io/api/v1/crates/allocator-api2/0.2.21",
+      "kind": "crate",
+      "name": "allocator-api2",
+      "sha256": "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923",
+      "size": 63622,
+      "url": "https://static.crates.io/crates/allocator-api2/0.2.21/download",
+      "version": "0.2.21"
     },
     "crate:anyhow@1.0.104": {
       "api_url": "https://crates.io/api/v1/crates/anyhow/1.0.104",
@@ -7210,6 +8294,24 @@
       "url": "https://static.crates.io/crates/base64/0.23.1/download",
       "version": "0.23.1"
     },
+    "crate:bit-set@0.8.0": {
+      "api_url": "https://crates.io/api/v1/crates/bit-set/0.8.0",
+      "kind": "crate",
+      "name": "bit-set",
+      "sha256": "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3",
+      "size": 16289,
+      "url": "https://static.crates.io/crates/bit-set/0.8.0/download",
+      "version": "0.8.0"
+    },
+    "crate:bit-vec@0.8.0": {
+      "api_url": "https://crates.io/api/v1/crates/bit-vec/0.8.0",
+      "kind": "crate",
+      "name": "bit-vec",
+      "sha256": "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7",
+      "size": 24132,
+      "url": "https://static.crates.io/crates/bit-vec/0.8.0/download",
+      "version": "0.8.0"
+    },
     "crate:bitflags@2.13.2": {
       "api_url": "https://crates.io/api/v1/crates/bitflags/2.13.2",
       "kind": "crate",
@@ -7237,6 +8339,15 @@
       "url": "https://static.crates.io/crates/block-buffer/0.12.1/download",
       "version": "0.12.1"
     },
+    "crate:borrow-or-share@0.2.4": {
+      "api_url": "https://crates.io/api/v1/crates/borrow-or-share/0.2.4",
+      "kind": "crate",
+      "name": "borrow-or-share",
+      "sha256": "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c",
+      "size": 5243,
+      "url": "https://static.crates.io/crates/borrow-or-share/0.2.4/download",
+      "version": "0.2.4"
+    },
     "crate:brotli-decompressor@5.0.3": {
       "api_url": "https://crates.io/api/v1/crates/brotli-decompressor/5.0.3",
       "kind": "crate",
@@ -7254,6 +8365,15 @@
       "size": 751794,
       "url": "https://static.crates.io/crates/brotli/8.0.4/download",
       "version": "8.0.4"
+    },
+    "crate:bytecount@0.6.9": {
+      "api_url": "https://crates.io/api/v1/crates/bytecount/0.6.9",
+      "kind": "crate",
+      "name": "bytecount",
+      "sha256": "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e",
+      "size": 18695,
+      "url": "https://static.crates.io/crates/bytecount/0.6.9/download",
+      "version": "0.6.9"
     },
     "crate:bytemuck@1.25.2": {
       "api_url": "https://crates.io/api/v1/crates/bytemuck/1.25.2",
@@ -7498,6 +8618,15 @@
       "url": "https://static.crates.io/crates/dyn-clone/1.0.20/download",
       "version": "1.0.20"
     },
+    "crate:email_address@0.2.10": {
+      "api_url": "https://crates.io/api/v1/crates/email_address/0.2.10",
+      "kind": "crate",
+      "name": "email_address",
+      "sha256": "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21",
+      "size": 40268,
+      "url": "https://static.crates.io/crates/email_address/0.2.10/download",
+      "version": "0.2.10"
+    },
     "crate:encoding_rs@0.8.41": {
       "api_url": "https://crates.io/api/v1/crates/encoding_rs/0.8.41",
       "kind": "crate",
@@ -7552,6 +8681,15 @@
       "url": "https://static.crates.io/crates/fallible-streaming-iterator/0.1.9/download",
       "version": "0.1.9"
     },
+    "crate:fancy-regex@0.20.2": {
+      "api_url": "https://crates.io/api/v1/crates/fancy-regex/0.20.2",
+      "kind": "crate",
+      "name": "fancy-regex",
+      "sha256": "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53",
+      "size": 287437,
+      "url": "https://static.crates.io/crates/fancy-regex/0.20.2/download",
+      "version": "0.20.2"
+    },
     "crate:fastrand@2.5.0": {
       "api_url": "https://crates.io/api/v1/crates/fastrand/2.5.0",
       "kind": "crate",
@@ -7588,6 +8726,15 @@
       "url": "https://static.crates.io/crates/flate2/1.1.10/download",
       "version": "1.1.10"
     },
+    "crate:fluent-uri@0.4.1": {
+      "api_url": "https://crates.io/api/v1/crates/fluent-uri/0.4.1",
+      "kind": "crate",
+      "name": "fluent-uri",
+      "sha256": "bc74ac4d8359ae70623506d512209619e5cf8f347124910440dbc221714b328e",
+      "size": 51205,
+      "url": "https://static.crates.io/crates/fluent-uri/0.4.1/download",
+      "version": "0.4.1"
+    },
     "crate:fnv@1.0.7": {
       "api_url": "https://crates.io/api/v1/crates/fnv/1.0.7",
       "kind": "crate",
@@ -7614,6 +8761,15 @@
       "size": 9347,
       "url": "https://static.crates.io/crates/form_urlencoded/1.2.2/download",
       "version": "1.2.2"
+    },
+    "crate:fraction@0.17.0": {
+      "api_url": "https://crates.io/api/v1/crates/fraction/0.17.0",
+      "kind": "crate",
+      "name": "fraction",
+      "sha256": "e246562084dde8ebbcc943b261c406ce4f68e5032ec28029a251a47d6a295500",
+      "size": 118037,
+      "url": "https://static.crates.io/crates/fraction/0.17.0/download",
+      "version": "0.17.0"
     },
     "crate:fs2@0.4.3": {
       "api_url": "https://crates.io/api/v1/crates/fs2/0.4.3",
@@ -7713,6 +8869,15 @@
       "size": 15950,
       "url": "https://static.crates.io/crates/generic-array/0.14.7/download",
       "version": "0.14.7"
+    },
+    "crate:getrandom@0.3.4": {
+      "api_url": "https://crates.io/api/v1/crates/getrandom/0.3.4",
+      "kind": "crate",
+      "name": "getrandom",
+      "sha256": "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd",
+      "size": 50932,
+      "url": "https://static.crates.io/crates/getrandom/0.3.4/download",
+      "version": "0.3.4"
     },
     "crate:getrandom@0.4.3": {
       "api_url": "https://crates.io/api/v1/crates/getrandom/0.4.3",
@@ -7984,6 +9149,33 @@
       "url": "https://static.crates.io/crates/itoa/1.0.18/download",
       "version": "1.0.18"
     },
+    "crate:jsonschema-regex@0.64.0": {
+      "api_url": "https://crates.io/api/v1/crates/jsonschema-regex/0.64.0",
+      "kind": "crate",
+      "name": "jsonschema-regex",
+      "sha256": "124760dd86ebf5d6d51b55c7011ac870a7071037414b2000320d4c1b0a802a0e",
+      "size": 34327,
+      "url": "https://static.crates.io/crates/jsonschema-regex/0.64.0/download",
+      "version": "0.64.0"
+    },
+    "crate:jsonschema-value@0.64.0": {
+      "api_url": "https://crates.io/api/v1/crates/jsonschema-value/0.64.0",
+      "kind": "crate",
+      "name": "jsonschema-value",
+      "sha256": "5a77769282904d719e783063e972271ee6a6165405d1426ba1883f3c3aa440eb",
+      "size": 112601,
+      "url": "https://static.crates.io/crates/jsonschema-value/0.64.0/download",
+      "version": "0.64.0"
+    },
+    "crate:jsonschema@0.64.0": {
+      "api_url": "https://crates.io/api/v1/crates/jsonschema/0.64.0",
+      "kind": "crate",
+      "name": "jsonschema",
+      "sha256": "0fc405718cd607fb9cbcc5aad5d08f02633b3b8151a299e26d18dfc4102dd39a",
+      "size": 940471,
+      "url": "https://static.crates.io/crates/jsonschema/0.64.0/download",
+      "version": "0.64.0"
+    },
     "crate:libc@0.2.189": {
       "api_url": "https://crates.io/api/v1/crates/libc/0.2.189",
       "kind": "crate",
@@ -8011,6 +9203,15 @@
       "url": "https://static.crates.io/crates/litemap/0.8.3/download",
       "version": "0.8.3"
     },
+    "crate:lock_api@0.4.14": {
+      "api_url": "https://crates.io/api/v1/crates/lock_api/0.4.14",
+      "kind": "crate",
+      "name": "lock_api",
+      "sha256": "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965",
+      "size": 29249,
+      "url": "https://static.crates.io/crates/lock_api/0.4.14/download",
+      "version": "0.4.14"
+    },
     "crate:log@0.4.34": {
       "api_url": "https://crates.io/api/v1/crates/log/0.4.34",
       "kind": "crate",
@@ -8028,6 +9229,15 @@
       "size": 99165,
       "url": "https://static.crates.io/crates/memchr/2.8.3/download",
       "version": "2.8.3"
+    },
+    "crate:micromap@0.3.0": {
+      "api_url": "https://crates.io/api/v1/crates/micromap/0.3.0",
+      "kind": "crate",
+      "name": "micromap",
+      "sha256": "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74",
+      "size": 59760,
+      "url": "https://static.crates.io/crates/micromap/0.3.0/download",
+      "version": "0.3.0"
     },
     "crate:mime@0.3.17": {
       "api_url": "https://crates.io/api/v1/crates/mime/0.3.17",
@@ -8110,6 +9320,60 @@
       "url": "https://static.crates.io/crates/nom/7.1.3/download",
       "version": "7.1.3"
     },
+    "crate:num-bigint@0.4.8": {
+      "api_url": "https://crates.io/api/v1/crates/num-bigint/0.4.8",
+      "kind": "crate",
+      "name": "num-bigint",
+      "sha256": "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367",
+      "size": 109961,
+      "url": "https://static.crates.io/crates/num-bigint/0.4.8/download",
+      "version": "0.4.8"
+    },
+    "crate:num-cmp@0.1.0": {
+      "api_url": "https://crates.io/api/v1/crates/num-cmp/0.1.0",
+      "kind": "crate",
+      "name": "num-cmp",
+      "sha256": "63335b2e2c34fae2fb0aa2cecfd9f0832a1e24b3b32ecec612c3426d46dc8aaa",
+      "size": 15375,
+      "url": "https://static.crates.io/crates/num-cmp/0.1.0/download",
+      "version": "0.1.0"
+    },
+    "crate:num-complex@0.4.6": {
+      "api_url": "https://crates.io/api/v1/crates/num-complex/0.4.6",
+      "kind": "crate",
+      "name": "num-complex",
+      "sha256": "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495",
+      "size": 30352,
+      "url": "https://static.crates.io/crates/num-complex/0.4.6/download",
+      "version": "0.4.6"
+    },
+    "crate:num-integer@0.1.47": {
+      "api_url": "https://crates.io/api/v1/crates/num-integer/0.1.47",
+      "kind": "crate",
+      "name": "num-integer",
+      "sha256": "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b",
+      "size": 23502,
+      "url": "https://static.crates.io/crates/num-integer/0.1.47/download",
+      "version": "0.1.47"
+    },
+    "crate:num-iter@0.1.46": {
+      "api_url": "https://crates.io/api/v1/crates/num-iter/0.1.46",
+      "kind": "crate",
+      "name": "num-iter",
+      "sha256": "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b",
+      "size": 10763,
+      "url": "https://static.crates.io/crates/num-iter/0.1.46/download",
+      "version": "0.1.46"
+    },
+    "crate:num-rational@0.4.2": {
+      "api_url": "https://crates.io/api/v1/crates/num-rational/0.4.2",
+      "kind": "crate",
+      "name": "num-rational",
+      "sha256": "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824",
+      "size": 28159,
+      "url": "https://static.crates.io/crates/num-rational/0.4.2/download",
+      "version": "0.4.2"
+    },
     "crate:num-traits@0.2.19": {
       "api_url": "https://crates.io/api/v1/crates/num-traits/0.2.19",
       "kind": "crate",
@@ -8118,6 +9382,15 @@
       "size": 51631,
       "url": "https://static.crates.io/crates/num-traits/0.2.19/download",
       "version": "0.2.19"
+    },
+    "crate:num@0.4.3": {
+      "api_url": "https://crates.io/api/v1/crates/num/0.4.3",
+      "kind": "crate",
+      "name": "num",
+      "sha256": "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23",
+      "size": 9575,
+      "url": "https://static.crates.io/crates/num/0.4.3/download",
+      "version": "0.4.3"
     },
     "crate:object@0.39.1": {
       "api_url": "https://crates.io/api/v1/crates/object/0.39.1",
@@ -8172,6 +9445,33 @@
       "size": 34706,
       "url": "https://static.crates.io/crates/ordered-float/5.5.0/download",
       "version": "5.5.0"
+    },
+    "crate:outref@0.5.2": {
+      "api_url": "https://crates.io/api/v1/crates/outref/0.5.2",
+      "kind": "crate",
+      "name": "outref",
+      "sha256": "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e",
+      "size": 5621,
+      "url": "https://static.crates.io/crates/outref/0.5.2/download",
+      "version": "0.5.2"
+    },
+    "crate:parking_lot@0.12.5": {
+      "api_url": "https://crates.io/api/v1/crates/parking_lot/0.12.5",
+      "kind": "crate",
+      "name": "parking_lot",
+      "sha256": "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a",
+      "size": 46735,
+      "url": "https://static.crates.io/crates/parking_lot/0.12.5/download",
+      "version": "0.12.5"
+    },
+    "crate:parking_lot_core@0.9.12": {
+      "api_url": "https://crates.io/api/v1/crates/parking_lot_core/0.9.12",
+      "kind": "crate",
+      "name": "parking_lot_core",
+      "sha256": "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1",
+      "size": 34110,
+      "url": "https://static.crates.io/crates/parking_lot_core/0.9.12/download",
+      "version": "0.9.12"
     },
     "crate:percent-encoding@2.3.2": {
       "api_url": "https://crates.io/api/v1/crates/percent-encoding/2.3.2",
@@ -8262,6 +9562,42 @@
       "size": 15335,
       "url": "https://static.crates.io/crates/ref-cast/1.0.27/download",
       "version": "1.0.27"
+    },
+    "crate:referencing@0.64.0": {
+      "api_url": "https://crates.io/api/v1/crates/referencing/0.64.0",
+      "kind": "crate",
+      "name": "referencing",
+      "sha256": "4df1fff99ff80158eea407a1009049b4e5decd3d6cef798104251148d65c45fb",
+      "size": 66097,
+      "url": "https://static.crates.io/crates/referencing/0.64.0/download",
+      "version": "0.64.0"
+    },
+    "crate:regex-automata@0.4.19": {
+      "api_url": "https://crates.io/api/v1/crates/regex-automata/0.4.19",
+      "kind": "crate",
+      "name": "regex-automata",
+      "sha256": "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158",
+      "size": 630798,
+      "url": "https://static.crates.io/crates/regex-automata/0.4.19/download",
+      "version": "0.4.19"
+    },
+    "crate:regex-syntax@0.8.12": {
+      "api_url": "https://crates.io/api/v1/crates/regex-syntax/0.8.12",
+      "kind": "crate",
+      "name": "regex-syntax",
+      "sha256": "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6",
+      "size": 359630,
+      "url": "https://static.crates.io/crates/regex-syntax/0.8.12/download",
+      "version": "0.8.12"
+    },
+    "crate:regex@1.13.2": {
+      "api_url": "https://crates.io/api/v1/crates/regex/1.13.2",
+      "kind": "crate",
+      "name": "regex",
+      "sha256": "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857",
+      "size": 162594,
+      "url": "https://static.crates.io/crates/regex/1.13.2/download",
+      "version": "1.13.2"
     },
     "crate:reqwest@0.13.5": {
       "api_url": "https://crates.io/api/v1/crates/reqwest/0.13.5",
@@ -8506,6 +9842,15 @@
       "url": "https://static.crates.io/crates/std_detect/0.1.5/download",
       "version": "0.1.5"
     },
+    "crate:strum@0.28.0": {
+      "api_url": "https://crates.io/api/v1/crates/strum/0.28.0",
+      "kind": "crate",
+      "name": "strum",
+      "sha256": "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd",
+      "size": 8550,
+      "url": "https://static.crates.io/crates/strum/0.28.0/download",
+      "version": "0.28.0"
+    },
     "crate:subtle@2.6.1": {
       "api_url": "https://crates.io/api/v1/crates/subtle/2.6.1",
       "kind": "crate",
@@ -8722,6 +10067,15 @@
       "url": "https://static.crates.io/crates/unicase/2.9.0/download",
       "version": "2.9.0"
     },
+    "crate:unicode-general-category@1.1.0": {
+      "api_url": "https://crates.io/api/v1/crates/unicode-general-category/1.1.0",
+      "kind": "crate",
+      "name": "unicode-general-category",
+      "sha256": "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f",
+      "size": 36486,
+      "url": "https://static.crates.io/crates/unicode-general-category/1.1.0/download",
+      "version": "1.1.0"
+    },
     "crate:untrusted@0.9.0": {
       "api_url": "https://crates.io/api/v1/crates/untrusted/0.9.0",
       "kind": "crate",
@@ -8749,6 +10103,15 @@
       "url": "https://static.crates.io/crates/utf8_iter/1.0.4/download",
       "version": "1.0.4"
     },
+    "crate:uuid-simd@0.8.0": {
+      "api_url": "https://crates.io/api/v1/crates/uuid-simd/0.8.0",
+      "kind": "crate",
+      "name": "uuid-simd",
+      "sha256": "23b082222b4f6619906941c17eb2297fff4c2fb96cb60164170522942a200bd8",
+      "size": 6959,
+      "url": "https://static.crates.io/crates/uuid-simd/0.8.0/download",
+      "version": "0.8.0"
+    },
     "crate:uuid@1.26.1": {
       "api_url": "https://crates.io/api/v1/crates/uuid/1.26.1",
       "kind": "crate",
@@ -8757,6 +10120,15 @@
       "size": 65928,
       "url": "https://static.crates.io/crates/uuid/1.26.1/download",
       "version": "1.26.1"
+    },
+    "crate:vsimd@0.8.0": {
+      "api_url": "https://crates.io/api/v1/crates/vsimd/0.8.0",
+      "kind": "crate",
+      "name": "vsimd",
+      "sha256": "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64",
+      "size": 21377,
+      "url": "https://static.crates.io/crates/vsimd/0.8.0/download",
+      "version": "0.8.0"
     },
     "crate:want@0.3.1": {
       "api_url": "https://crates.io/api/v1/crates/want/0.3.1",
@@ -8865,6 +10237,15 @@
       "size": 33132,
       "url": "https://static.crates.io/crates/yoke/0.8.3/download",
       "version": "0.8.3"
+    },
+    "crate:zerocopy@0.8.57": {
+      "api_url": "https://crates.io/api/v1/crates/zerocopy/0.8.57",
+      "kind": "crate",
+      "name": "zerocopy",
+      "sha256": "d35102a9f36d089ccae9e4c6802bc118be4487b80aaffc0ab4e0cf5ce92d2873",
+      "size": 285690,
+      "url": "https://static.crates.io/crates/zerocopy/0.8.57/download",
+      "version": "0.8.57"
     },
     "crate:zerofrom@0.1.8": {
       "api_url": "https://crates.io/api/v1/crates/zerofrom/0.1.8",
@@ -8976,6 +10357,18 @@
       "relpath": "licenses/Unicode-3.0.txt",
       "sha256": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443",
       "size": 1995
+    },
+    "url:Nugine/simd-LICENSE": {
+      "kind": "url",
+      "sha256": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d",
+      "size": 1062,
+      "url": "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE"
+    },
+    "url:Stranger6667/jsonschema-LICENSE": {
+      "kind": "url",
+      "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+      "size": 1075,
+      "url": "https://raw.githubusercontent.com/Stranger6667/jsonschema/b37f7c0a67ee2730bd2f2888d90503ffae7fa719/LICENSE"
     },
     "url:alloc-stdlib-bsd-upstream": {
       "kind": "url",

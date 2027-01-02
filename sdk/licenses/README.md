@@ -1,12 +1,12 @@
 # SDK third-party license and attribution materials (draft, non-legal-advice)
 
-The SDK uses MIT OR Apache-2.0 `uat-core` with the `agent` feature. Each distribution bundle includes the union of 199 registry crates across these three targets. A package may carry notices for dependencies used only on another platform.
+The SDK uses MIT OR Apache-2.0 `uat-core` with the `agent` feature. Each distribution bundle includes notices for all 235 registry crates across these three targets. A package may carry notices for dependencies used only on another platform.
 
 | Target | Registry crates | Native library | Private worker |
 | --- | ---: | --- | --- |
-| `x86_64-unknown-linux-gnu` | 186 | `libuat_ffi.so` | `uat-worker` |
-| `aarch64-apple-darwin` | 189 | `libuat_ffi.dylib` | `uat-worker` |
-| `x86_64-pc-windows-msvc` | 187 | `uat_ffi.dll` | `uat-worker.exe` |
+| `x86_64-unknown-linux-gnu` | 222 | `libuat_ffi.so` | `uat-worker` |
+| `aarch64-apple-darwin` | 225 | `libuat_ffi.dylib` | `uat-worker` |
+| `x86_64-pc-windows-msvc` | 223 | `uat_ffi.dll` | `uat-worker.exe` |
 
 Keep each pair in the same directory. Node packages also put `uat.node` beside each platform pair. The linker maps, object counts and ELF observations below describe the original Linux audit only. Verify runtime dependencies and any additional redistributed files on each release platform.
 
@@ -20,7 +20,7 @@ Build the native pair with `sdk/uat-ffi/Cargo.lock` and `--locked`. Re-audit the
 
 ## 2. Files in this directory
 
-- `manifest.json` pins 205 crate archives, 9 URL sources, the npm tarball, 3 toolchain documents and 2 first-party licenses. It maps the target union to notices and records the distribution choices below.
+- `manifest.json` pins 241 crate archives, 11 URL sources, the npm tarball, 3 toolchain documents and 2 first-party licenses. It maps the target union to notices and records the distribution choices below.
 - `generate_notices.py` — Python 3.11+ stdlib-only generator. Verifies SHA-256 of every source/member (and SRI SHA-512 for npm tarball) and verifies every rendered document's output SHA-256. Deterministic (no timestamps, sorted order, fixed LF line endings, hash-seed independent).
 - `verify_sdk_licenses.py` — Python stdlib-only artifact/staging verifier (no Cargo, rustc, network, or npm needed to run checks). Exit codes: `0` = PASS; `1` = verification FAIL (prints every problem on stderr); `2` = tool/config error (unreadable archive, or `bundles.lock.json` `manifest_sha256` does not match `manifest.json`).
 - `test_license_materials.py` — offline default test suite (`--generator` opt-in adds source fetch/cache/tamper/sysroot/policy tests).
@@ -38,7 +38,8 @@ Build the native pair with `sdk/uat-ffi/Cargo.lock` and `--locked`. Re-audit the
    - The Linux linker maps showed 105 registry crates contributing `.rlib` members to the worker and five to the client. Constants from `webpki-roots` and inlined generics from `option-ext` can reach a binary without a separate map entry. The bundles therefore cover the full dependency graphs.
    - macOS adds `core-foundation` (two versions), `security-framework`, `system-configuration` and their `-sys` crates. Windows adds `winapi`, `windows-link`, `windows-registry`, `windows-result`, `windows-strings` and `windows-sys`. The generator verifies each original MIT file against its pinned archive, including identical files shared by multiple crates. The AWS-LC source credits include AArch64 assembly headers as well as x86_64 headers.
    - **Verbatim upstream crate license file bytes** are used (deduplicated by exact SHA-256) rather than generic SPDX text substitution. This preserves per-crate copyright lines and appended notices, including `miniz_oxide`'s 4 miniz heritage copyright lines, `brotli`'s `LICENSE.MIT` (`Brotli Authors`) plus `LICENSE.BSD-3-Clause` (`Dropbox`), `subtle`'s two copyright lines, and `icu_*` `LICENSE` trailing notice `ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.` which generic SPDX `Unicode-3.0` text omits.
-   - **Selected branch policy.** `baseline.policy.accepted_license_priority` gives the order of preference. `AND` keeps all mandatory branches. Nine crates including `winapi` declare `MIT/Apache-2.0` and `fnv` declares `Apache-2.0 / MIT`. The manifest records these as dual licenses and selects MIT. `brotli-decompressor` (`BSD-3-Clause/MIT`) uses its verbatim BSD `LICENSE` and is flagged `LR-04`.
+   - The manifest selects MIT for the twelve crates that use legacy slash syntax for MIT and Apache-2.0. It preserves the complete dual license for `num-cmp`. `brotli-decompressor` (`BSD-3-Clause/MIT`) uses its verbatim BSD `LICENSE` and is flagged `LR-04`.
+   - `jsonschema-regex`, `jsonschema-value`, `uuid-simd` and `vsimd` omit the license file. The generator verifies the repository root MIT license at the commit recorded in each archive's `.cargo_vcs_info.json` against its pinned hash.
 3. **Toolchain / sysroot materials:** 13 sysroot rlibs proven linked in client `.so`, 14 in worker. Includes sysroot-only crates' `LICENSE-MIT` (`object`, `addr2line`, `gimli`, `rustc-demangle`, `std_detect`), `miniz_oxide`/`adler2` MIT texts, pinned `compiler-builtins/LICENSE.txt` (`MIT AND Apache-2.0 WITH LLVM-exception...`), `libm/LICENSE.txt`, LLVM `compiler-rt/CREDITS.TXT` at `llvmorg-23.1.8` (matching rustc's LLVM 23.1.8), toolchain `Unicode-3.0.txt` (`1991-2024 Unicode, Inc.`), and `in-tree-files` attribution parsed from hash-pinned toolchain `COPYRIGHT-library.html` (`The Rust Project Developers`, `Alex Crichton`, `Crossbeam`, `University of Illinois`, `Fuchsia Authors` lines).
 4. **AWS-LC and SQLite C code:** 168 AWS-LC C/ASM `.o` members are linked in `uat-worker` (5 `jitterentropy` `.o` linked; 29 `bignum*`; 20 `mlkem*`; 18 `mldsa`/`dilithium`). Bundle includes verbatim `aws-lc-sys/LICENSE`, nested `third_party/fiat/LICENSE`, and from pinned `aws-lc` commit `02561621ffa4cf17c0c4f70bc11a82df36b42ae9` the `s2n-bignum` and `jitterentropy` LICENSE files that are **missing from the published crate**, plus copyright lines extracted from the 5 linked Jitter Entropy `.c` files (catching `Joshua E. Hill` in `jitterentropy-gcd.c`, which upstream LICENSE header omits) and x86 asm/crypto extra headers (`HRSS authors`, exact-year `mlkem-native`, etc.). SQLite 3.53.2 `sqlite3/sqlite3.c` public-domain blessing is sliced verbatim from hash-pinned `sqlite3.c` (`sqlcipher` feature off; `libsqlite3-sys/LICENSE` MIT covers Rust wrapper).
 5. **MPL-2.0 `option-ext` source materials (dependency retained):** `option-ext` `LICENSE.txt` verbatim plus 5 unmodified source/manifest files (`Cargo.toml`, `Cargo.toml.orig`, `LICENSE.txt`, `src/impl.rs`, `src/lib.rs`) placed **flat** in `third-party-licenses/` with **byte-identical content** (file SHA-256 equals upstream member SHA-256). Exact flat filename to original path mapping is printed in `000-THIRD-PARTY-INDEX.txt` section `MPL-2.0 SOURCE MATERIALS`.
