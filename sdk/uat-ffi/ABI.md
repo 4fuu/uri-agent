@@ -33,6 +33,7 @@ python3 tests/offline.py
 python3 tests/coexist.py
 python3 tests/worker.py
 python3 tests/session.py
+python3 tests/v3.py
 ```
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
@@ -113,13 +114,16 @@ The hello checks compatibility, not authenticity: anyone able to replace the
 worker can read credentials. No request goes through arguments or temporary
 files. Unix workers inherit only `HOME`, `SSL_CERT_FILE` and `SSL_CERT_DIR`;
 Windows additionally allows `SystemRoot`, `TEMP`, `TMP` and `USERPROFILE`, and
-sets the internal `UAT_WORKER_PIPE` value itself.
+sets the internal `UAT_WORKER_PIPE` value itself. V3 sets its own `PATH` to
+`/usr/bin:/bin:/usr/local/bin` on Unix or the worker directory on Windows.
+Keep those directories trusted. Install `rg` there for `grep`; the worker
+does not download it.
 Host proxy variables are not forwarded. This isolates SQLite locks; it is
 **not a security sandbox**.
 
 The host allows ten seconds on Windows and three seconds on Unix after spawn for the hello, request transfer and readiness together. Close has a three-second grace period. If a wait is active, call cancel first, let wait return, then close exclusively. A waiter starts its three-second grace period when it observes cancellation. The host checks deadlines at approximately 100 ms intervals. On timeout it kills the worker and allows one more second for reaping. Uninterruptible kernel I/O can delay exit beyond that point. The Unix host then attempts background reaping. Normal, uncancelled turns have no time limit. If the host disappears, the worker requests cancellation on transport EOF and allows five seconds before forcing exit.
 
-**A forced stop during a turn reports `FAILED` in v1 and `UNKNOWN` in v2.** A request may have reached the provider or committed data. Never infer cancellation from a timeout or automatically retry. Worker death before a response makes wait fail; abnormal exit also makes close fail.
+**A forced stop during a turn reports `FAILED` in v1 and `UNKNOWN` in v2 and v3.** A request may have reached the provider or committed data. Never infer cancellation from a timeout or automatically retry. Worker death before a response makes wait fail; abnormal exit also makes close fail.
 
 ## One worker owns the data directory
 
