@@ -76,7 +76,9 @@ for name in ("offline.mjs", "session.mjs", "database.js", "lifecycle.js"):
     assert source.is_file(), source
     shutil.copyfile(source, tests / name)
 shutil.copyfile(HERE / "loader-smoke.mjs", args.output / "loader-smoke.mjs")
+shutil.copyfile(HERE / "agent-smoke.mjs", args.output / "agent-smoke.mjs")
 run([node, "loader-smoke.mjs"])
+run([node, "agent-smoke.mjs"])
 run([node, "--expose-gc", "--test", "--test-concurrency=1", "--test-timeout=30000",
      "test/offline.mjs", "test/session.mjs"])
 

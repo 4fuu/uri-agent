@@ -74,11 +74,13 @@ The consumer directory must not exist. The script creates a fresh private
 consumer with empty `HOME`/npm cache, an unreachable registry, no loader/source
 overrides and real `node_modules` installation (`npm install --offline
 --ignore-scripts --no-audit --no-fund`). It then runs the license verifier and
-host loader audit on the installed tree, opens/closes a real session with
+host loader audit on the installed tree, opens/closes a real v2 session with
 `loader-smoke.mjs` (Linux additionally checks `/proc/self/maps` and the installed
-worker executable), runs
+worker executable), runs `agent-smoke.mjs` (v3 `startAgentTurn` and
+`openAgentSession` with tool approval against a loopback provider), runs
 the unmodified `offline.mjs` and `session.mjs` loopback fixtures against the
-packed package, and type-checks `consumer.mts` with the builder's TypeScript.
+packed package, and type-checks `consumer.mts` (v1, v2 and v3 types) with the
+builder's TypeScript.
 No provider credentials or network service are required. If the build directory
 is not supplied, pass `--tsc /path/to/typescript/bin/tsc`; an offline consumer
 does not contain a compiler.
@@ -99,9 +101,9 @@ python3 sdk/licenses/test_license_materials.py
   with `otool` on macOS or `dumpbin` on Windows. Linux additionally checks ELF
   architecture, permissions, `$ORIGIN` RUNPATH, `DT_NEEDED` and symbol ceilings
   (glibc 2.39; GLIBCXX_3.4.30 and CXXABI_1.3.9 for the addon).
-- `verify_install.py`, `loader-smoke.mjs`, `consumer.mts`: isolated offline
-  installation, relative loading and real-session fixtures, and external type
-  resolution checks.
+- `verify_install.py`, `loader-smoke.mjs`, `agent-smoke.mjs`, `consumer.mts`:
+  isolated offline installation, relative loading, real v2 and v3 session
+  fixtures, and external type resolution checks.
 - `package.json`, `PACKAGE-README.md`: packed package metadata and installed
   README.
 
