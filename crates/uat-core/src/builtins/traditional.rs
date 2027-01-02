@@ -3247,6 +3247,14 @@ mod tests {
     async fn code_exec_calls_native_mcp_module_functions() {
         let mut registry = ModelToolRegistry::new();
         registry.register(McpStubTool).unwrap();
+        assert!(registry.definitions().is_empty());
+        assert!(registry.select(Some(&["mcp".to_string()])).is_err());
+        assert!(
+            registry
+                .dispatch("mcp", &json!({"op": "list_servers"}))
+                .await
+                .is_err()
+        );
         let catalog = Arc::new(ToolCatalog::new(vec![ToolCatalogEntry {
             name: "docs.search".to_string(),
             description: "Search documentation.".to_string(),
