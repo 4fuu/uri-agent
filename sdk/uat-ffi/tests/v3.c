@@ -49,7 +49,7 @@ static void run(const char *mode) {
         assert(transport.fd < 128 && type == SOCK_STREAM);
     }
     int cancelled = !strcmp(mode, "lag-cancel");
-    if (!strncmp(mode, "lag", 3)) {
+    if (!strncmp(mode, "lag", 3) && strcmp(mode, "lag-host")) {
         assert(getchar() == 'g');
         if (!strcmp(mode, "lag-close")) return;
         if (cancelled) assert(uat_v3_cancel(session, id) == UAT_V3_OK);
@@ -111,6 +111,12 @@ static void run(const char *mode) {
         if (f.kind == UAT_V3_FINAL) {
             assert(uat_v3_next(session, &f) == UAT_V3_INVALID);
             return;
+        }
+        if (f.kind == UAT_V3_HOOK) {
+            assert(!strcmp(mode, "lag-host"));
+            assert(uat_v3_decide(session, id, f.token, 1) == UAT_V3_OK);
+            if (!requested) assert(getchar() == 'g');
+            continue;
         }
         if (f.kind == UAT_V3_CALLBACK) {
             assert(!strcmp(mode, "lag-host") && requested == 1);

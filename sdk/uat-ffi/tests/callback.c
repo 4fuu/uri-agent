@@ -1,5 +1,6 @@
 #include "uat.h"
 #include <assert.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -93,6 +94,43 @@ static void submissions(uat_v3_session *session, int log_updates) {
     }
 }
 
+static void hooks(uat_v3_session *session) {
+    char line[4096];
+    while (fgets(line, sizeof line, stdin)) {
+        char *action = line;
+        uint64_t id;
+        assert(uat_v3_submit(session, strchr(line, ' ') + 1, &id) == UAT_V3_OK);
+        for (;;) {
+            uat_v3_frame f;
+            assert(uat_v3_next(session, &f) == UAT_V3_OK && f.input_id == id);
+            if (f.kind == UAT_V3_FINAL) {
+                assert(*action == ' ' && (!f.status || (!f.bytes && !f.len)));
+                assert(uat_v3_decide(session, id, expired, 1) == UAT_V3_INVALID);
+                printf("final %d\n", f.status);
+                uat_v3_free(f.bytes, f.len);
+                break;
+            }
+            printf("%u %.*s\n", f.kind, (int)f.len, f.bytes);
+            uat_v3_free(f.bytes, f.len);
+            if (f.kind == UAT_V3_UPDATE) continue;
+            assert(f.kind == UAT_V3_HOOK && *action != ' ');
+            assert(uat_v3_respond(session, id, f.token, ticket) == UAT_V3_INVALID);
+            assert(uat_v3_decide(session, id, expired, 1) == UAT_V3_INVALID);
+            memcpy(expired, f.token, sizeof expired);
+            char step = *action++;
+            if (step == 'x') return;
+            if (step == 't') continue;
+            if (step == 'c') {
+                assert(uat_v3_cancel(session, id) == UAT_V3_OK);
+            } else {
+                if (step == 'l') assert(poll(NULL, 0, 700) == 0);
+                assert(uat_v3_decide(session, id, f.token, step != 'd') == UAT_V3_OK);
+            }
+            assert(uat_v3_decide(session, id, f.token, 1) == UAT_V3_INVALID);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     uat_v3_session *session;
@@ -100,12 +138,17 @@ int main(int argc, char **argv) {
     char options[16384];
     assert(fgets(options, sizeof options, stdin));
     int status = uat_v3_open(options, &session, &sid);
+    if (!strcmp(argv[1], "invalid")) {
+        assert(status == UAT_V3_INVALID && !session && !sid);
+        return 0;
+    }
     if (!strcmp(argv[1], "reject")) {
         assert(status == UAT_V3_FAILED && !session && !sid);
         return 0;
     }
     assert(status == UAT_V3_OK);
     printf("session %s\n", sid);
+    if (!strcmp(argv[1], "hooks")) hooks(session);
     if (!strcmp(argv[1], "structured")) submissions(session, 0);
     if (!strcmp(argv[1], "budget")) submissions(session, 1);
     if (!strcmp(argv[1], "run")) {

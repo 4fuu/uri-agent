@@ -109,6 +109,7 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
         modes = ['cancel', 'failure', 'deny', 'allow'] if case == 'sequence' else [case]
         opts = dict(model='fixture', endpoint=endpoint, key='offline', cwd=str(cwd), data=str(data), tools=['write'])
         if case == 'lag-host':
+            opts['hooks'] = dict(before_model=True)
             opts.update(tools=['record'], custom_tools=[dict(name='record', description='Record a note', parameters={
                 'type': 'object', 'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}},
                 'required': ['path', 'content'], 'additionalProperties': False})])
@@ -172,10 +173,14 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
             elif line.startswith(('2 ', '3 ')):
                 assert json.loads(line[2:]) == {'name': opts['tools'][0], 'arguments': {'path': marker.name, 'content': 'approved'}}
                 events.append('approval' if line[0] == '2' else 'callback')
+            elif line.startswith('4 '):
+                hook = json.loads(line[2:])
+                assert case == 'lag-host' and hook['hook'] == 'before_model'
+                events.append('attempt' + str(hook['attempt']))
             else:
                 assert events[-1] == 'turn_finished', events
                 events.append(line)
-        significant = [e for e in events if e in ('tool_call', 'approval', 'callback', 'tool_result', 'turn_finished', 'cancelled', 'failed') or e.startswith('0 ')]
+        significant = [e for e in events if e in ('tool_call', 'approval', 'callback', 'tool_result', 'turn_finished', 'cancelled', 'failed') or e.startswith(('0 ', 'attempt'))]
         expected = []
         for mode in modes:
             if mode in ('unread', 'lag-close'):
@@ -188,11 +193,12 @@ os.execl({str(lib / 'uat-worker')!r}, 'uat-worker')
                 continue
             if mode == 'lag-live':
                 expected.extend(['tool_call', 'tool_result'])
+            if mode == 'lag-host':
+                expected.extend(['attempt1', 'tool_call', 'approval', 'callback', 'tool_result', 'attempt2', 'turn_finished', '0 lag-host'])
+                continue
             expected.append('tool_call')
             if mode not in ('unknown', 'queued', 'lag-cancel'):
                 expected.append('approval')
-            if mode == 'lag-host':
-                expected.append('callback')
             if mode != 'close':
                 cancelled = mode in ('cancel', 'queued', 'lag-cancel')
                 expected.extend(['tool_result', 'turn_finished', 'cancelled' if cancelled else '0 ' + mode])

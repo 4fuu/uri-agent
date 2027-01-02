@@ -211,7 +211,9 @@ pub unsafe extern "C" fn uat_v3_next(session: *const Turn, out: *mut Frame) -> i
                                 | CANCELLED
                                 | INVALID_OUTPUT
                                 | INVALID_SCHEMA
-                                | BUDGET_EXCEEDED)
+                                | BUDGET_EXCEEDED
+                                | HOOK_DENIED
+                                | HOOK_TIMEOUT)
                     ) =>
             {
                 state.active = false;
@@ -330,7 +332,8 @@ fn answer(session: &Turn, id: u64, token: &[u8; 32], answer: Answer) -> Result<(
     if state.id != id
         || token != &expected
         || session.cancelled.load(Ordering::Acquire)
-        || (kind == RequestKind::Approval) != matches!(answer, Answer::Decision(_))
+        || matches!(kind, RequestKind::Approval | RequestKind::Hook)
+            != matches!(answer, Answer::Decision(_))
     {
         return Err(INVALID);
     }
