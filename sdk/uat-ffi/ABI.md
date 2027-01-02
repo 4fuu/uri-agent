@@ -37,9 +37,23 @@ python3 tests/v3.py
 python3 tests/callback.py
 python3 tests/queue_transport.py
 python3 tests/task_queue.py
+python3 tests/management.py target/debug
 ```
 
 The harness compiles and links [a C client](tests/consumer.c), runs it against a loopback Chat Completions provider and checks the session database before the client exits. The provider requests the same relative file with `read` enabled and disabled. Other cases cover immediate and concurrent cancellation, active close with and without a rejected terminal database write, and an HTTP error containing cancellation language.
+
+## Offline session management
+
+Close sessions using the data directory first. `uat_v3_manage(request_json, &bytes, &len)` uses a short-lived worker and the same exclusive directory lock as an agent. It needs no model, credentials, or open handle. Supply absolute `cwd` and `data` and a `command` object, for example `{"cwd":"/work/project","data":"/private/app","command":{"op":"list","limit":10}}`. Only SDK roots for that project are visible. The caller must isolate tenants in separate private data directories.
+
+| Command | JSON result |
+| --- | --- |
+| `{"op":"list"}` | `sessions`, `has_more`, `next_after`. Each summary includes `id`, `name`, `archived` and `owner` (`uat-ffi/2`, `uat-ffi/3` or `uat-ffi/3/queue`). |
+| `{"op":"history","session_id":"..."}` | `events` in sequence order, `has_more`, `next_after`. Events include sensitive prompts and tool data. Do not execute replayed events. |
+| `{"op":"rename","session_id":"...","name":"Review"}` | `name` as stored, including a suffix for conflicts. |
+| `{"op":"archive","session_id":"..."}` or `{"op":"restore","session_id":"..."}` | `archived` after the change. Restore does not run pending work or repair interrupted turns. |
+
+Use exact IDs. For list and history, `limit` defaults to 50 (1 through 100). Pass the returned string `next_after` as `after` while `has_more` is true. Each call reads the current store. Restart pagination after changes. Free a successful result exactly once with `uat_v3_free(bytes,len)`. Invalid request syntax returns `INVALID`. An unavailable store, ownership conflict, inaccessible session or oversized record returns `FAILED`. After `UNKNOWN`, read back the state before retrying a mutation.
 
 ## Streaming agent v3
 
@@ -300,7 +314,7 @@ Use valid aligned pointers, disjoint writable outputs and ordinary native thread
 
 `uat_v2_open` uses the same inputs as start, replacing prompt with a nullable resume ID. NULL creates and persists a fresh root before readiness. Copy the returned NUL-terminated session ID before close. A non-null ID must identify an existing unarchived v2 root with the same working directory, model, tools and exact endpoint string. Only an endpoint digest goes in the binding. Credentials can rotate; the host must enforce tenant identity and endpoint trust. The digest is neither authentication nor a guarantee of the same upstream account.
 
-Resume never selects `latest`, creates a missing session or replays pending input. It rejects pending work and any tail except initial context, a finished turn or a specifically recorded clean cancellation. Core checks that the persisted event sequence advanced beyond the pre-submit head, matches this submission's reply and has no pending input. When a typed cancellation added only a single error before delivery, core records its exact sequence privately before acknowledging it. A missing or stale marker cannot authorize a trailing error. A crash before that write can still block resume. A failed open can initialize store metadata or leave a created session if readiness was lost. This is not crash recovery.
+Resume never selects `latest`, creates a missing session or replays pending input. It rejects pending work. After skipping trailing archive and restore events, the last event must be initial context, a finished turn or a specifically recorded clean cancellation. Core checks that the persisted event sequence advanced beyond the pre-submit head, matches this submission's reply and has no pending input. When a typed cancellation added only a single error before delivery, core records its exact sequence privately before acknowledging it. A missing or stale marker cannot authorize a trailing error. A crash before that write can still block resume. A failed open can initialize store metadata or leave a created session if readiness was lost. This is not crash recovery.
 
 1. `uat_v2_submit` copies a nonempty prompt and returns a handle-local increasing ID once sent. This does not confirm durable acceptance. Only one submission may be outstanding until wait consumes it. Competing submissions return `BUSY`. A new handle starts its IDs over.
 2. Submit, wait and cancel may overlap. `uat_v2_cancel` latches only for the outstanding ID. Late cancellation cannot change a settled result or interrupt the next submission. A stale ID or duplicate waiter returns `INVALID`.

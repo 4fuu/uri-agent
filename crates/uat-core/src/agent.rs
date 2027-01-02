@@ -53,27 +53,13 @@ async fn has_task_session_marker(session: &Session) -> bool {
         == Some(&crate::runtime::tasks::task_session_marker_value())
 }
 
-async fn is_clean_session_tail(session: &Session) -> Result<bool> {
-    let tail = session.tail_events(1).await?;
-    Ok(match tail.last() {
-        Some(event) => match event.kind {
-            EventKind::SessionContext { .. } | EventKind::TurnFinished => true,
-            EventKind::Error { .. } => {
-                session.private_record(CLEAN_CANCEL).await == Some(event.sequence.into())
-            }
-            _ => false,
-        },
-        None => false,
-    })
-}
-
-/// Task-session clean check: skip trailing archive/unarchive events, then require a
-/// genuinely clean execution boundary beneath them and current non-archived state.
-async fn is_clean_task_session_tail(session: &Session) -> Result<bool> {
-    if session.is_archived().await {
-        return Ok(false);
-    }
-    let Some(event) = session.last_non_archive_event().await? else {
+async fn is_clean_session_tail(session: &Session, skip_archive: bool) -> Result<bool> {
+    let tail = if skip_archive {
+        session.last_non_archive_event().await?
+    } else {
+        session.tail_events(1).await?.pop()
+    };
+    let Some(event) = tail else {
         return Ok(false);
     };
     Ok(match event.kind {
@@ -635,10 +621,12 @@ impl AgentHost {
         }
         if let Some((owner, value)) = binding {
             if requested.is_some() {
-                let clean = match task_policy {
-                    TaskOpenPolicy::Clean => is_clean_task_session_tail(&session).await?,
-                    _ => is_clean_session_tail(&session).await?,
-                };
+                let marked = has_task_session_marker(&session).await;
+                let clean = is_clean_session_tail(
+                    &session,
+                    !marked || matches!(task_policy, TaskOpenPolicy::Clean),
+                )
+                .await?;
                 let common_valid = !session.is_new()
                     && !session.is_archived().await
                     && expected.as_ref() == Some(&restored)
@@ -653,7 +641,7 @@ impl AgentHost {
                     TaskOpenPolicy::Clean => {
                         anyhow::ensure!(
                             common_valid
-                                && has_task_session_marker(&session).await
+                                && marked
                                 && session.pending_inputs().await?.is_empty()
                                 && clean
                                 && !session.has_unfinished_task_records().await?,
@@ -662,7 +650,7 @@ impl AgentHost {
                     }
                     TaskOpenPolicy::Reconcile => {
                         anyhow::ensure!(
-                            common_valid && has_task_session_marker(&session).await,
+                            common_valid && marked,
                             "session unavailable or incompatible"
                         );
                     }

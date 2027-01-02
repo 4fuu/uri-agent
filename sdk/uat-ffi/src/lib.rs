@@ -143,13 +143,9 @@ impl Turn {
         }
     }
 
-    fn start(request: Open, bytes: Vec<u8>) -> io::Result<Self> {
-        let (v3, image_input, resume, queue, reconcile_only) = match request {
-            Open::Legacy(req) => (false, false, req.resume, false, false),
-            Open::Agent { v3 } => (true, v3.image_input, v3.resume, v3.queue, v3.reconcile_only),
-        };
+    fn connect(v3: bool) -> io::Result<(Self, Instant)> {
         let (child, socket) = transport::spawn(v3)?;
-        let mut turn = Turn {
+        let turn = Turn {
             child: Mutex::new(Some(child)),
             socket,
             session_id: CString::default(),
@@ -157,9 +153,9 @@ impl Turn {
             cancelled: AtomicBool::new(false),
             answer: OnceLock::new(),
             v3,
-            queue,
-            reconcile_only,
-            image_input,
+            queue: false,
+            reconcile_only: false,
+            image_input: false,
             cancel_deadline: Mutex::default(),
         };
         let deadline = Instant::now()
@@ -177,7 +173,27 @@ impl Turn {
         if hello != HELLO {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Ok((turn, deadline))
+    }
+
+    fn start(request: Open, bytes: Vec<u8>) -> io::Result<Self> {
+        let v3 = matches!(request, Open::Agent { .. });
+        let (mut turn, deadline) = Self::connect(v3)?;
+        let resume = match request {
+            Open::Legacy(req) => req.resume,
+            Open::Agent { v3 } => {
+                turn.image_input = v3.image_input;
+                turn.queue = v3.queue;
+                turn.reconcile_only = v3.reconcile_only;
+                v3.resume
+            }
+            Open::Manage { .. } => return Err(io::ErrorKind::InvalidInput.into()),
+        };
         turn.socket.send(bytes, deadline)?;
+        let input = Reader {
+            session: &turn,
+            deadline: Some(deadline),
+        };
         let id = match decode(input)? {
             Reply::ReadyV3(id) if v3 => id,
             Reply::Ready(id) if !v3 => id,
