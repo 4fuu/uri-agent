@@ -52,6 +52,39 @@ static void turn(uat_v3_session *session, const char *mode) {
     }
 }
 
+static void structured(uat_v3_session *session) {
+    char input[4096];
+    uint64_t id;
+    assert(uat_v3_submit(session, "{\"content\":[{\"type\":\"text\",\"text\":\"bad\"}],\"output_schema\":[]}", &id) == UAT_V3_INVALID);
+    while (fgets(input, sizeof input, stdin)) {
+        int expected = input[0] - '0';
+        assert(uat_v3_submit(session, input + 2, &id) == UAT_V3_OK);
+        int calls = 0;
+        for (;;) {
+            uat_v3_frame f;
+            assert(uat_v3_next(session, &f) == UAT_V3_OK && f.input_id == id);
+            if (f.kind == UAT_V3_FINAL) {
+                assert(f.status == expected);
+                if (expected != UAT_V3_OK) assert(!f.bytes && !f.len);
+                printf("%d %d ", expected, calls);
+                if (f.len) fwrite(f.bytes, 1, f.len, stdout);
+                puts("");
+                uat_v3_free(f.bytes, f.len);
+                break;
+            }
+            assert(expected != UAT_V3_INVALID_SCHEMA);
+            if (f.kind == UAT_V3_APPROVAL) {
+                assert(uat_v3_decide(session, id, f.token, 1) == UAT_V3_OK);
+            } else if (f.kind == UAT_V3_CALLBACK) {
+                assert(++calls == 1);
+                if (expected == UAT_V3_CANCELLED) assert(uat_v3_cancel(session, id) == UAT_V3_OK);
+                else assert(uat_v3_respond(session, id, f.token, ticket) == UAT_V3_OK);
+            }
+            uat_v3_free(f.bytes, f.len);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     uat_v3_session *session;
@@ -65,6 +98,7 @@ int main(int argc, char **argv) {
     }
     assert(status == UAT_V3_OK);
     printf("session %s\n", sid);
+    if (!strcmp(argv[1], "structured")) structured(session);
     if (!strcmp(argv[1], "run")) {
         turn(session, "cancel");
         char resume[17000];

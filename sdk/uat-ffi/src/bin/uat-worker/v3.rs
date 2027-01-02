@@ -1,12 +1,48 @@
 use super::*;
 use anyhow::Context;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use uat_core::prelude::{
-    AgentPrompt, ModelTool, ModelToolDescriptor, ModelToolImage, ModelToolOutput, Plugin,
-    PluginHost,
+    AgentPrompt, DirectModelBackend, ModelBackend, ModelDelta, ModelRequest, ModelResponse,
+    ModelTool, ModelToolDescriptor, ModelToolImage, ModelToolOutput, Plugin, PluginHost,
+    estimate_text_tokens,
 };
 use uat_core::session::SessionUpdate;
+
+struct SessionModel {
+    backend: DirectModelBackend,
+    instruction: watch::Receiver<String>,
+}
+
+#[async_trait::async_trait]
+impl ModelBackend for SessionModel {
+    async fn prepare(&self) -> Result<()> {
+        self.backend.prepare().await
+    }
+
+    async fn complete(
+        &self,
+        mut request: ModelRequest,
+        deltas: mpsc::UnboundedSender<ModelDelta>,
+    ) -> Result<ModelResponse> {
+        {
+            let instruction = self.instruction.borrow();
+            request.system.push_str(&instruction);
+            request.estimated_context = request
+                .estimated_context
+                .saturating_add(estimate_text_tokens(&instruction));
+        }
+        self.backend.complete(request, deltas).await
+    }
+
+    fn accepts_image_input(&self) -> bool {
+        self.backend.accepts_image_input()
+    }
+
+    fn desired_max_output_tokens(&self) -> usize {
+        self.backend.desired_max_output_tokens()
+    }
+}
 
 struct HostRequest {
     kind: RequestKind,
@@ -90,6 +126,11 @@ fn local_refs(value: &Value) -> bool {
     }
 }
 
+fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
+    ensure!(local_refs(schema), "external schema reference");
+    Ok(jsonschema::validator_for(schema)?)
+}
+
 impl Plugin for SessionTools {
     fn model_tool_descriptors(&self) -> Vec<ModelToolDescriptor> {
         self.custom
@@ -105,12 +146,8 @@ impl Plugin for SessionTools {
     fn register(&self, host: &mut PluginHost<'_>) -> Result<()> {
         host.model_tools.replace(self.read.clone())?;
         for descriptor in self.model_tool_descriptors() {
-            ensure!(
-                local_refs(&descriptor.parameters),
-                "external schema reference"
-            );
             host.model_tools.register(HostTool {
-                validator: jsonschema::validator_for(&descriptor.parameters)?,
+                validator: compile_schema(&descriptor.parameters)?,
                 descriptor,
                 requests: self.requests.clone(),
             })?;
@@ -149,6 +186,7 @@ pub async fn serve(
     }
     let backend = model.build().await?;
     let limits = backend.limits().clone();
+    let (format, instruction) = watch::channel(String::new());
     let (requests, incoming) = mpsc::channel(1);
     let host = AgentHost::builder()
         .working_directory(&opts.cwd)
@@ -161,7 +199,13 @@ pub async fn serve(
             custom: opts.custom_tools,
             requests: requests.clone(),
         })
-        .model_backend(Arc::new(backend), limits)
+        .model_backend(
+            Arc::new(SessionModel {
+                backend,
+                instruction,
+            }),
+            limits,
+        )
         .tool_authorizer(move |call| {
             let requests = requests.clone();
             async move {
@@ -196,7 +240,7 @@ pub async fn serve(
     output
         .send(encode(&Reply::ReadyV3(agent.session_id().into()))?)
         .await?;
-    let result = run(&agent, &output, commands, incoming).await;
+    let result = run(&agent, &output, commands, incoming, format).await;
     agent.close().await;
     result?;
     output.send(encode(&Reply::Closed)?).await?;
@@ -212,6 +256,7 @@ async fn run(
     output: &mpsc::Sender<Vec<u8>>,
     mut commands: mpsc::Receiver<Control>,
     mut incoming: mpsc::Receiver<HostRequest>,
+    format: watch::Sender<String>,
 ) -> Result<()> {
     let mut last = 0;
     let mut request = 0_u64;
@@ -223,13 +268,35 @@ async fn run(
         .context("missing initial event")?
         .sequence;
     while let Some(command) = commands.recv().await {
-        let (id, prompt) = match command {
+        let (id, prompt, output_schema) = match command {
             Control::Close => break,
             Control::Cancel(id) | Control::Answer { id, .. } if id <= last => continue,
-            Control::Input { id, content } if id > last => (id, AgentPrompt::from_content(content)),
+            Control::Input {
+                id,
+                content,
+                output_schema,
+            } if id > last => (id, AgentPrompt::from_content(content), output_schema),
             _ => anyhow::bail!("unexpected command"),
         };
         last = id;
+        let validator = if let Some(schema) = output_schema {
+            let Some(validator) = serde_json::from_str(&schema)
+                .ok()
+                .and_then(|value| compile_schema(&value).ok())
+            else {
+                output
+                    .send(encode(&Reply::Settled {
+                        id,
+                        result: Err(INVALID_SCHEMA),
+                    })?)
+                    .await?;
+                continue;
+            };
+            format.send_replace(format!("\n\nFor this turn only, return your final answer as a single JSON value matching the following JSON Schema. Omit Markdown fences and surrounding prose. This format applies only to the final answer, not tool calls.\n{schema}"));
+            Some(validator)
+        } else {
+            None
+        };
         let mut updates = session.subscribe();
         let mut replay = false;
         let update = |event| {
@@ -306,9 +373,17 @@ async fn run(
             }
         }
         let settled = settled.unwrap();
-        let result = match settled.outcome {
-            TurnOutcome::Completed => settled.text.ok_or(FAILED),
-            TurnOutcome::Cancelled => Err(CANCELLED),
+        format.send_replace(String::new());
+        let result = match (settled.outcome, validator) {
+            (TurnOutcome::Completed, Some(validator)) => settled
+                .text
+                .filter(|text| {
+                    serde_json::from_str::<Value>(text)
+                        .is_ok_and(|value| validator.is_valid(&value))
+                })
+                .ok_or(INVALID_OUTPUT),
+            (TurnOutcome::Completed, None) => settled.text.ok_or(FAILED),
+            (TurnOutcome::Cancelled, _) => Err(CANCELLED),
             _ => Err(FAILED),
         };
         output.send(encode(&Reply::Settled { id, result })?).await?;
